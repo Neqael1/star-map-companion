@@ -18,6 +18,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
     New-Item -ItemType Directory -Force -Path $StagePackage | Out-Null
     Copy-Item (Join-Path $Root "target/$Target/release/star-map-companion.exe") (Join-Path $StagePackage "star-map-companion.exe")
+    Copy-Item (Join-Path $Root "THIRD-PARTY-NOTICES.txt") (Join-Path $StagePackage "THIRD-PARTY-NOTICES.txt")
     Set-Content -Path (Join-Path $StagePackage "README.txt") -Encoding utf8 -Value @"
 Star Map Companion (Windows)
 

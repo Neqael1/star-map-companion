@@ -20,6 +20,7 @@ install -m 0755 "$ROOT/target/release/star-map-companion" "$STAGE/$PACKAGE/star-
 install -m 0755 "$ROOT/scripts/linux-install.sh" "$STAGE/$PACKAGE/install.sh"
 install -m 0755 "$ROOT/scripts/linux-uninstall.sh" "$STAGE/$PACKAGE/uninstall.sh"
 install -m 0644 "$ROOT/scripts/star-map-companion.desktop" "$STAGE/$PACKAGE/star-map-companion.desktop"
+install -m 0644 "$ROOT/THIRD-PARTY-NOTICES.txt" "$STAGE/$PACKAGE/THIRD-PARTY-NOTICES.txt"
 if [[ -f "$ROOT/assets/star-map-companion.png" ]]; then
   mkdir -p "$STAGE/$PACKAGE/assets"
   install -m 0644 "$ROOT/assets/star-map-companion.png" "$STAGE/$PACKAGE/assets/star-map-companion.png"

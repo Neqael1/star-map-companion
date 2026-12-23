@@ -53,5 +53,13 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          name: Star Map Companion ${{ github.ref_name }}
+          body: |
+            **Windows x64.** Extract the ZIP and run `star-map-companion.exe`.
+
+            **Linux x86-64.** Extract the tarball and run `./star-map-companion`, or run `./install.sh` to add it to your application menu. The tray requires a desktop with StatusNotifierItem support.
+
+            The companion opens in your browser and stays available in the system tray. Use **Open Companion** to reopen it or **Quit** to stop it.
           files: release-assets/*
+          fail_on_unmatched_files: true
           generate_release_notes: true

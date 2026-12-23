@@ -1,0 +1,73 @@
+# Star Map Companion
+
+A local Rust flight planner for Star Citizen hauling and delivery contracts. It opens in a browser and supports a schematic overview and individual charts of Stanton, Pyro, and Nyx.
+
+## Install
+
+Download the archive for your operating system from [GitHub Releases](https://github.com/Neqael1/star-map-companion/releases).
+
+- **Windows (x86-64).** Extract the ZIP and launch `star-map-companion.exe`.
+- **Linux (x86-64).** Extract the archive and run `./star-map-companion`, or run `./install.sh` to add it to your application menu. The tray uses a desktop with StatusNotifierItem support, such as KDE, Waybar with its tray enabled, or GNOME with AppIndicator support.
+
+The app opens in your default browser and keeps running in the system tray when the browser closes. Use **Open Companion** in the tray to reopen it or **Quit** to stop it. The desktop page is available at <http://127.0.0.1:4173>. Set `STAR_MAP_PORT` before launching to use a different port. Run with `--no-tray` for a server-only session.
+
+## Plan a route
+
+Select a starting location and add pickups, deliveries, or paired pickup and delivery missions. For cargo you already have aboard, enter only the delivery. Use the mission checkboxes or **Select all** to choose which missions the optimizer includes. Your choices are saved with the queue.
+
+Type a location name or alias in a pickup or drop-off field, then choose a suggestion. Suggestions show the system to distinguish similarly named locations. Pickups and deliveries you can handle on one visit share a numbered map marker and a checklist in the flight plan. Use **Complete visit** to mark all of its actions done, or **Done** beside a single action for a partial stop. The planner keeps visits separate when cargo dependencies require a return trip.
+
+For an intersystem stop, the flight plan picks a gate using the current and next cargo stop's systems. It prefers a direct crossing when one is available. **Confirm jump** moves the planner to the paired arrival gate and recalculates the route. A gateway station is a separate cargo location beside its jump point. A delivery to the station does not itself require a jump. **Copy name** puts the current waypoint on the clipboard for the in-game map search. [Nyx Gateway station and jump point](https://starcitizen.tools/Nyx_Gateway_%28Pyro%29)
+
+For a surface stop, the flight plan shows the host planet, moon, or asteroid after any required jump gates. **Confirm approach** advances the planner to that body while leaving the cargo stop pending. The planet approach is skipped if the starting location is already the host body or another outpost on it.
+
+Levski is a landing zone on the asteroid Delamar in Nyx. Routes to the hub use Levski's own quantum beacon after any required jump. [RSI Traveler’s Guide to Nyx](https://robertsspaceindustries.com/en/comm-link/transmission/20856-Travelers-Guide-To-The-Galaxy-Nyx)
+
+The map arrows follow the numbered cargo visits and show the departure and arrival gates for system crossings. Drag the starmap to pan. Use the zoom controls or Ctrl+scroll to change scale, and **Fit** to reset the view. **Locate** centers the selected visit in its system chart.
+
+## Use a phone or tablet
+
+On the computer running the companion, choose **Open on phone** and **Start phone sharing**. Scan the code from a phone or tablet on the same trusted local network. The QR code pairs that browser with the companion. Its first visit copies your current plan, and later edits are saved in that browser. Paired devices receive telemetry from the game computer. **Stop sharing** closes mobile access. If the address shown is for the wrong network, set `STAR_MAP_LAN_IP` to the computer's private IPv4 address before starting the companion.
+
+## Connect game telemetry
+
+1. Run the companion on the same computer as Star Citizen and load into the Persistent Universe.
+2. Enable **Game Telemetry** in **Options → Comms, FOIP, VR & Head Tracking**. Copy the **Game Telemetry Passphrase**.
+3. Open **Game telemetry** on the game computer and connect. The Rust background app keeps the connection running even when the browser closes. **Remember passphrase on this computer** uses the operating system's credential store so the companion can reconnect after a restart. If the store is unavailable or the checkbox is clear, the passphrase is kept in memory for the life of the background app. Use **Pause updates** to pause the connection or **Forget passphrase** to clear the credential.
+4. The companion adds hauling contracts it finds in the local log without in-game tracking or a telemetry connection. Telemetry supplements the currently tracked contract when it exposes additional objective text. New imports start unchecked. Check the missions you want to route and use **Edit stops** to fill missing locations.
+
+**Follow game location** is on by default. The companion replans from the latest recognized station, outpost, body, or jump point. When you reach the first cargo stop, the flight plan shows the following destination and keeps the current cargo actions visible. Use **Complete current stop** when you've handled them. An arrival alone leaves those actions pending. To plan from a different location, choose a starting point manually or turn off **Follow game location**. [RSI ActorLocation](https://developers.robertsspaceindustries.com/sc/sdk/5.0.0/api/sc-game-telemetry-v1/messages/actorlocation/)
+
+The SDK exposes the currently tracked contract, its counts, and one localized HUD objective at a time. The companion uses the objective, contract title, and explicit system names to identify cargo stops. If a name such as **Nyx Gateway** could refer to several stations and the mission doesn't say which system, choose the exact stop with **Edit stops**. Contracts are matched by definition, title, giver, and end time when available. Identical untimed contracts can share a queue entry because the SDK does not provide an instance ID. [RSI Telemetry API](https://developers.robertsspaceindustries.com/sc/sdk/5.0.0/telemetry/) · [Contract details](https://developers.robertsspaceindustries.com/sc/sdk/5.0.0/api/sc-game-telemetry-v1/messages/contractdetails/)
+
+The client defaults to `127.0.0.1:2942`. Set `STAR_MAP_TELEMETRY_PORT` to use an alternate local port for testing.
+
+## Pickup locations
+
+Each mission can have several pickups and deliveries. Use **Add pickup**, **Add delivery**, or **Paste contract text** to fill named stops. The route plans outstanding pickups before that mission's deliveries, and records completion separately at each destination.
+
+The companion reads active hauling contracts from local `Game.log`. It matches all three marker coordinates against bundled zone-relative reference points, including on intersystem contracts. References cover known surface sites and Lagrange stations where the coordinate frame has been confirmed against game markers. Named objective text can fill other stops across Stanton, Pyro, and Nyx. If a marker remains ambiguous or unmapped, use **Review stops** before adding the haul to a route. Set `STAR_MAP_GAME_LOG` to the full path to the game's `LIVE/Game.log` if the companion can't find it at the standard Windows or local Wine install path. The reference coordinates identify known sites and do not determine the chart's schematic positions. [Hauling log format examples](https://github.com/verdantnebula/sc-tracker#how-it-works-cargo-log-parsing) · [Star Citizen Wiki position data](https://api.star-citizen.wiki/api/locations/positions)
+
+## Route model
+
+The planner supports up to 128 pending cargo actions across the selected missions. Each remaining pickup or delivery counts as one action, and several actions can share a visit. For each cargo leg, the planner minimizes system crossings and then travel cost. It optimizes the order under pickup-before-delivery constraints, favoring lower total route points, then fewer jumps, then fewer visits. The order is exact for up to 16 actions using the planner's estimated travel costs. Larger plans use a bounded search and show **Approximate order** in the flight plan. The route ends at the last objective.
+
+[The map catalog](data/map.json) covers selected ports, settlements, and jump points. The chart uses hand-placed 2D positions and estimated travel weights. Station separation, bearing, and relative proximity can differ from the in-game map. Route points estimate the planner's cost and do not represent distance or travel time. The planner does not model fuel, load capacity, deadlines, access requirements, or live quantum conditions. [RSI location guide](https://support.robertsspaceindustries.com/hc/en-us/articles/360008085873-Locations-in-Star-Citizen) · [Nyx system reference](https://robertsspaceindustries.com/galactapedia/article/0jGxP6kpG3-nyx-system)
+
+Surface coverage includes Stanton mining and logistics outposts, Pyro cargo and delivery sites, and five documented freight locations on Nyx I. Some contract-generated destinations are still outside the catalog. Zoom in on a system chart for more outpost labels. [Stanton hauling contract locations](https://api.star-citizen.wiki/missions/2e590f88-eebb-4506-8167-f82b37e3881a?version=4.8.1-LIVE.11952564) · [Pyro trade terminals](https://sccargodeck.com/en/pyro-trade-routes) · [Nyx I freight locations](https://www.starcitizen.support/lieu/nyx-i)
+
+The Alpha 5.0 audit compared the UEX city, station, and outpost lists across all three systems, selecting live entries with a freight elevator, cargo center, loading dock, or trade terminal. The map includes 96 of 97 matching Stanton records, all 36 in Pyro, and all 12 in Nyx. INS Jericho is the remaining Stanton record and lacks a freight elevator and cargo center. [UEX API](https://uexcorp.space/api/documentation/) · [INS Jericho facilities](https://www.citadelsc.com/en/map/ins-jericho)
+
+The versioned Star Citizen Wiki data supplies some mission location pools and positions. Its 4.10.3 snapshot predates the installed 5.0 build. The game's English localization file confirms names and aliases. The accepted contract and its markers are the source for destinations allocated at runtime, including procedural settlements on Nyx I. [Wiki game data versions](https://api.star-citizen.wiki/api/game-versions) · [Alpha 5.0 patch notes](https://robertsspaceindustries.com/en/comm-link/Patch-Notes/21486-Star-Citizen-Alpha-50)
+
+The browser saves the active mission queue and starting location locally.
+
+## Build from source
+
+Install Rust 1.92 or newer. Linux desktop launches use D-Bus and a default browser registered with `xdg-open`.
+
+```sh
+cargo run --locked
+cargo test --locked
+node --test tests/*.test.mjs
+```

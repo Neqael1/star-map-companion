@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Star Map Companion
+Comment=Star Citizen mission routing companion
+Exec="@EXEC@"
+Icon=@ICON@
+Terminal=false
+Categories=Game;Utility;
+StartupNotify=false

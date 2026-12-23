@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Star Map Companion</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">✧</span>
+      <div><p class="kicker">Star Citizen flight planning</p><h1>Star Map Companion</h1></div>
+    </div>
+    <div class="top-actions">
+      <button type="button" id="open-mobile" class="button">Open on phone</button>
+      <button type="button" id="open-telemetry" class="button primary">Game telemetry</button>
+    </div>
+  </header>
+
+  <nav class="quick-nav" aria-label="Page sections">
+    <a href="#route-title">Flight plan</a>
+    <a href="#missions-title">Mission queue</a>
+  </nav>
+
+  <main class="dashboard">
+    <section class="panel chart" aria-labelledby="chart-title">
+      <div class="panel-header chart-header">
+        <h2 id="chart-title">Starmap</h2>
+        <div class="views" role="group" aria-label="Map view">
+          <button type="button" data-view="all" aria-pressed="true">Overview</button>
+          <button type="button" data-view="Stanton" aria-pressed="false">Stanton</button>
+          <button type="button" data-view="Pyro" aria-pressed="false">Pyro</button>
+          <button type="button" data-view="Nyx" aria-pressed="false">Nyx</button>
+        </div>
+      </div>
+      <div class="map-frame">
+        <canvas id="map" aria-label="Schematic star map. All destinations are also available in the mission and starting location menus."></canvas>
+        <div class="map-controls" role="group" aria-label="Map zoom">
+          <button type="button" id="zoom-out" class="button" title="Zoom out" aria-label="Zoom out">−</button>
+          <button type="button" id="zoom-in" class="button" title="Zoom in" aria-label="Zoom in">+</button>
+          <button type="button" id="fit-map" class="button" title="Fit map">Fit</button>
+        </div>
+      </div>
+      <div class="chart-footer">
+        <div class="legend"><span><i class="route-key"></i>Cargo route</span><span><i class="jump-key"></i>Jump gate</span><span>Schematic · not to scale</span></div>
+        <div class="selection" id="selection" hidden><span id="selected-name"></span><button type="button" id="use-selected" class="button">Set as start</button></div>
+      </div>
+    </section>
+
+    <aside class="panel itinerary" id="flight-plan" aria-labelledby="route-title">
+      <div class="panel-header route-header">
+        <h2 id="route-title">Flight plan</h2>
+        <div class="route-metrics"><span id="route-count" class="metric">—</span><span id="route-cost"></span></div>
+      </div>
+      <div class="route-content">
+        <label class="field start-field">Starting location<select id="start"></select></label>
+        <label class="check-label follow-location"><input id="follow-game-location" type="checkbox" checked>Follow game location</label>
+        <p id="location-follow-status" class="message" role="status" hidden></p>
+        <div id="next-step" class="next-step" hidden>
+          <p id="arrival-status" class="arrival-status" hidden></p>
+          <span class="kicker" id="waypoint-label">Next waypoint</span>
+          <strong id="waypoint-name"></strong>
+          <p id="goal-name"></p>
+          <div class="waypoint-actions">
+            <button type="button" id="copy-waypoint" class="button">Copy name</button>
+            <button type="button" id="complete-jump" class="button" hidden>Confirm jump</button>
+            <button type="button" id="complete-approach" class="button" hidden>Confirm approach</button>
+            <button type="button" id="complete-stop" class="button">Mark stop complete</button>
+          </div>
+          <p id="waypoint-feedback" aria-live="polite"></p>
+        </div>
+        <p id="route-status" class="message" role="status"></p>
+        <ol id="stops" class="stops"></ol>
+      </div>
+    </aside>
+
+    <section class="panel queue" id="mission-queue" aria-labelledby="missions-title">
+      <div class="panel-header">
+        <h2 id="missions-title">Mission queue</h2>
+        <div class="queue-controls">
+          <span id="mission-count" class="metric">0 selected</span>
+          <button type="button" id="select-missions" class="button">Select all</button>
+          <button type="button" id="clear-missions" class="button">Clear selection</button>
+        </div>
+      </div>
+      <div class="queue-body">
+        <p id="log-mission-status" class="message live-mission-status" role="status" hidden></p>
+        <p id="live-mission-status" class="message live-mission-status" role="status" hidden></p>
+        <form id="mission-form" class="mission-form">
+          <label class="field title-field">Mission name<input id="mission-title" maxlength="100" placeholder="e.g. Medical supplies" required></label>
+          <div class="pickup-fields">
+            <label class="field">Pickup<div id="pickup"></div></label>
+            <div id="additional-pickups"></div>
+            <button type="button" id="add-pickup" class="button">Add pickup</button>
+          </div>
+          <div class="delivery-fields">
+            <label class="field">Delivery<div id="delivery"></div></label>
+            <div id="additional-deliveries"></div>
+            <button type="button" id="add-delivery" class="button">Add delivery</button>
+          </div>
+          <button class="button primary" type="submit" id="add-mission">Add mission</button>
+        </form>
+        <button type="button" id="cancel-edit" class="button" hidden>Cancel edit</button>
+        <details class="contract-import" id="contract-import">
+          <summary>Paste contract text</summary>
+          <label class="field">Pickup and delivery instructions from mobiGlas
+            <textarea id="contract-text" rows="3" maxlength="4000"></textarea>
+          </label>
+          <button type="button" id="apply-contract-text" class="button">Fill mission stops</button>
+        </details>
+        <p id="mission-feedback" class="message" role="status"></p>
+        <ul id="missions" class="missions"></ul>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="telemetry-dialog" aria-labelledby="telemetry-title">
+    <div class="panel-header">
+      <h2 id="telemetry-title">Star Citizen telemetry</h2>
+      <button type="button" id="close-telemetry" class="button" aria-label="Close telemetry">Close</button>
+    </div>
+    <div class="dialog-content">
+      <p id="telemetry-instructions">Enable Game Telemetry under Comms, FOIP, VR &amp; Head Tracking, then copy your Game Telemetry Passphrase.</p>
+      <form id="telemetry-form">
+        <label class="field">Game Telemetry Passphrase<input id="passphrase" type="password" autocomplete="off" maxlength="128" required></label>
+        <button type="submit" id="read-telemetry" class="button primary">Connect</button>
+        <label class="check-label"><input id="remember-passphrase" type="checkbox" checked>Remember passphrase on this computer</label>
+      </form>
+      <div class="telemetry-controls">
+        <button type="button" id="resume-telemetry" class="button" hidden>Resume telemetry</button>
+        <button type="button" id="pause-telemetry" class="button" hidden>Pause updates</button>
+        <button type="button" id="forget-telemetry" class="button" hidden>Forget passphrase</button>
+      </div>
+      <p id="telemetry-feedback" class="message" role="status"></p>
+      <div id="snapshot" class="snapshot" hidden>
+        <div><span class="kicker">Player location</span><p id="game-location"></p><button type="button" id="use-game-start" class="button">Set as start</button></div>
+        <div><span class="kicker">Tracked contract</span><p id="game-contract"></p><p id="game-objective"></p><button type="button" id="prefill-objective" class="button">Review in mission form</button></div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="mobile-dialog" aria-labelledby="mobile-title">
+    <div class="panel-header">
+      <h2 id="mobile-title">Open Star Map Companion on your phone</h2>
+      <button type="button" id="close-mobile" class="button" aria-label="Close phone sharing">Close</button>
+    </div>
+    <div id="mobile-share-controls" class="dialog-content">
+      <p>Connect this computer and your phone or tablet to the same local network.</p>
+      <div class="mobile-share-actions">
+        <button type="button" id="mobile-share-start" class="button primary">Start phone sharing</button>
+        <button type="button" id="mobile-share-stop" class="button" hidden>Stop sharing</button>
+      </div>
+      <p id="mobile-share-status" class="message" role="status" aria-live="polite"></p>
+      <div id="mobile-share-preview" class="mobile-share-preview" hidden>
+        <div id="mobile-share-qr" class="mobile-share-qr" aria-label="QR code to open the companion on your phone"></div>
+        <label class="field">Phone link<input id="mobile-share-url" type="url" readonly></label>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

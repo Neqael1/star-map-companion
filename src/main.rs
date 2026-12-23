@@ -1,0 +1,888 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod game_log;
+mod mission;
+mod mobile_share;
+mod routing;
+mod telemetry;
+mod telemetry_service;
+mod tray;
+
+use std::sync::Arc;
+
+use axum::{
+    Extension, Json, Router,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use mission::{Action, Mission};
+use mobile_share::{MobileShare, ShareInvite};
+use serde::{Deserialize, Serialize};
+use telemetry_service::{TelemetryService, TelemetryStatus};
+
+#[derive(Serialize, Deserialize)]
+struct Location {
+    id: String,
+    name: String,
+    system: String,
+    kind: String,
+    body: Option<String>,
+    gate_to: Option<String>,
+    x: u16,
+    y: u16,
+    overview_x: u16,
+    overview_y: u16,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Edge {
+    from: String,
+    to: String,
+    cost: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Catalog {
+    locations: Vec<Location>,
+    edges: Vec<Edge>,
+    #[serde(skip)]
+    freight_markers: Vec<FreightMarkerReference>,
+}
+
+impl Catalog {
+    fn load() -> Result<Self, Box<dyn std::error::Error>> {
+        let mut catalog: Self = serde_json::from_str(include_str!("../data/map.json"))?;
+        catalog.freight_markers =
+            serde_json::from_str(include_str!("../data/freight-markers.json"))?;
+        for reference in &catalog.freight_markers {
+            catalog.cargo_node(&reference.location)?;
+        }
+        Ok(catalog)
+    }
+
+    fn node(&self, id: &str) -> Result<usize, String> {
+        self.locations
+            .iter()
+            .position(|location| location.id == id)
+            .ok_or_else(|| format!("Unknown location: {id}"))
+    }
+
+    fn graph_edges(&self) -> Result<Vec<routing::TravelEdge>, String> {
+        let mut edges = Vec::with_capacity(self.edges.len() * 2);
+        for edge in &self.edges {
+            let from = self.node(&edge.from)?;
+            let to = self.node(&edge.to)?;
+            let origin = &self.locations[from];
+            let destination = &self.locations[to];
+            let is_jump = origin.system != destination.system;
+            if is_jump
+                && (origin.kind != "gate"
+                    || destination.kind != "gate"
+                    || origin.gate_to.as_deref() != Some(destination.system.as_str())
+                    || destination.gate_to.as_deref() != Some(origin.system.as_str()))
+            {
+                return Err(format!(
+                    "Invalid jump gate pairing: {} to {}.",
+                    origin.name, destination.name
+                ));
+            }
+            edges.extend([
+                routing::TravelEdge {
+                    from,
+                    to,
+                    cost: edge.cost,
+                    is_jump,
+                },
+                routing::TravelEdge {
+                    from: to,
+                    to: from,
+                    cost: edge.cost,
+                    is_jump,
+                },
+            ]);
+        }
+        Ok(edges)
+    }
+
+    fn cargo_node(&self, id: &str) -> Result<usize, String> {
+        let node = self.node(id)?;
+        if self.locations[node].kind == "body" {
+            return Err(format!(
+                "Choose a cargo location on {}.",
+                self.locations[node].name
+            ));
+        }
+        Ok(node)
+    }
+
+    fn approach_body(&self, path: &[usize]) -> Option<&str> {
+        let (origin, destination) = (path.first()?, path.last()?);
+        let origin = &self.locations[*origin];
+        let destination = &self.locations[*destination];
+        if destination.kind != "outpost" {
+            return None;
+        }
+        let body = destination.body.as_deref()?;
+        (origin.id != body
+            && origin.body.as_deref() != Some(body)
+            && path.iter().any(|&node| self.locations[node].id == body))
+        .then_some(body)
+    }
+}
+
+#[derive(Deserialize)]
+struct PlanRequest {
+    start: String,
+    missions: Vec<Mission>,
+}
+
+#[derive(Serialize)]
+struct Stop<'a> {
+    mission: usize,
+    action: Action,
+    location: &'a str,
+    number: usize,
+    cost: u32,
+    path: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approach: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Plan<'a> {
+    total_cost: u32,
+    total_jumps: usize,
+    exact: bool,
+    stops: Vec<Stop<'a>>,
+}
+
+fn make_plan(catalog: &Catalog, request: &PlanRequest) -> Result<String, String> {
+    let start = catalog.node(&request.start)?;
+    let (objectives, labels) = mission::objectives(&request.missions, |id| catalog.cargo_node(id))?;
+
+    let route = routing::plan(
+        catalog.locations.len(),
+        &catalog.graph_edges()?,
+        start,
+        &objectives,
+    )?;
+    let stops = route
+        .legs
+        .into_iter()
+        .enumerate()
+        .map(|(position, leg)| {
+            let (mission, action) = labels[leg.objective];
+            Stop {
+                mission,
+                action,
+                location: &catalog.locations[objectives[leg.objective].node].id,
+                number: position + 1,
+                cost: leg.cost,
+                approach: catalog.approach_body(&leg.path),
+                path: leg
+                    .path
+                    .into_iter()
+                    .map(|node| catalog.locations[node].id.as_str())
+                    .collect(),
+            }
+        })
+        .collect();
+
+    serde_json::to_string(&Plan {
+        total_cost: route.total_cost,
+        total_jumps: route.total_jumps,
+        exact: objectives.len() <= routing::EXACT_OBJECTIVES,
+        stops,
+    })
+    .map_err(|error| error.to_string())
+}
+
+#[derive(Deserialize)]
+struct TelemetryRequest {
+    passphrase: String,
+    remember: bool,
+    #[serde(default = "enabled_by_default")]
+    enabled: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+#[derive(Clone)]
+struct InitialPhonePlan(Arc<Option<serde_json::Value>>);
+
+#[derive(Clone)]
+struct PhoneSharing {
+    share: MobileShare,
+    mobile_app: Router,
+    port: u16,
+}
+
+type ApiError = (StatusCode, Json<serde_json::Value>);
+
+fn api_error(status: StatusCode, message: String) -> ApiError {
+    (status, Json(serde_json::json!({ "error": message })))
+}
+
+async fn plan_route(
+    State(catalog): State<Arc<Catalog>>,
+    Json(request): Json<PlanRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    tokio::task::spawn_blocking(move || make_plan(&catalog, &request))
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not calculate the route.".into(),
+            )
+        })?
+        .map(|plan| ([(header::CONTENT_TYPE, "application/json")], plan))
+        .map_err(|error| api_error(StatusCode::UNPROCESSABLE_ENTITY, error))
+}
+
+async fn configure_telemetry(
+    Extension(service): Extension<TelemetryService>,
+    Json(request): Json<TelemetryRequest>,
+) -> Result<Json<TelemetryStatus>, ApiError> {
+    service
+        .configure(request.passphrase, request.remember, request.enabled)
+        .await
+        .map(Json)
+        .map_err(|error| api_error(StatusCode::UNPROCESSABLE_ENTITY, error))
+}
+
+async fn telemetry_status(
+    Extension(service): Extension<TelemetryService>,
+) -> Json<TelemetryStatus> {
+    Json(service.status().await)
+}
+
+async fn pause_telemetry(Extension(service): Extension<TelemetryService>) -> Json<TelemetryStatus> {
+    Json(service.pause().await)
+}
+
+async fn resume_telemetry(
+    Extension(service): Extension<TelemetryService>,
+) -> Result<Json<TelemetryStatus>, ApiError> {
+    service
+        .resume()
+        .await
+        .map(Json)
+        .map_err(|error| api_error(StatusCode::UNPROCESSABLE_ENTITY, error))
+}
+
+async fn forget_telemetry(
+    Extension(service): Extension<TelemetryService>,
+) -> Json<TelemetryStatus> {
+    Json(service.forget().await)
+}
+
+async fn initial_phone_plan(
+    Extension(plan): Extension<InitialPhonePlan>,
+) -> Json<Option<serde_json::Value>> {
+    Json(plan.0.as_ref().clone())
+}
+
+async fn phone_status(Extension(settings): Extension<PhoneSharing>) -> Json<Option<ShareInvite>> {
+    Json(settings.share.status().await)
+}
+
+async fn start_phone_sharing(
+    Extension(settings): Extension<PhoneSharing>,
+    Json(plan): Json<Option<serde_json::Value>>,
+) -> Result<Json<ShareInvite>, ApiError> {
+    let app = settings
+        .mobile_app
+        .layer(Extension(InitialPhonePlan(Arc::new(plan))));
+    settings
+        .share
+        .start(app, settings.port)
+        .await
+        .map(Json)
+        .map_err(|error| api_error(StatusCode::SERVICE_UNAVAILABLE, error))
+}
+
+async fn stop_phone_sharing(Extension(settings): Extension<PhoneSharing>) -> StatusCode {
+    settings.share.stop().await;
+    StatusCode::NO_CONTENT
+}
+
+#[derive(Serialize)]
+struct LoggedHaul {
+    id: String,
+    definition: String,
+    title: String,
+    objective: Option<String>,
+    pickups: Vec<LoggedStop>,
+    deliveries: Vec<LoggedStop>,
+}
+
+#[derive(Serialize)]
+struct LoggedStop {
+    location: Option<String>,
+    completed: bool,
+    objective: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FreightMarkerReference {
+    location: String,
+    position: [f64; 3],
+    // Use a zone-relative signature confirmed for only one contract's delivery.
+    delivery_for: Option<String>,
+}
+
+fn identify_freight_marker<'a>(
+    catalog: &'a Catalog,
+    position: [f64; 3],
+    system: Option<&str>,
+    definition: &str,
+    pickup: bool,
+) -> Option<&'a str> {
+    // Both Pyro gateway stations use the same placement relative to their own
+    // jump point. This Carbon offer's published pickup pool only includes Stanton Gateway.
+    const CARBON_TO_RUIN: &str = "bdb0c983-e5a9-42e1-a172-ab216d66a6b7";
+    let mut candidates = catalog.freight_markers.iter().filter(|reference| {
+        !(pickup
+            && definition.eq_ignore_ascii_case(CARBON_TO_RUIN)
+            && reference.location == "pyro-nyx-gateway")
+            && reference
+                .delivery_for
+                .as_deref()
+                .is_none_or(|contract| !pickup && definition.eq_ignore_ascii_case(contract))
+            && reference
+                .position
+                .iter()
+                .zip(position)
+                .map(|(expected, observed)| (expected - observed).powi(2))
+                .sum::<f64>()
+                <= 4.0
+            && system.is_none_or(|expected| {
+                catalog
+                    .node(&reference.location)
+                    .is_ok_and(|node| catalog.locations[node].system == expected)
+            })
+    });
+    let first = candidates.next()?;
+    candidates
+        .next()
+        .is_none()
+        .then_some(first.location.as_str())
+}
+
+fn declared_stop_counts(template: &str) -> Option<(usize, usize)> {
+    fn count(side: &str) -> Option<usize> {
+        if side == "single" {
+            return Some(1);
+        }
+        side.strip_prefix("multi")?
+            .parse::<usize>()
+            .ok()
+            .filter(|count| (1..=routing::MAX_OBJECTIVES).contains(count))
+    }
+    let (pickup, delivery) = template.rsplit('_').next()?.split_once("to")?;
+    Some((count(pickup)?, count(delivery)?))
+}
+
+async fn logged_hauls(
+    State(catalog): State<Arc<Catalog>>,
+) -> Result<Json<Vec<LoggedHaul>>, ApiError> {
+    let missions = tokio::task::spawn_blocking(game_log::read_hauling)
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not read Game.log.".into(),
+            )
+        })?
+        .map_err(|error| api_error(StatusCode::NOT_FOUND, error))?;
+    let hauls = missions
+        .into_iter()
+        .filter_map(|mission| {
+            let template = mission.template.to_ascii_lowercase();
+            if !template.contains("cargohauling") && !template.contains("haulcargo") {
+                return None;
+            }
+            let system = template.starts_with("redwind_pyro_").then_some("Pyro");
+            let markers = |items: Vec<game_log::Marker>, pickup| {
+                items
+                    .into_iter()
+                    .map(|marker| {
+                        let location = identify_freight_marker(
+                            &catalog,
+                            marker.position,
+                            system,
+                            &mission.definition,
+                            pickup,
+                        )
+                        .map(str::to_owned);
+                        LoggedStop {
+                            location,
+                            completed: marker.completed,
+                            objective: marker.objective,
+                        }
+                    })
+                    .collect()
+            };
+            let mut pickups: Vec<_> = markers(mission.pickups, true);
+            let mut deliveries: Vec<_> = markers(mission.deliveries, false);
+            if let Some((expected_pickups, expected_deliveries)) = declared_stop_counts(&template) {
+                for (stops, expected) in [
+                    (&mut pickups, expected_pickups),
+                    (&mut deliveries, expected_deliveries),
+                ] {
+                    while stops.len() < expected {
+                        stops.push(LoggedStop {
+                            location: None,
+                            completed: false,
+                            objective: None,
+                        });
+                    }
+                }
+            }
+            Some(LoggedHaul {
+                id: mission.id,
+                definition: mission.definition,
+                title: mission.title,
+                objective: mission.objective,
+                pickups,
+                deliveries,
+            })
+        })
+        .collect();
+    Ok(Json(hauls))
+}
+
+async fn check_host(State(host): State<String>, request: Request, next: Next) -> Response {
+    if request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        != Some(&host)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(origin) = request.headers().get(header::ORIGIN)
+        && origin.as_bytes() != format!("http://{host}").as_bytes()
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+const PAGE: &str = include_str!("../web/index.html");
+
+fn common_routes() -> Router<Arc<Catalog>> {
+    Router::new()
+        .route(
+            "/style.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css")],
+                    include_str!("../web/style.css"),
+                )
+            }),
+        )
+        .route(
+            "/app.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/app.js"),
+                )
+            }),
+        )
+        .route(
+            "/live-telemetry.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/live-telemetry.js"),
+                )
+            }),
+        )
+        .route(
+            "/mobile-share.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/mobile-share.js"),
+                )
+            }),
+        )
+        .route(
+            "/location-picker.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/location-picker.js"),
+                )
+            }),
+        )
+        .route(
+            "/mission-objective.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/mission-objective.js"),
+                )
+            }),
+        )
+        .route(
+            "/game-location.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/game-location.js"),
+                )
+            }),
+        )
+        .route(
+            "/cargo-route.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/cargo-route.js"),
+                )
+            }),
+        )
+        .route(
+            "/map.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/map.js"),
+                )
+            }),
+        )
+        .route(
+            "/api/map",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    include_str!("../data/map.json"),
+                )
+            }),
+        )
+        .route(
+            "/api/plan",
+            post(plan_route).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route("/api/logged-hauls", get(logged_hauls))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let no_tray = match args.as_slice() {
+        [] => false,
+        [arg] if arg == "--no-tray" => true,
+        [arg] if arg == "--version" => {
+            println!("Star Map Companion {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        [arg] if arg == "--help" => {
+            println!("Usage: star-map-companion [--no-tray | --version | --help]");
+            return Ok(());
+        }
+        _ => return Err("Usage: star-map-companion [--no-tray | --version | --help]".into()),
+    };
+    let port = std::env::var("STAR_MAP_PORT")
+        .ok()
+        .map(|value| value.parse::<u16>())
+        .transpose()?
+        .unwrap_or(4173);
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let address = listener.local_addr()?;
+    let catalog = Arc::new(Catalog::load()?);
+    let telemetry = TelemetryService::new();
+    let mobile_app = common_routes()
+        .route(
+            "/",
+            get(|| async { Html(PAGE.replacen("<html ", "<html data-companion=\"paired\" ", 1)) }),
+        )
+        .route("/api/mobile-plan", get(initial_phone_plan))
+        .route("/api/mobile-telemetry", get(telemetry_status))
+        .layer(Extension(telemetry.clone()))
+        .with_state(catalog.clone());
+    let sharing = PhoneSharing {
+        share: MobileShare::default(),
+        mobile_app,
+        port: address.port(),
+    };
+    let app = common_routes()
+        .route("/", get(|| async { Html(PAGE) }))
+        .route(
+            "/api/telemetry",
+            get(telemetry_status)
+                .post(configure_telemetry)
+                .delete(forget_telemetry),
+        )
+        .route("/api/telemetry/pause", post(pause_telemetry))
+        .route("/api/telemetry/resume", post(resume_telemetry))
+        .route(
+            "/api/mobile-share",
+            get(phone_status)
+                .post(start_phone_sharing)
+                .delete(stop_phone_sharing)
+                .layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .layer(DefaultBodyLimit::max(16_384))
+        .layer(Extension(telemetry))
+        .layer(Extension(sharing))
+        .with_state(catalog)
+        .layer(middleware::from_fn_with_state(
+            address.to_string(),
+            check_host,
+        ));
+    let url = format!("http://{address}");
+    println!("Star Map Companion → {url}");
+    let server = axum::serve(listener, app);
+    if no_tray {
+        server.await?;
+    } else {
+        server.with_graceful_shutdown(tray::run(url)).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn delivery_plan(catalog: &Catalog, start: &str, destination: &str) -> Value {
+        let request = serde_json::from_value(json!({
+            "start": start, "missions": [{ "delivery": destination }]
+        }))
+        .unwrap();
+        serde_json::from_str(&make_plan(catalog, &request).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn each_outpost_has_its_celestial_body_as_an_approach() {
+        let catalog: Catalog = serde_json::from_str(include_str!("../data/map.json")).unwrap();
+        for outpost in catalog
+            .locations
+            .iter()
+            .filter(|site| site.kind == "outpost")
+        {
+            let body = outpost.body.as_deref().unwrap();
+            let plan = delivery_plan(&catalog, "checkmate", &outpost.id);
+            let stops = plan["stops"].as_array().unwrap();
+            assert_eq!(stops.len(), 1);
+            assert_eq!(stops[0]["approach"], body);
+            let path = stops[0]["path"].as_array().unwrap();
+            assert_eq!(path[path.len() - 2], body);
+            assert_eq!(path.last().unwrap(), outpost.id.as_str());
+        }
+    }
+
+    #[test]
+    fn an_already_reached_body_does_not_require_another_approach() {
+        let catalog: Catalog = serde_json::from_str(include_str!("../data/map.json")).unwrap();
+        for origin in ["hurston", "lorville"] {
+            let plan = delivery_plan(&catalog, origin, "greycat-stanton-i-production-complex-b");
+            assert!(plan["stops"][0].get("approach").is_none());
+        }
+    }
+
+    #[test]
+    fn routes_to_the_paired_gate_for_each_cargo_system() {
+        let catalog: Catalog = serde_json::from_str(include_str!("../data/map.json")).unwrap();
+        for (origin, destination, departure_gate, arrival_gate) in [
+            ("everus", "checkmate", "stanton-pyro", "pyro-stanton"),
+            ("checkmate", "everus", "pyro-stanton", "stanton-pyro"),
+            ("everus", "levski", "stanton-nyx", "nyx-stanton"),
+            ("levski", "everus", "nyx-stanton", "stanton-nyx"),
+            ("ruin", "levski", "pyro-nyx", "nyx-pyro"),
+            ("levski", "ruin", "nyx-pyro", "pyro-nyx"),
+        ] {
+            let plan = delivery_plan(&catalog, origin, destination);
+            let path = plan["stops"][0]["path"].as_array().unwrap();
+            let system = |id: &Value| {
+                let node = catalog.node(id.as_str().unwrap()).unwrap();
+                &catalog.locations[node].system
+            };
+            let crossings: Vec<_> = path
+                .windows(2)
+                .filter(|pair| system(&pair[0]) != system(&pair[1]))
+                .collect();
+            assert_eq!(
+                crossings,
+                vec![&[json!(departure_gate), json!(arrival_gate)][..]]
+            );
+        }
+    }
+
+    #[test]
+    fn delivery_to_a_gateway_station_does_not_cross_the_adjacent_jump_point() {
+        let catalog: Catalog = serde_json::from_str(include_str!("../data/map.json")).unwrap();
+        let plan = delivery_plan(&catalog, "checkmate", "pyro-nyx-gateway");
+        let stop = &plan["stops"][0];
+        assert_eq!(stop["location"], "pyro-nyx-gateway");
+        assert!(
+            !stop["path"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("nyx-pyro"))
+        );
+    }
+
+    #[test]
+    fn levski_is_the_next_waypoint_after_either_nyx_jump() {
+        let catalog = Catalog::load().unwrap();
+        for (origin, arrival) in [
+            ("everus", "nyx-stanton"),
+            ("lazarus-phoenix-iii", "nyx-pyro"),
+            ("nyx-stanton", "nyx-stanton"),
+            ("nyx-pyro", "nyx-pyro"),
+        ] {
+            let plan = delivery_plan(&catalog, origin, "levski");
+            let stop = &plan["stops"][0];
+            let path = stop["path"].as_array().unwrap();
+            assert_eq!(&path[path.len() - 2..], &[json!(arrival), json!("levski")]);
+            assert!(!path.contains(&json!("delamar")));
+            assert!(stop.get("approach").is_none());
+        }
+    }
+
+    #[test]
+    fn plan_accepts_128_actions_with_multiple_pickups_per_mission() {
+        let catalog = Catalog::load().unwrap();
+        let manifest = json!({
+            "pickups": [{"location": "baijini"}, {"location": "everus"}],
+            "deliveries": [{"location": "checkmate"}, {"location": "levski"}],
+        });
+        let mut missions = vec![manifest; 32];
+        let request =
+            serde_json::from_value(json!({"start": "orison", "missions": &missions})).unwrap();
+        let plan: Value = serde_json::from_str(&make_plan(&catalog, &request).unwrap()).unwrap();
+        assert_eq!(plan["exact"], false);
+        let stops = plan["stops"].as_array().unwrap();
+        assert_eq!(stops.len(), 128);
+        for mission in 0..32 {
+            let actions: Vec<_> = stops
+                .iter()
+                .filter(|stop| stop["mission"] == mission)
+                .map(|stop| stop["action"].as_str().unwrap())
+                .collect();
+            assert_eq!(actions, ["pickup", "pickup", "delivery", "delivery"]);
+        }
+
+        missions.push(json!({"delivery": "levski"}));
+        let request =
+            serde_json::from_value(json!({"start": "orison", "missions": missions})).unwrap();
+        assert_eq!(
+            make_plan(&catalog, &request).unwrap_err(),
+            "At most 128 pending mission stops are supported."
+        );
+    }
+
+    #[test]
+    fn logged_jacksons_swap_delivery_routes_via_monox() {
+        let catalog = Catalog::load().unwrap();
+        let location = identify_freight_marker(
+            &catalog,
+            [383115.366423, -245829.717381, -272467.223889],
+            Some("Pyro"),
+            "ef4a40cc-dc5e-409b-aa7f-a1670f6f7608",
+            false,
+        )
+        .unwrap();
+        assert_eq!(location, "jacksons-swap");
+        let plan = delivery_plan(&catalog, "starlight-service-station", location);
+        let stop = &plan["stops"][0];
+        assert_eq!(stop["location"], "jacksons-swap");
+        assert_eq!(stop["approach"], "monox");
+        assert_eq!(plan["total_jumps"], 0);
+    }
+
+    #[test]
+    fn freight_marker_matching_uses_three_coordinates_and_requires_disambiguation() {
+        let catalog = Catalog::load().unwrap();
+        let sunset_mesa = [373539.798854, -262716.041903, -269591.417313];
+        assert_eq!(
+            identify_freight_marker(&catalog, sunset_mesa, None, "", false),
+            Some("sunset-mesa")
+        );
+        assert!(
+            identify_freight_marker(&catalog, [0.0, 0.0, sunset_mesa[2]], None, "", false)
+                .is_none()
+        );
+        let gateway = [-19162.107349, -37842.049299, 6727.802807];
+        assert!(identify_freight_marker(&catalog, gateway, None, "", true).is_none());
+        assert_eq!(
+            identify_freight_marker(
+                &catalog,
+                gateway,
+                Some("Pyro"),
+                "bdb0c983-e5a9-42e1-a172-ab216d66a6b7",
+                true
+            ),
+            Some("pyro-stanton-gateway")
+        );
+        assert_eq!(
+            declared_stop_counts("redwind_pyro_cargohauling_singletomulti4"),
+            Some((1, 4))
+        );
+    }
+
+    #[test]
+    fn interstellar_markers_match_their_site_across_systems() {
+        let catalog = Catalog::load().unwrap();
+        for (position, expected) in [
+            (
+                [-268240.061391, 273048.189465, 151651.311267],
+                "lazarus-phoenix-iii",
+            ),
+            (
+                [-599666.542127, 4147667.520633, -2174784.16814],
+                "cru-l4-shallow-fields",
+            ),
+            (
+                [3996779.092555, 1989648.872177, -2796440.785984],
+                "cru-l5-beautiful-glen",
+            ),
+            (
+                [114791.995016, 219661.083537, 210466.567686],
+                "hdms-woodruff",
+            ),
+            (
+                [-140696.033869, 287921.599109, -116687.783422],
+                "hdms-perlman",
+            ),
+        ] {
+            assert_eq!(
+                identify_freight_marker(&catalog, position, None, "", false),
+                Some(expected),
+            );
+        }
+        let woodruff_position = [114791.995016, 219661.083537, 210466.567686];
+        assert!(
+            identify_freight_marker(&catalog, woodruff_position, Some("Pyro"), "", false).is_none()
+        );
+    }
+
+    #[test]
+    fn levski_freight_marker_is_specific_to_the_lazarus_delivery() {
+        let catalog = Catalog::load().unwrap();
+        let position = [333.000001, -91.5, -433.75];
+        let organics_haul = "2701ce42-2812-4ee2-b170-250a73d3c82a";
+        assert_eq!(
+            identify_freight_marker(&catalog, position, None, organics_haul, false),
+            Some("levski")
+        );
+        assert!(identify_freight_marker(&catalog, position, None, "", false).is_none());
+        assert!(identify_freight_marker(&catalog, position, None, organics_haul, true).is_none());
+    }
+}

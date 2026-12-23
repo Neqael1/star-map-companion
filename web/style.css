@@ -112,6 +112,13 @@ button:disabled { cursor: default; opacity: .55; }
 .check-label { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: .8rem; }
 .telemetry-controls { margin-top: 8px; }
 .telemetry-controls:has(> :not([hidden])) { margin-bottom: 8px; }
+.game-install-settings { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
+.game-install-settings h3 { margin: 0; font-size: .95rem; }
+.game-install-settings > p { font-size: .82rem; line-height: 1.45; color: var(--muted); }
+#game-install-form { display: grid; gap: 8px; }
+#game-install-path { margin-top: 5px; }
+.game-install-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+#game-install-status:empty { display: none; }
 dialog { background: var(--panel); color: inherit; border: 1px solid var(--border); border-radius: 12px; width: min(calc(100% - 28px), 580px); padding: 0; }
 dialog::backdrop { background: #050914bd; }
 .dialog-content > p { font-size: .84rem; line-height: 1.5; color: var(--muted); }

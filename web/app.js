@@ -21,7 +21,7 @@ let telemetryPhase = "idle";
 let currentContract;
 let dismissedContract;
 let loggedHauls = [];
-let readingLog = false;
+let gameLogRequest;
 const dismissedHauls = new Set();
 
 function element(tag, text, className) {
@@ -473,13 +473,21 @@ function applyLoggedHaul(mission, haul) {
   mission.log = log;
 }
 
-async function syncGameLog() {
-  if (readingLog) return;
-  readingLog = true;
+async function syncGameLog(refresh = false) {
+  if (gameLogRequest && !refresh) return;
+  gameLogRequest?.abort();
+  if (refresh) {
+    loggedHauls = [];
+    $("log-mission-status").hidden = true;
+  }
+  const request = new AbortController();
+  gameLogRequest = request;
   try {
-    const response = await fetch("/api/logged-hauls");
+    const response = await fetch("/api/logged-hauls", { signal: request.signal });
     if (!response.ok) return;
-    loggedHauls = await response.json();
+    const hauls = await response.json();
+    if (request.signal.aborted) return;
+    loggedHauls = hauls;
     const logStatus = $("log-mission-status");
     const statusText = loggedHauls.length ?
       plural(loggedHauls.length, "hauling contract") + " found in Game.log. Import updates automatically." :
@@ -513,7 +521,7 @@ async function syncGameLog() {
   } catch {
     // Telemetry and manual planning remain available without the game log.
   } finally {
-    readingLog = false;
+    if (gameLogRequest === request) gameLogRequest = null;
   }
 }
 
@@ -609,6 +617,54 @@ function renderTelemetryControls(message) {
   liveStatus.hidden = !active;
   liveStatus.textContent = telemetryPhase === "connected" ?
     "Telemetry connected. It adds details for the currently tracked contract." : message;
+}
+
+function renderGameInstallSettings(result, confirmation = "") {
+  const status = $("game-install-status");
+  $("game-install-path").value = result.configured_path ?? "";
+  const source = result.source === "configured" ? "Using the saved location" :
+    result.source === "environment" ? "Using STAR_MAP_GAME_LOG" : "Using automatic detection";
+  const log = result.log_path ? "Game.log at " + result.log_path + "." : "";
+  status.textContent = [confirmation, source + ".", log, result.error].filter(Boolean).join(" ");
+}
+
+async function loadGameInstallSettings() {
+  const status = $("game-install-status");
+  try {
+    const response = await fetch("/api/game-install");
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Could not load the Star Citizen installation setting.");
+    renderGameInstallSettings(result);
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
+async function saveGameInstallSettings(path) {
+  const status = $("game-install-status");
+  const save = $("game-install-form").querySelector('[type="submit"]');
+  const reset = $("game-install-auto");
+  if (save.disabled) return;
+  save.disabled = true;
+  reset.disabled = true;
+  status.textContent = "Checking the Star Citizen log location…";
+  try {
+    const response = path === null ? await fetch("/api/game-install", { method: "DELETE" }) :
+      await fetch("/api/game-install", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path }),
+      });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Could not update the Star Citizen installation location.");
+    renderGameInstallSettings(result, path === null ? "Automatic detection restored." : "Location saved.");
+    await syncGameLog(true);
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    save.disabled = false;
+    reset.disabled = false;
+  }
 }
 
 function resetMissionForm() {
@@ -774,7 +830,11 @@ function bind() {
   const dialog = $("telemetry-dialog");
   if (pairedView) {
     $("telemetry-form").hidden = true;
+    $("game-install-settings").hidden = true;
     $("telemetry-instructions").textContent = "This device follows the telemetry connection on your computer.";
+  } else {
+    $("game-install-settings").hidden = false;
+    loadGameInstallSettings();
   }
   $("open-telemetry").addEventListener("click", () => dialog.showModal());
   $("close-telemetry").addEventListener("click", () => dialog.close());
@@ -790,6 +850,16 @@ function bind() {
     live.forget();
     $("remember-passphrase").checked = false;
   });
+  $("game-install-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const path = $("game-install-path").value.trim();
+    if (!path) {
+      $("game-install-status").textContent = "Enter a game folder, channel folder, or full Game.log path.";
+      return;
+    }
+    void saveGameInstallSettings(path);
+  });
+  $("game-install-auto").addEventListener("click", () => void saveGameInstallSettings(null));
   $("use-game-start").addEventListener("click", () => {
     if (gameLocationId) setStart(gameLocationId);
     dialog.close();

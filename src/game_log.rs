@@ -43,7 +43,10 @@ struct MissionBuilder {
 }
 
 pub fn read_hauling() -> Result<Vec<LoggedMission>, String> {
-    let path = game_log_path()?;
+    let path = crate::settings::game_log_path()?;
+    if !path.is_file() {
+        return Err("The Star Citizen Game.log file is unavailable.".into());
+    }
     let mut file = File::open(&path).map_err(|_| {
         format!(
             "Could not open the Star Citizen Game.log at {}.",
@@ -72,17 +75,11 @@ pub fn read_hauling() -> Result<Vec<LoggedMission>, String> {
     Ok(parse_lines(text.lines()))
 }
 
-fn game_log_path() -> Result<PathBuf, String> {
-    if let Ok(path) = env::var("STAR_MAP_GAME_LOG")
-        && !path.trim().is_empty()
-    {
-        return Ok(PathBuf::from(path));
-    }
-
+pub(crate) fn default_log_path() -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
         let program_files = env::var_os("ProgramFiles").ok_or_else(|| {
-            "Set STAR_MAP_GAME_LOG to your Star Citizen LIVE Game.log.".to_owned()
+            "Enter your Star Citizen installation path to find Game.log.".to_owned()
         })?;
         return Ok(
             PathBuf::from(program_files).join("Roberts Space Industries/StarCitizen/LIVE/Game.log")
@@ -92,7 +89,7 @@ fn game_log_path() -> Result<PathBuf, String> {
     #[cfg(not(target_os = "windows"))]
     {
         let home = env::var_os("HOME").ok_or_else(|| {
-            "Set STAR_MAP_GAME_LOG to your Star Citizen LIVE Game.log.".to_owned()
+            "Enter your Star Citizen installation path to find Game.log.".to_owned()
         })?;
         Ok(PathBuf::from(home).join(
             "Games/star-citizen/drive_c/Program Files/Roberts Space Industries/StarCitizen/LIVE/Game.log",

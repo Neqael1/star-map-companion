@@ -4,6 +4,7 @@ mod game_log;
 mod mission;
 mod mobile_share;
 mod routing;
+mod settings;
 mod telemetry;
 mod telemetry_service;
 mod tray;
@@ -21,6 +22,7 @@ use axum::{
 use mission::{Action, Mission};
 use mobile_share::{MobileShare, ShareInvite};
 use serde::{Deserialize, Serialize};
+use settings::{GameInstallError, GameInstallStatus};
 use telemetry_service::{TelemetryService, TelemetryStatus};
 
 #[derive(Serialize, Deserialize)]
@@ -215,6 +217,11 @@ fn enabled_by_default() -> bool {
 #[derive(Clone)]
 struct InitialPhonePlan(Arc<Option<serde_json::Value>>);
 
+#[derive(Deserialize)]
+struct GameInstallRequest {
+    path: String,
+}
+
 #[derive(Clone)]
 struct PhoneSharing {
     share: MobileShare,
@@ -279,6 +286,41 @@ async fn forget_telemetry(
     Extension(service): Extension<TelemetryService>,
 ) -> Json<TelemetryStatus> {
     Json(service.forget().await)
+}
+
+async fn game_install_response(
+    operation: impl FnOnce() -> Result<GameInstallStatus, GameInstallError> + Send + 'static,
+) -> Result<Json<GameInstallStatus>, ApiError> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not access game installation settings.".into(),
+            )
+        })?
+        .map(Json)
+        .map_err(|error| {
+            let status = match error {
+                GameInstallError::InvalidPath(_) => StatusCode::UNPROCESSABLE_ENTITY,
+                GameInstallError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            api_error(status, error.to_string())
+        })
+}
+
+async fn game_install_status() -> Result<Json<GameInstallStatus>, ApiError> {
+    game_install_response(|| Ok(settings::game_install_status())).await
+}
+
+async fn configure_game_install(
+    Json(request): Json<GameInstallRequest>,
+) -> Result<Json<GameInstallStatus>, ApiError> {
+    game_install_response(move || settings::set_game_install(Some(&request.path))).await
+}
+
+async fn reset_game_install() -> Result<Json<GameInstallStatus>, ApiError> {
+    game_install_response(|| settings::set_game_install(None)).await
 }
 
 async fn initial_phone_plan(
@@ -399,7 +441,12 @@ async fn logged_hauls(
                 "Could not read Game.log.".into(),
             )
         })?
-        .map_err(|error| api_error(StatusCode::NOT_FOUND, error))?;
+        .map_err(|_| {
+            api_error(
+                StatusCode::NOT_FOUND,
+                "The Star Citizen game log is unavailable.".into(),
+            )
+        })?;
     let hauls = missions
         .into_iter()
         .filter_map(|mission| {
@@ -621,6 +668,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = common_routes()
         .route("/", get(|| async { Html(PAGE) }))
+        .route(
+            "/api/game-install",
+            get(game_install_status)
+                .put(configure_game_install)
+                .delete(reset_game_install),
+        )
         .route(
             "/api/telemetry",
             get(telemetry_status)

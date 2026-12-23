@@ -135,6 +135,20 @@
         <button type="button" id="forget-telemetry" class="button" hidden>Forget passphrase</button>
       </div>
       <p id="telemetry-feedback" class="message" role="status"></p>
+      <section id="game-install-settings" class="game-install-settings" hidden aria-labelledby="game-install-title">
+        <h3 id="game-install-title">Star Citizen installation</h3>
+        <p>Choose the game install folder, a LIVE or PTU folder, or the full path to Game.log. Select “Use automatic detection” to clear this setting.</p>
+        <form id="game-install-form">
+          <label class="field" for="game-install-path">Installation or Game.log path
+            <input id="game-install-path" type="text" autocomplete="off" spellcheck="false" placeholder="/path/to/StarCitizen/LIVE">
+          </label>
+          <div class="game-install-actions">
+            <button type="submit" class="button primary">Save location</button>
+            <button type="button" id="game-install-auto" class="button">Use automatic detection</button>
+          </div>
+        </form>
+        <p id="game-install-status" class="message" role="status"></p>
+      </section>
       <div id="snapshot" class="snapshot" hidden>
         <div><span class="kicker">Player location</span><p id="game-location"></p><button type="button" id="use-game-start" class="button">Set as start</button></div>
         <div><span class="kicker">Tracked contract</span><p id="game-contract"></p><p id="game-objective"></p><button type="button" id="prefill-objective" class="button">Review in mission form</button></div>

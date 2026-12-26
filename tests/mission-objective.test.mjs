@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
 const source = await readFile(new URL("../web/mission-objective.js", import.meta.url), "utf8");
-const { normalizeLocation, parseObjective, parsePickupLocations, parseDeliveryLocations } = await import(
+const { normalizeLocation, parseCargoDetails, parseObjective, parsePickupLocations, parseDeliveryLocations } = await import(
   "data:text/javascript;base64," + Buffer.from(source).toString("base64")
 );
 
@@ -41,6 +41,20 @@ test("reads pickup and delivery from a compact hauling objective", () => {
     parseObjective("Deliver 11 SCU of cargo from Baijini Point to Area 18", locations),
     { pickup: "baijini", delivery: "area18" },
   );
+});
+
+test("extracts cargo details only when a per-stop objective states them", () => {
+  assert.deepEqual(parseCargoDetails("Deliver 0/214 SCU of Carbon to Ruin Station above Pyro VI"), {
+    amount: 214, unit: "SCU", commodity: "Carbon", progress: 0,
+  });
+  assert.deepEqual(parseCargoDetails("Collect 18/36 boxes of Medical Supplies from Port Tressler"), {
+    amount: 36, unit: "boxes", commodity: "Medical Supplies", progress: 18,
+  });
+  assert.deepEqual(parseCargoDetails("Deliver 1/2 boxes to Area 18"), {
+    amount: 2, unit: "boxes", commodity: null, progress: 1,
+  });
+  assert.equal(parseCargoDetails("Collect cargo from Lorville"), null);
+  assert.equal(parseCargoDetails("unknown cargo objective"), null);
 });
 
 test("reads a collect-then-deliver objective with two aliases", () => {

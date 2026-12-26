@@ -30,14 +30,22 @@ pub struct Route {
     /// Number of system crossings in the planned route.
     pub total_jumps: usize,
     pub legs: Vec<RouteLeg>,
+    /// Optional final leg to a requested end location after all objectives.
+    pub end_leg: Option<EndLeg>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RouteLeg {
-    /// Index into the objectives passed to [`plan`].
+    /// Index into the objectives passed to [`plan_to`].
     pub objective: usize,
     pub cost: u32,
     /// Inclusive sequence of graph nodes, including both endpoints.
+    pub path: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EndLeg {
+    pub cost: u32,
     pub path: Vec<usize>,
 }
 
@@ -47,11 +55,23 @@ pub struct RouteLeg {
 /// Each leg first minimizes jump edges (system crossings), then minimizes its
 /// weighted travel cost. Cargo ordering minimizes total cost, then jump count,
 /// then distinct visits. The returned paths include intermediate graph nodes.
+#[cfg(test)]
 pub fn plan(
     node_count: usize,
     edges: &[TravelEdge],
     start: usize,
     objectives: &[Objective],
+) -> Result<Route, String> {
+    plan_to(node_count, edges, start, objectives, None)
+}
+
+/// Plans cargo objectives and optionally minimizes the final leg to `end`.
+pub fn plan_to(
+    node_count: usize,
+    edges: &[TravelEdge],
+    start: usize,
+    objectives: &[Objective],
+    end: Option<usize>,
 ) -> Result<Route, String> {
     if node_count == 0 || start >= node_count {
         return Err("start node is outside the graph".into());
@@ -63,6 +83,9 @@ pub fn plan(
         if edge.from >= node_count || edge.to >= node_count {
             return Err("edge endpoint is outside the graph".into());
         }
+    }
+    if end.is_some_and(|node| node >= node_count) {
+        return Err("end node is outside the graph".into());
     }
     for (index, objective) in objectives.iter().enumerate() {
         if objective.node >= node_count {
@@ -113,19 +136,21 @@ pub fn plan(
     }
 
     let count = objectives.len();
-    if count == 0 {
-        return Ok(Route {
-            total_cost: 0,
-            total_jumps: 0,
-            legs: Vec::new(),
-        });
-    }
-    let order = if count <= EXACT_OBJECTIVES {
-        exact_order(start, objectives, &distance)
+    let order = if count == 0 {
+        Some(Vec::new())
+    } else if count <= EXACT_OBJECTIVES {
+        exact_order(start, objectives, &distance, end)
     } else {
-        large_order(start, objectives, &distance)
+        large_order(start, objectives, &distance, end)
     }
-    .ok_or_else(|| "no route satisfies the dependencies and graph connectivity".to_string())?;
+    .ok_or_else(|| {
+        if end.is_some() {
+            "no route satisfies the dependencies, graph connectivity, and desired end location"
+                .to_string()
+        } else {
+            "no route satisfies the dependencies and graph connectivity".to_string()
+        }
+    })?;
 
     let mut legs = Vec::with_capacity(count);
     let mut total_cost = 0u32;
@@ -139,28 +164,58 @@ pub fn plan(
         total_jumps = total_jumps
             .checked_add(jumps)
             .ok_or("route jump count overflow")?;
-        let mut path = vec![from];
-        while from != to {
-            from = next[from][to].ok_or_else(|| "route reconstruction failed".to_string())?;
-            path.push(from);
-            if path.len() > node_count + 1 {
-                return Err("route reconstruction encountered a path cycle".into());
-            }
-        }
+        let path = reconstruct_path(&next, from, to)?;
+        from = to;
         legs.push(RouteLeg {
             objective,
             cost,
             path,
         });
     }
+    let end_leg = if let Some(to) = end {
+        let (jumps, cost) = distance[from][to]
+            .ok_or_else(|| "end location is unreachable after the cargo objectives".to_string())?;
+        total_cost = total_cost.checked_add(cost).ok_or("route cost overflow")?;
+        total_jumps = total_jumps
+            .checked_add(jumps)
+            .ok_or("route jump count overflow")?;
+        Some(EndLeg {
+            cost,
+            path: reconstruct_path(&next, from, to)?,
+        })
+    } else {
+        None
+    };
     Ok(Route {
         total_cost,
         total_jumps,
         legs,
+        end_leg,
     })
 }
 
-fn exact_order(start: usize, objectives: &[Objective], distance: &Distances) -> Option<Vec<usize>> {
+fn reconstruct_path(
+    next: &[Vec<Option<usize>>],
+    mut from: usize,
+    to: usize,
+) -> Result<Vec<usize>, String> {
+    let mut path = vec![from];
+    while from != to {
+        from = next[from][to].ok_or("route reconstruction failed")?;
+        path.push(from);
+        if path.len() > next.len() {
+            return Err("route reconstruction encountered a path cycle".into());
+        }
+    }
+    Ok(path)
+}
+
+fn exact_order(
+    start: usize,
+    objectives: &[Objective],
+    distance: &Distances,
+    end: Option<usize>,
+) -> Option<Vec<usize>> {
     let count = objectives.len();
     let state_count = 1usize << count;
     // Cost remains the primary cargo-ordering objective. Resolve cost ties by
@@ -215,7 +270,18 @@ fn exact_order(start: usize, objectives: &[Objective], distance: &Distances) -> 
 
     let full = state_count - 1;
     let (mut last, _) = (0..count)
-        .filter_map(|last| scores[full][last].map(|score| (last, score)))
+        .filter_map(|last| {
+            let (cost, jumps, visits) = scores[full][last]?;
+            let from = objectives[last].node;
+            let to = end.unwrap_or(from);
+            let (extra_jumps, extra_cost) = distance[from][to]?;
+            let score = (
+                u64::from(cost) + u64::from(extra_cost),
+                jumps + extra_jumps,
+                visits + usize::from(from != to),
+            );
+            Some((last, score))
+        })
         .min_by_key(|&(last, score)| (score, last))?;
 
     let mut order = Vec::with_capacity(count);
@@ -232,7 +298,12 @@ fn exact_order(start: usize, objectives: &[Objective], distance: &Distances) -> 
     Some(order)
 }
 
-fn large_order(start: usize, objectives: &[Objective], distance: &Distances) -> Option<Vec<usize>> {
+fn large_order(
+    start: usize,
+    objectives: &[Objective],
+    distance: &Distances,
+    end: Option<usize>,
+) -> Option<Vec<usize>> {
     let count = objectives.len();
     // One bit per action, never a table indexed by subsets. On directed maps,
     // anything we cannot reach after visiting a node must also be done first.
@@ -260,6 +331,12 @@ fn large_order(start: usize, objectives: &[Objective], distance: &Distances) -> 
             total.1 = total.1.checked_add(jumps)?;
             total.2 += usize::from(from != to);
             from = to;
+        }
+        if let Some(node) = end {
+            let (jumps, cost) = distance[from][node]?;
+            total.0 += u64::from(cost);
+            total.1 = total.1.checked_add(jumps)?;
+            total.2 += usize::from(from != node);
         }
         Some(total)
     };
@@ -332,7 +409,91 @@ fn large_order(start: usize, objectives: &[Objective], distance: &Distances) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Objective, TravelEdge, plan};
+    use super::{Objective, TravelEdge, plan, plan_to};
+
+    #[test]
+    fn fixed_end_station_changes_optimal_cargo_order_and_adds_final_leg() {
+        let objectives = [
+            Objective {
+                node: 1,
+                requires: vec![],
+            },
+            Objective {
+                node: 2,
+                requires: vec![],
+            },
+        ];
+        let graph = edges(&[
+            (0, 1, 1),
+            (0, 2, 2),
+            (1, 2, 1),
+            (2, 1, 1),
+            (1, 3, 1),
+            (2, 3, 20),
+        ]);
+        let open = plan(4, &graph, 0, &objectives).unwrap();
+        let fixed = plan_to(4, &graph, 0, &objectives, Some(3)).unwrap();
+        assert_eq!(
+            open.legs
+                .iter()
+                .map(|leg| leg.objective)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(
+            fixed
+                .legs
+                .iter()
+                .map(|leg| leg.objective)
+                .collect::<Vec<_>>(),
+            [1, 0]
+        );
+        assert_eq!(fixed.end_leg.as_ref().unwrap().path, [1, 3]);
+        assert_eq!(fixed.total_cost, 4);
+    }
+
+    #[test]
+    fn fixed_end_station_reports_unreachable_final_leg() {
+        let objective = [Objective {
+            node: 1,
+            requires: vec![],
+        }];
+        assert!(
+            plan_to(3, &edges(&[(0, 1, 1)]), 0, &objective, Some(2))
+                .unwrap_err()
+                .contains("desired end location")
+        );
+    }
+
+    #[test]
+    fn final_destination_without_cargo_keeps_navigation_and_arrival() {
+        let graph = [
+            TravelEdge {
+                from: 0,
+                to: 1,
+                cost: 4,
+                is_jump: false,
+            },
+            TravelEdge {
+                from: 1,
+                to: 2,
+                cost: 3,
+                is_jump: true,
+            },
+            TravelEdge {
+                from: 2,
+                to: 3,
+                cost: 2,
+                is_jump: false,
+            },
+        ];
+        let crossing = plan_to(4, &graph, 0, &[], Some(3)).unwrap();
+        assert_eq!(crossing.end_leg.unwrap().path, [0, 1, 2, 3]);
+        assert_eq!((crossing.total_cost, crossing.total_jumps), (9, 1));
+        let arrived = plan_to(4, &graph, 3, &[], Some(3)).unwrap();
+        assert_eq!(arrived.end_leg.unwrap().path, [3]);
+        assert_eq!(arrived.total_cost, 0);
+    }
 
     fn edges(items: &[(usize, usize, u32)]) -> Vec<TravelEdge> {
         items

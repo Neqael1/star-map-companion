@@ -43,6 +43,25 @@ struct MissionBuilder {
 }
 
 pub fn read_hauling() -> Result<Vec<LoggedMission>, String> {
+    let contents = read_log_tail()?;
+    Ok(parse_lines_with(
+        String::from_utf8_lossy(&contents).lines(),
+        false,
+    ))
+}
+
+/// Read the most recently accepted missions still represented in the retained Game.log tail.
+/// Missions with no recoverable cargo markers are included so their recorded objective text
+/// remains available as test data.
+pub fn read_recent_accepted(limit: usize) -> Result<Vec<LoggedMission>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let contents = read_log_tail()?;
+    Ok(last_accepted(&contents, limit))
+}
+
+fn read_log_tail() -> Result<Vec<u8>, String> {
     let path = crate::settings::game_log_path()?;
     if !path.is_file() {
         return Err("The Star Citizen Game.log file is unavailable.".into());
@@ -71,8 +90,14 @@ pub fn read_hauling() -> Result<Vec<LoggedMission>, String> {
         contents.drain(..=newline);
     }
 
-    let text = String::from_utf8_lossy(&contents);
-    Ok(parse_lines(text.lines()))
+    Ok(contents)
+}
+
+fn last_accepted(contents: &[u8], limit: usize) -> Vec<LoggedMission> {
+    let text = String::from_utf8_lossy(contents);
+    let missions = parse_lines_with(text.lines(), true);
+    let start = missions.len().saturating_sub(limit);
+    missions.into_iter().skip(start).collect()
 }
 
 pub(crate) fn default_log_path() -> Result<PathBuf, String> {
@@ -97,11 +122,34 @@ pub(crate) fn default_log_path() -> Result<PathBuf, String> {
     }
 }
 
+#[cfg(test)]
 fn parse_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<LoggedMission> {
+    parse_lines_with(lines, false)
+}
+
+fn parse_lines_with<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    include_ended: bool,
+) -> Vec<LoggedMission> {
     let mut missions = HashMap::<String, MissionBuilder>::new();
     let mut ended = HashSet::new();
+    let mut accepted_order = Vec::new();
+    let mut accepted_without_id = 0usize;
 
     for line in lines {
+        if include_ended
+            && line.contains("<SHUDEvent_OnNotification>")
+            && let Some(title) = notification_title(line, "Contract Accepted:")
+        {
+            let id = field(line, "MissionId").unwrap_or_else(|| {
+                accepted_without_id += 1;
+                format!("accepted-history-{}", accepted_without_id)
+            });
+            accepted_order.retain(|accepted| accepted != &id);
+            accepted_order.push(id.clone());
+            missions.entry(id).or_default().title = title;
+            continue;
+        }
         if line.contains("<EndMission>")
             && let Some(id) = field(line, "MissionId")
         {
@@ -182,41 +230,64 @@ fn parse_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<LoggedMission> {
         }
     }
 
-    let mut missions: Vec<_> = missions
+    let mut parsed = missions
         .into_iter()
+        .filter(|(id, _mission)| include_ended || !ended.contains(id))
         .filter(|(id, mission)| {
-            !ended.contains(id) && (!mission.pickups.is_empty() || !mission.deliveries.is_empty())
+            if include_ended {
+                accepted_order.contains(id)
+            } else {
+                !mission.pickups.is_empty() || !mission.deliveries.is_empty()
+            }
         })
         .map(|(id, mission)| {
             let mut pickups = mission.pickups;
             let mut deliveries = mission.deliveries;
             for (marker, objective_id) in pickups.iter_mut().zip(&mission.pickup_objective_ids) {
                 marker.objective = mission.named_objectives.get(objective_id).cloned();
-                marker.completed = mission.completed_objectives.contains(objective_id);
+                marker.completed =
+                    !include_ended && mission.completed_objectives.contains(objective_id);
             }
             for (marker, objective_id) in deliveries.iter_mut().zip(&mission.delivery_objective_ids)
             {
                 marker.objective = mission.named_objectives.get(objective_id).cloned();
-                marker.completed = mission.completed_objectives.contains(objective_id);
+                marker.completed =
+                    !include_ended && mission.completed_objectives.contains(objective_id);
             }
-            LoggedMission {
-                id,
+            let logged = LoggedMission {
+                id: id.clone(),
                 definition: mission.definition,
                 template: mission.template,
                 title: mission.title,
                 pickups,
                 deliveries,
                 objective: mission.objective,
-            }
+            };
+            (id, logged)
         })
-        .collect();
-    missions.sort_by(|left, right| left.id.cmp(&right.id));
+        .collect::<HashMap<_, _>>();
+    let mut missions = if include_ended {
+        accepted_order
+            .into_iter()
+            .filter_map(|id| parsed.remove(&id))
+            .collect::<Vec<_>>()
+    } else {
+        parsed.into_values().collect::<Vec<_>>()
+    };
+    if !include_ended {
+        missions.sort_by(|left, right| left.id.cmp(&right.id));
+    }
     missions
 }
 
 fn field(line: &str, name: &str) -> Option<String> {
-    let rest = line.get(line.find(name)? + name.len()..)?;
-    let value = rest.get(rest.find('[')? + 1..)?;
+    let (_, rest) = line.split_once(name)?;
+    let rest = rest.trim_start();
+    let value = rest
+        .strip_prefix(':')
+        .unwrap_or(rest)
+        .trim_start()
+        .strip_prefix('[')?;
     let end = value.find(']')?;
     let value = value[..end].trim_matches(['[', ']', ' ']);
     (!value.is_empty()).then(|| value.to_owned())
@@ -262,7 +333,7 @@ fn explicitly_completed(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_lines;
+    use super::{last_accepted, parse_lines, parse_lines_with};
 
     #[test]
     fn collects_multiple_unique_pickups_and_delivery_and_ignores_duplicate_marker() {
@@ -292,6 +363,59 @@ mod tests {
             r#"<CLocalMissionPhaseMarker::CreateMarker> missionId [run-2], contract [Bounty], objectiveId [target_run-2_0], position [x: 1, y: 2, z: 4]"#,
         ];
         assert!(parse_lines(lines.into_iter()).is_empty());
+    }
+
+    #[test]
+    fn recent_accepted_history_keeps_acceptance_order_and_ended_missions() {
+        let lines = [
+            r#"<SHUDEvent_OnNotification> Added notification "Contract Accepted: First Haul" [10] to queue. MissionId: [run-1], ObjectiveId: []"#,
+            r#"<UpdateNotificationItem> Updated "Contract Accepted: First Haul""#,
+            r#"<CLocalMissionPhaseMarker::CreateMarker> missionId [run-1], contract [HaulCargo], objectiveId [pickup_run-1_0], position [x: 1, y: 2, z: 3]"#,
+            r#"<ObjectiveCompleted> missionId [run-1], objectiveId [pickup_run-1_0]"#,
+            r#"<EndMission> MissionId[run-1] CompletionType[Complete]"#,
+            r#"<SHUDEvent_OnNotification> Added notification "Contract Accepted: Second Haul" [10] to queue. MissionId: [[run-2]], ObjectiveId: []"#,
+        ];
+        let missions = parse_lines_with(lines.into_iter(), true);
+        assert_eq!(
+            missions
+                .iter()
+                .map(|mission| mission.id.as_str())
+                .collect::<Vec<_>>(),
+            ["run-1", "run-2"]
+        );
+        assert!(!missions[0].pickups[0].completed);
+        assert!(missions[1].pickups.is_empty());
+    }
+
+    #[test]
+    fn recent_accepted_history_keeps_last_accepted_not_highest_ids() {
+        let lines = [
+            r#"<SHUDEvent_OnNotification> Added notification "Contract Accepted: Newer" [10] MissionId: [[z-id]], ObjectiveId: []"#,
+            r#"<SHUDEvent_OnNotification> Added notification "Contract Accepted: Older" [10] MissionId: [[a-id]], ObjectiveId: []"#,
+        ];
+        let missions = parse_lines_with(lines.into_iter(), true);
+        assert_eq!(missions[0].id, "z-id");
+        assert_eq!(missions[1].id, "a-id");
+    }
+
+    #[test]
+    fn recent_accepted_history_keeps_title_only_acceptances_and_applies_limit() {
+        let lines = [
+            r#"<SHUDEvent_OnNotification> Added notification "Contract Accepted: First" [10] MissionId: [[run-1]], ObjectiveId: []"#,
+            r#"<SHUDEvent_OnNotification> Added notification "Contract Accepted: Unlinked second" [10] to queue."#,
+            r#"<SHUDEvent_OnNotification> Added notification "Contract Accepted: Third" [10] to queue."#,
+        ];
+        let parsed = last_accepted(lines.join("\n").as_bytes(), 2);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].title, "Unlinked second");
+        assert_eq!(parsed[1].title, "Third");
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|mission| mission.id.as_str())
+                .collect::<Vec<_>>(),
+            ["accepted-history-1", "accepted-history-2"]
+        );
     }
 
     #[test]

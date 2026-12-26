@@ -25,6 +25,8 @@ Levski is a landing zone on the asteroid Delamar in Nyx. Routes to the hub use L
 
 The map arrows follow the numbered cargo visits and show the departure and arrival gates for system crossings. Drag the starmap to pan. Use the zoom controls or Ctrl+scroll to change scale, and **Fit** to reset the view. **Locate** centers the selected visit in its system chart.
 
+Choose a **Final destination** in the flight plan to end at a specific station or outpost after the cargo stops. The optimizer includes the cost and jumps of getting there. A final destination can also be used on its own to plot a trip without cargo.
+
 ## Use a phone or tablet
 
 On the computer running the companion, choose **Open on phone** and **Start phone sharing**. Scan the code from a phone or tablet on the same trusted local network. The QR code pairs that browser with the companion. Its first visit copies your current plan, and later edits are saved in that browser. Paired devices receive telemetry from the game computer. **Stop sharing** closes mobile access. If the address shown is for the wrong network, set `STAR_MAP_LAN_IP` to the computer's private IPv4 address before starting the companion.
@@ -46,6 +48,22 @@ The client defaults to `127.0.0.1:2942`. Set `STAR_MAP_TELEMETRY_PORT` to use an
 
 Each mission can have several pickups and deliveries. Use **Add pickup**, **Add delivery**, or **Paste contract text** to fill named stops. The route plans outstanding pickups before that mission's deliveries, and records completion separately at each destination.
 
+The flight plan lists the mission, commodity, and quantity for each pickup or delivery when those details are available in the game objective. Use **Edit stops** to fill missing cargo. Enter one item per line, such as `24 SCU of Carbon`. Cargo with a name or a box count can appear in the checklist while its SCU amount is still unknown.
+
+## Plan cargo loading
+
+Select the **Drake Caterpillar** or **Gatac Railen** under **Cargo loading**. Follow each pickup's suggested bay assignments in the flight plan. Each assignment includes the commodity, SCU, and delivery stop, and the delivery shows which bays to unload. The bay cards show assigned cargo currently aboard. The plan frees space after each delivery and flags cargo whose destination, amount, or capacity needs review. Mark a pickup complete to keep its bay assignments as the route updates.
+
+The Caterpillar has an 80-SCU front bay and four 124-SCU side bays numbered from the nose. The Railen has four 128-SCU upper and lower grids and two 64-SCU side grids. Assignments use the known SCU volumes of selected missions and show each bay's container limit. Check actual container sizes, grid fit, and other cargo aboard before loading. [Caterpillar grid data](https://github.com/sccargospace/sc-cargo.space/blob/1a09a8e32a105fe0ea65c24b8319a006b3b74ffe/src/grids/caterpillar.json) · [Railen grid data](https://github.com/sccargospace/sc-cargo.space/blob/1a09a8e32a105fe0ea65c24b8319a006b3b74ffe/src/grids/railen.json)
+
+Use **Enter boxes** beside a pickup when the log lacks its quantities or you want a grid-fit check. The resource field suggests commodities found in the mission. Enter counts for the box sizes you have, and choose the delivery if the mission has several. The planner tries to keep the boxes in one bay, then tries several bays using whole boxes. It checks each grid's dimensions and the bay's size limit with boxes kept upright. Cargo entered as SCU alone uses a volume estimate. [Standard container dimensions](https://versetoolkit.com/cargo/)
+
+Open **Show load map** on a pickup or **Show unload map** on a delivery to highlight that action's boxes. Choose a bay and stack level, then select a box to see its resource, mission, delivery, and numbered grid position. Other cargo with known box positions stays visible for reference. The cargo loading cards also have **View bay** for the assigned cargo already aboard. Enter box counts to see exact grid cells for an estimated SCU load.
+
+## Game log imports
+
+On the game computer, choose **Test recent missions** in the mission queue to load up to ten of the latest contract acceptances still recorded in `Game.log`. The test queue starts recovered actions as incomplete so you can replay the route. Use **Reload last 10** to read the log again and **Return to live queue** to resume the usual plan and imports.
+
 The companion reads active hauling contracts from local `Game.log`. It matches all three marker coordinates against bundled zone-relative reference points, including on intersystem contracts. References cover known surface sites and Lagrange stations where the coordinate frame has been confirmed against game markers. Named objective text can fill other stops across Stanton, Pyro, and Nyx. If a marker remains ambiguous or unmapped, use **Review stops** before adding the haul to a route. The reference coordinates identify known sites and do not determine the chart's schematic positions. [Hauling log format examples](https://github.com/verdantnebula/sc-tracker#how-it-works-cargo-log-parsing) · [Star Citizen Wiki position data](https://api.star-citizen.wiki/api/locations/positions)
 
 ### Change the Star Citizen installation
@@ -54,9 +72,9 @@ On the computer running the companion, go to **Game telemetry → Star Citizen i
 
 ## Route model
 
-The planner supports up to 128 pending cargo actions across the selected missions. Each remaining pickup or delivery counts as one action, and several actions can share a visit. For each cargo leg, the planner minimizes system crossings and then travel cost. It optimizes the order under pickup-before-delivery constraints, favoring lower total route points, then fewer jumps, then fewer visits. The order is exact for up to 16 actions using the planner's estimated travel costs. Larger plans use a bounded search and show **Approximate order** in the flight plan. The route ends at the last objective.
+The planner supports up to 128 pending cargo actions across the selected missions. Each remaining pickup or delivery counts as one action, and several actions can share a visit. For each leg, the planner minimizes system crossings and then travel cost. It optimizes the order under pickup-before-delivery constraints, favoring lower total route points, then fewer jumps, then fewer visits. The order is exact for up to 16 actions using the planner's estimated travel costs. Larger plans use a bounded search and show **Approximate order** in the flight plan. The route ends at the final destination when set, or at the last objective.
 
-[The map catalog](data/map.json) covers selected ports, settlements, and jump points. The chart uses hand-placed 2D positions and estimated travel weights. Station separation, bearing, and relative proximity can differ from the in-game map. Route points estimate the planner's cost and do not represent distance or travel time. The planner does not model fuel, load capacity, deadlines, access requirements, or live quantum conditions. [RSI location guide](https://support.robertsspaceindustries.com/hc/en-us/articles/360008085873-Locations-in-Star-Citizen) · [Nyx system reference](https://robertsspaceindustries.com/galactapedia/article/0jGxP6kpG3-nyx-system)
+[The map catalog](data/map.json) covers selected ports, settlements, and jump points. The chart uses hand-placed 2D positions and estimated travel weights. Station separation, bearing, and relative proximity can differ from the in-game map. Route points estimate the planner's cost and do not represent distance or travel time. Cargo bay suggestions are calculated for the planned order. Route costs use map travel weights rather than fuel, deadlines, access requirements, or live quantum conditions. [RSI location guide](https://support.robertsspaceindustries.com/hc/en-us/articles/360008085873-Locations-in-Star-Citizen) · [Nyx system reference](https://robertsspaceindustries.com/galactapedia/article/0jGxP6kpG3-nyx-system)
 
 Surface coverage includes Stanton mining and logistics outposts, Pyro cargo and delivery sites, and five documented freight locations on Nyx I. Some contract-generated destinations are still outside the catalog. Zoom in on a system chart for more outpost labels. [Stanton hauling contract locations](https://api.star-citizen.wiki/missions/2e590f88-eebb-4506-8167-f82b37e3881a?version=4.8.1-LIVE.11952564) · [Pyro trade terminals](https://sccargodeck.com/en/pyro-trade-routes) · [Nyx I freight locations](https://www.starcitizen.support/lieu/nyx-i)
 

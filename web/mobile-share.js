@@ -24,8 +24,9 @@ function readPlan() {
   try {
     const plan = JSON.parse(localStorage.getItem(planStorageKey));
     if (plan && typeof plan.start === "string" && Array.isArray(plan.missions)) {
-      const { start, missions, followGame } = plan;
-      return { start, missions, followGame };
+      const { start, end, ship, placements, missions, followGame } = plan;
+      const aboard = ship && placements?.[ship] ? { [ship]: placements[ship] } : {};
+      return { start, end, ship, placements: aboard, missions, followGame };
     }
   } catch {
     // The mobile browser can open an empty plan on its own.

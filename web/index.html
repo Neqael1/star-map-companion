@@ -22,6 +22,7 @@
 
   <nav class="quick-nav" aria-label="Page sections">
     <a href="#route-title">Flight plan</a>
+    <a href="#loading-title">Cargo loading</a>
     <a href="#missions-title">Mission queue</a>
   </nav>
 
@@ -57,6 +58,7 @@
       </div>
       <div class="route-content">
         <label class="field start-field">Starting location<select id="start"></select></label>
+        <label class="field end-field">Final destination<select id="end-location"></select></label>
         <label class="check-label follow-location"><input id="follow-game-location" type="checkbox" checked>Follow game location</label>
         <p id="location-follow-status" class="message" role="status" hidden></p>
         <div id="next-step" class="next-step" hidden>
@@ -77,17 +79,35 @@
       </div>
     </aside>
 
+    <section class="panel loading-panel" id="cargo-loading" aria-labelledby="loading-title">
+      <div class="panel-header">
+        <h2 id="loading-title">Cargo loading</h2>
+        <label class="field ship-field" for="cargo-ship">Ship
+          <select id="cargo-ship"><option value="">Choose a ship</option></select>
+        </label>
+      </div>
+      <div class="loading-content">
+        <p id="loading-status" class="message" role="status">Choose your ship to plan cargo bay assignments.</p>
+        <div id="loading-bays" class="loading-bays"></div>
+        <ul id="loading-warnings" class="loading-warnings" aria-label="Cargo loading notes"></ul>
+      </div>
+    </section>
+
     <section class="panel queue" id="mission-queue" aria-labelledby="missions-title">
       <div class="panel-header">
         <h2 id="missions-title">Mission queue</h2>
         <div class="queue-controls">
           <span id="mission-count" class="metric">0 selected</span>
+          <a id="open-recent-missions" class="button" href="/?queue=recent">Test recent missions</a>
+          <a id="return-live-missions" class="button" href="/" hidden>Return to live queue</a>
+          <button type="button" id="reload-recent-missions" class="button" hidden>Reload last 10</button>
           <button type="button" id="select-missions" class="button">Select all</button>
           <button type="button" id="clear-missions" class="button">Clear selection</button>
         </div>
       </div>
       <div class="queue-body">
         <p id="log-mission-status" class="message live-mission-status" role="status" hidden></p>
+        <p id="recent-mission-status" class="message live-mission-status" role="status" hidden></p>
         <p id="live-mission-status" class="message live-mission-status" role="status" hidden></p>
         <form id="mission-form" class="mission-form">
           <label class="field title-field">Mission name<input id="mission-title" maxlength="100" placeholder="e.g. Medical supplies" required></label>
@@ -172,6 +192,66 @@
         <div id="mobile-share-qr" class="mobile-share-qr" aria-label="QR code to open the companion on your phone"></div>
         <label class="field">Phone link<input id="mobile-share-url" type="url" readonly></label>
       </div>
+    </div>
+  </dialog>
+
+  <dialog id="cargo-diagram" aria-labelledby="cargo-diagram-title" aria-describedby="cargo-diagram-context">
+    <div class="panel-header cargo-diagram-header">
+      <div><h2 id="cargo-diagram-title"></h2><p id="cargo-diagram-context"></p></div>
+      <button type="button" id="cargo-diagram-close" class="button">Close</button>
+    </div>
+    <div class="cargo-diagram-body">
+      <aside class="cargo-ship-view">
+        <h3 id="cargo-diagram-ship"></h3>
+        <p id="cargo-diagram-orientation"></p>
+        <div id="cargo-diagram-bays" class="cargo-bay-selector" role="group" aria-label="Cargo bays"></div>
+      </aside>
+      <section class="cargo-diagram-detail" aria-labelledby="cargo-diagram-bay-name">
+        <div class="cargo-diagram-detail-header">
+          <h3 id="cargo-diagram-bay-name"></h3>
+          <span id="cargo-diagram-bay-total"></span>
+        </div>
+        <div id="cargo-diagram-legend" class="cargo-diagram-legend" aria-label="Grid legend"></div>
+        <div id="cargo-diagram-layers" class="cargo-layer-selector" role="group" aria-label="Cargo stack level"></div>
+        <div id="cargo-diagram-grids" class="cargo-diagram-grids"></div>
+        <p id="cargo-diagram-crate" class="cargo-crate-detail" role="status"></p>
+        <ul id="cargo-diagram-notes" class="cargo-diagram-notes"></ul>
+      </section>
+    </div>
+  </dialog>
+
+  <dialog id="crate-dialog" aria-labelledby="crate-dialog-title" aria-describedby="crate-dialog-help">
+    <div class="panel-header crate-dialog-header">
+      <h2 id="crate-dialog-title">Enter cargo boxes</h2>
+      <button type="button" id="crate-dialog-close" class="button" aria-label="Close cargo box entry">Close</button>
+    </div>
+    <div class="dialog-content crate-dialog-content">
+      <p id="crate-dialog-help">Enter the cargo resource and the number of boxes by size for this pickup.</p>
+      <p id="crate-context" class="crate-context" role="status"></p>
+      <form id="crate-form">
+        <label class="field" for="crate-resource">Resource
+          <input id="crate-resource" name="resource" type="text" list="crate-resource-options" autocomplete="off" maxlength="100" placeholder="Start typing a resource" required>
+          <datalist id="crate-resource-options"></datalist>
+        </label>
+        <label class="field" id="crate-destination-field" for="crate-destination" hidden>Deliver to
+          <select id="crate-destination" name="destination"></select>
+        </label>
+        <fieldset class="crate-size-fieldset">
+          <legend>Boxes by size (SCU)</legend>
+          <div id="crate-sizes" class="crate-sizes" aria-describedby="crate-size-help"></div>
+          <p id="crate-size-help" class="crate-size-help">Leave sizes you do not need at zero.</p>
+        </fieldset>
+        <p id="crate-total" class="crate-total" role="status">0 SCU</p>
+        <p id="crate-feedback" class="message crate-feedback" role="status" aria-live="polite"></p>
+        <section class="crate-saved" aria-labelledby="crate-saved-title">
+          <h3 id="crate-saved-title">Boxes entered for this pickup</h3>
+          <ul id="crate-list" class="crate-list" aria-label="Saved cargo box entries"></ul>
+        </section>
+        <div class="crate-form-actions">
+          <button type="submit" id="crate-save" class="button primary">Save boxes</button>
+          <button type="button" id="crate-clear" class="button crate-clear">Clear fields</button>
+        </div>
+      </form>
     </div>
   </dialog>
 </body>

@@ -1,0 +1,131 @@
+{
+  "ships": [
+    {
+      "id": "caterpillar",
+      "name": "Drake Caterpillar",
+      "source": "https://github.com/sccargospace/sc-cargo.space/blob/1a09a8e32a105fe0ea65c24b8319a006b3b74ffe/src/grids/caterpillar.json",
+      "layout_source": "https://starcitizen.tools/Caterpillar",
+      "capacity": 576,
+      "orientation": "Side bays are numbered from the nose toward the engines.",
+      "bays": [
+        {
+          "id": "front",
+          "name": "Front bay",
+          "overview": { "column": 1, "row": 1 },
+          "capacity": 80,
+          "max_container_scu": 16,
+          "grids": [
+            { "name": "Main grid", "offset": { "x": 1, "y": 0, "z": 0 }, "width": 5, "height": 2, "length": 6 },
+            { "name": "Upper end grid", "offset": { "x": 1, "y": 2, "z": 0 }, "width": 5, "height": 1, "length": 4 }
+          ]
+        },
+        {
+          "id": "bay-1",
+          "name": "Bay 1",
+          "overview": { "column": 1, "row": 2 },
+          "capacity": 124,
+          "max_container_scu": 24,
+          "grids": [
+            { "name": "Side strip", "offset": { "x": 0, "y": 0, "z": 9 }, "width": 1, "height": 2, "length": 4 },
+            { "name": "Main grid", "offset": { "x": 1, "y": 0, "z": 9 }, "width": 6, "height": 4, "length": 4 },
+            { "name": "End strip", "offset": { "x": 2, "y": 0, "z": 13 }, "width": 5, "height": 4, "length": 1 }
+          ]
+        },
+        {
+          "id": "bay-2",
+          "name": "Bay 2",
+          "overview": { "column": 1, "row": 3 },
+          "capacity": 124,
+          "max_container_scu": 24,
+          "grids": [
+            { "name": "Side strip", "offset": { "x": 0, "y": 0, "z": 18 }, "width": 1, "height": 2, "length": 4 },
+            { "name": "Main grid", "offset": { "x": 1, "y": 0, "z": 18 }, "width": 6, "height": 4, "length": 4 },
+            { "name": "End strip", "offset": { "x": 2, "y": 0, "z": 22 }, "width": 5, "height": 4, "length": 1 }
+          ]
+        },
+        {
+          "id": "bay-3",
+          "name": "Bay 3",
+          "overview": { "column": 1, "row": 4 },
+          "capacity": 124,
+          "max_container_scu": 24,
+          "grids": [
+            { "name": "Side strip", "offset": { "x": 0, "y": 0, "z": 27 }, "width": 1, "height": 2, "length": 4 },
+            { "name": "Main grid", "offset": { "x": 1, "y": 0, "z": 27 }, "width": 6, "height": 4, "length": 4 },
+            { "name": "End strip", "offset": { "x": 2, "y": 0, "z": 31 }, "width": 5, "height": 4, "length": 1 }
+          ]
+        },
+        {
+          "id": "bay-4",
+          "name": "Bay 4",
+          "overview": { "column": 1, "row": 5 },
+          "capacity": 124,
+          "max_container_scu": 24,
+          "grids": [
+            { "name": "Side strip", "offset": { "x": 0, "y": 0, "z": 36 }, "width": 1, "height": 2, "length": 4 },
+            { "name": "Main grid", "offset": { "x": 1, "y": 0, "z": 36 }, "width": 6, "height": 4, "length": 4 },
+            { "name": "End strip", "offset": { "x": 2, "y": 0, "z": 40 }, "width": 5, "height": 4, "length": 1 }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "railen",
+      "name": "Gatac Railen",
+      "source": "https://github.com/sccargospace/sc-cargo.space/blob/1a09a8e32a105fe0ea65c24b8319a006b3b74ffe/src/grids/railen.json",
+      "layout_source": "https://scblueprintfinder.duckdns.org/vehicles/gatac-railen/",
+      "capacity": 640,
+      "orientation": "Read left and right from behind the ship, facing the nose.",
+      "bays": [
+        {
+          "id": "upper-left",
+          "name": "Upper left",
+          "overview": { "column": 2, "row": 1 },
+          "capacity": 128,
+          "max_container_scu": 32,
+          "grids": [{ "name": "Upper grid", "offset": { "x": 4, "y": 0, "z": 0 }, "width": 4, "height": 4, "length": 8 }]
+        },
+        {
+          "id": "upper-right",
+          "name": "Upper right",
+          "overview": { "column": 3, "row": 1 },
+          "capacity": 128,
+          "max_container_scu": 32,
+          "grids": [{ "name": "Upper grid", "offset": { "x": 10, "y": 0, "z": 0 }, "width": 4, "height": 4, "length": 8 }]
+        },
+        {
+          "id": "lower-left",
+          "name": "Lower left",
+          "overview": { "column": 2, "row": 2 },
+          "capacity": 128,
+          "max_container_scu": 32,
+          "grids": [{ "name": "Lower grid", "offset": { "x": 4, "y": 0, "z": 10 }, "width": 4, "height": 4, "length": 8 }]
+        },
+        {
+          "id": "lower-right",
+          "name": "Lower right",
+          "overview": { "column": 3, "row": 2 },
+          "capacity": 128,
+          "max_container_scu": 32,
+          "grids": [{ "name": "Lower grid", "offset": { "x": 10, "y": 0, "z": 10 }, "width": 4, "height": 4, "length": 8 }]
+        },
+        {
+          "id": "left-side",
+          "name": "Left side",
+          "overview": { "column": 1, "row": 1 },
+          "capacity": 64,
+          "max_container_scu": 32,
+          "grids": [{ "name": "Side strip", "offset": { "x": 0, "y": 0, "z": 0 }, "width": 2, "height": 4, "length": 8 }]
+        },
+        {
+          "id": "right-side",
+          "name": "Right side",
+          "overview": { "column": 4, "row": 1 },
+          "capacity": 64,
+          "max_container_scu": 32,
+          "grids": [{ "name": "Side strip", "offset": { "x": 16, "y": 0, "z": 0 }, "width": 2, "height": 4, "length": 8 }]
+        }
+      ]
+    }
+  ]
+}

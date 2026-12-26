@@ -138,6 +138,8 @@ impl Catalog {
 #[derive(Deserialize)]
 struct PlanRequest {
     start: String,
+    #[serde(default)]
+    end_location: Option<String>,
     missions: Vec<Mission>,
 }
 
@@ -159,17 +161,40 @@ struct Plan<'a> {
     total_jumps: usize,
     exact: bool,
     stops: Vec<Stop<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end: Option<EndStop<'a>>,
+}
+
+#[derive(Serialize)]
+struct EndStop<'a> {
+    location: &'a str,
+    cost: u32,
+    path: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approach: Option<&'a str>,
 }
 
 fn make_plan(catalog: &Catalog, request: &PlanRequest) -> Result<String, String> {
     let start = catalog.node(&request.start)?;
+    let end = request
+        .end_location
+        .as_deref()
+        .map(|id| -> Result<usize, String> {
+            let node = catalog.node(id)?;
+            if catalog.locations[node].kind == "body" {
+                return Err("Choose a station or outpost as the desired end location.".into());
+            }
+            Ok(node)
+        })
+        .transpose()?;
     let (objectives, labels) = mission::objectives(&request.missions, |id| catalog.cargo_node(id))?;
 
-    let route = routing::plan(
+    let route = routing::plan_to(
         catalog.locations.len(),
         &catalog.graph_edges()?,
         start,
         &objectives,
+        end,
     )?;
     let stops = route
         .legs
@@ -193,11 +218,22 @@ fn make_plan(catalog: &Catalog, request: &PlanRequest) -> Result<String, String>
         })
         .collect();
 
+    let end = route.end_leg.map(|leg| EndStop {
+        location: &catalog.locations[*leg.path.last().unwrap_or(&start)].id,
+        cost: leg.cost,
+        approach: catalog.approach_body(&leg.path),
+        path: leg
+            .path
+            .into_iter()
+            .map(|node| catalog.locations[node].id.as_str())
+            .collect(),
+    });
     serde_json::to_string(&Plan {
         total_cost: route.total_cost,
         total_jumps: route.total_jumps,
         exact: objectives.len() <= routing::EXACT_OBJECTIVES,
         stops,
+        end,
     })
     .map_err(|error| error.to_string())
 }
@@ -430,10 +466,59 @@ fn declared_stop_counts(template: &str) -> Option<(usize, usize)> {
     Some((count(pickup)?, count(delivery)?))
 }
 
-async fn logged_hauls(
-    State(catalog): State<Arc<Catalog>>,
-) -> Result<Json<Vec<LoggedHaul>>, ApiError> {
-    let missions = tokio::task::spawn_blocking(game_log::read_hauling)
+fn map_logged_mission(catalog: &Catalog, mission: game_log::LoggedMission) -> LoggedHaul {
+    let template = mission.template.to_ascii_lowercase();
+    let system = template.starts_with("redwind_pyro_").then_some("Pyro");
+    let markers = |items: Vec<game_log::Marker>, pickup| {
+        items
+            .into_iter()
+            .map(|marker| {
+                let location = identify_freight_marker(
+                    catalog,
+                    marker.position,
+                    system,
+                    &mission.definition,
+                    pickup,
+                )
+                .map(str::to_owned);
+                LoggedStop {
+                    location,
+                    completed: marker.completed,
+                    objective: marker.objective,
+                }
+            })
+            .collect()
+    };
+    let mut pickups: Vec<_> = markers(mission.pickups, true);
+    let mut deliveries: Vec<_> = markers(mission.deliveries, false);
+    if let Some((expected_pickups, expected_deliveries)) = declared_stop_counts(&template) {
+        for (stops, expected) in [
+            (&mut pickups, expected_pickups),
+            (&mut deliveries, expected_deliveries),
+        ] {
+            while stops.len() < expected {
+                stops.push(LoggedStop {
+                    location: None,
+                    completed: false,
+                    objective: None,
+                });
+            }
+        }
+    }
+    LoggedHaul {
+        id: mission.id,
+        definition: mission.definition,
+        title: mission.title,
+        objective: mission.objective,
+        pickups,
+        deliveries,
+    }
+}
+
+async fn read_log_missions(
+    read: impl FnOnce() -> Result<Vec<game_log::LoggedMission>, String> + Send + 'static,
+) -> Result<Vec<game_log::LoggedMission>, ApiError> {
+    tokio::task::spawn_blocking(read)
         .await
         .map_err(|_| {
             api_error(
@@ -446,62 +531,35 @@ async fn logged_hauls(
                 StatusCode::NOT_FOUND,
                 "The Star Citizen game log is unavailable.".into(),
             )
-        })?;
-    let hauls = missions
-        .into_iter()
-        .filter_map(|mission| {
-            let template = mission.template.to_ascii_lowercase();
-            if !template.contains("cargohauling") && !template.contains("haulcargo") {
-                return None;
-            }
-            let system = template.starts_with("redwind_pyro_").then_some("Pyro");
-            let markers = |items: Vec<game_log::Marker>, pickup| {
-                items
-                    .into_iter()
-                    .map(|marker| {
-                        let location = identify_freight_marker(
-                            &catalog,
-                            marker.position,
-                            system,
-                            &mission.definition,
-                            pickup,
-                        )
-                        .map(str::to_owned);
-                        LoggedStop {
-                            location,
-                            completed: marker.completed,
-                            objective: marker.objective,
-                        }
-                    })
-                    .collect()
-            };
-            let mut pickups: Vec<_> = markers(mission.pickups, true);
-            let mut deliveries: Vec<_> = markers(mission.deliveries, false);
-            if let Some((expected_pickups, expected_deliveries)) = declared_stop_counts(&template) {
-                for (stops, expected) in [
-                    (&mut pickups, expected_pickups),
-                    (&mut deliveries, expected_deliveries),
-                ] {
-                    while stops.len() < expected {
-                        stops.push(LoggedStop {
-                            location: None,
-                            completed: false,
-                            objective: None,
-                        });
-                    }
-                }
-            }
-            Some(LoggedHaul {
-                id: mission.id,
-                definition: mission.definition,
-                title: mission.title,
-                objective: mission.objective,
-                pickups,
-                deliveries,
-            })
         })
-        .collect();
-    Ok(Json(hauls))
+}
+
+async fn logged_hauls(
+    State(catalog): State<Arc<Catalog>>,
+) -> Result<Json<Vec<LoggedHaul>>, ApiError> {
+    let missions = read_log_missions(game_log::read_hauling).await?;
+    Ok(Json(
+        missions
+            .into_iter()
+            .filter_map(|mission| {
+                let template = mission.template.to_ascii_lowercase();
+                (template.contains("cargohauling") || template.contains("haulcargo"))
+                    .then(|| map_logged_mission(&catalog, mission))
+            })
+            .collect(),
+    ))
+}
+
+async fn recent_missions(
+    State(catalog): State<Arc<Catalog>>,
+) -> Result<Json<Vec<LoggedHaul>>, ApiError> {
+    let missions = read_log_missions(|| game_log::read_recent_accepted(10)).await?;
+    Ok(Json(
+        missions
+            .into_iter()
+            .map(|mission| map_logged_mission(&catalog, mission))
+            .collect(),
+    ))
 }
 
 async fn check_host(State(host): State<String>, request: Request, next: Next) -> Response {
@@ -603,6 +661,60 @@ fn common_routes() -> Router<Arc<Catalog>> {
             }),
         )
         .route(
+            "/mission-cargo.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/mission-cargo.js"),
+                )
+            }),
+        )
+        .route(
+            "/loading-plan.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/loading-plan.js"),
+                )
+            }),
+        )
+        .route(
+            "/crate-fit.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/crate-fit.js"),
+                )
+            }),
+        )
+        .route(
+            "/crate-editor.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/crate-editor.js"),
+                )
+            }),
+        )
+        .route(
+            "/cargo-diagram.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/cargo-diagram.js"),
+                )
+            }),
+        )
+        .route(
+            "/bay-grid-view.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/bay-grid-view.js"),
+                )
+            }),
+        )
+        .route(
             "/map.js",
             get(|| async {
                 (
@@ -617,6 +729,15 @@ fn common_routes() -> Router<Arc<Catalog>> {
                 (
                     [(header::CONTENT_TYPE, "application/json")],
                     include_str!("../data/map.json"),
+                )
+            }),
+        )
+        .route(
+            "/api/cargo-ships",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    include_str!("../data/cargo-ships.json"),
                 )
             }),
         )
@@ -668,6 +789,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = common_routes()
         .route("/", get(|| async { Html(PAGE) }))
+        .route("/api/recent-missions", get(recent_missions))
         .route(
             "/api/game-install",
             get(game_install_status)

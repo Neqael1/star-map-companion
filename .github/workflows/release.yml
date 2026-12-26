@@ -15,6 +15,11 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify cargo and interface logic
+        run: node --test tests/*.test.mjs
       - uses: dtolnay/rust-toolchain@stable
       - name: Verify Linux build and tests
         run: cargo test --locked

@@ -209,3 +209,37 @@ export function parseObjective(text, locations, context = {}) {
     delivery: uniqueId(endpoints.delivery),
   };
 }
+
+export function cargoClauses(text) {
+  return typeof text === "string" ? text.split(/\r?\n|[!?;]+|\.(?=\s|$)|\s+·\s+/)
+    .map((clause) => clause.trim()).filter(Boolean) : [];
+}
+
+/** Extract cargo only when an objective states its amount, unit, or commodity explicitly. */
+export function parseCargoDetails(text) {
+  if (typeof text !== "string") return null;
+
+  for (const clause of cargoClauses(text)) {
+    const match = clause.match(
+      /\b(\d[\d,.]*)\s*(?:\/\s*(\d[\d,.]*))?\s*(SCU|units?|boxes?|packages?|crates?)\b(?:\s+of\s+([^,;.!?\n]+?))?(?=\s+(?:from|to|at|for)\b|\s*$)/i,
+    );
+    if (!match) continue;
+
+    const amount = Number((match[2] ?? match[1]).replaceAll(",", ""));
+    const progress = match[2] === undefined ? null : Number(match[1].replaceAll(",", ""));
+    const unit = match[3].toLowerCase() === "scu" ? "SCU" : match[3].toLowerCase();
+    const namedCargo = match[4]?.trim();
+    const commodity = namedCargo &&
+      !/^(?:cargo|goods|freight|supplies|packages?|boxes?|items?|materials?)$/i.test(namedCargo)
+      ? namedCargo
+      : null;
+    return {
+      amount: Number.isFinite(amount) ? amount : null,
+      unit,
+      commodity,
+      progress: Number.isFinite(progress) ? progress : null,
+    };
+  }
+
+  return null;
+}

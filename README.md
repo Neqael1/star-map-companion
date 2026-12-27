@@ -15,7 +15,7 @@ The app opens in your default browser and keeps running in the system tray when 
 
 The app asks GitHub for a newer release shortly after it starts and every few hours after that. A new version is downloaded in the background, checked against the SHA-256 that GitHub publishes for it, and used the next time the app starts. It never restarts by itself. Restarting keeps your plan, but phones have to pair again. When one is ready, the update button at the top offers **Restart now**. Turn off **Install updates automatically** there to be told about updates without installing them. The version you had before is kept beside the app with `.previous` in its name.
 
-If the app can't write to its own folder, it links to the release page instead. Set `STAR_MAP_NO_UPDATE=1` to turn update checks off. To go back a version, turn automatic updates off first. Versions up to 0.5.0 can't update themselves, so install the next one by hand.
+If the app can't write to its own folder, it links to the release page instead. Set `STAR_MAP_NO_UPDATE=1` to turn update checks off. To go back a version, turn automatic updates off first. If the app is ever missing after a power cut during an update on Windows, rename `star-map-companion.previous.exe` back to `star-map-companion.exe`. Versions up to 0.5.0 can't update themselves, so install the next one by hand.
 
 ## Find your way around
 
@@ -86,7 +86,7 @@ The flight plan shows one run at a time and moves on when it is finished. **Fly 
 
 ## Earnings
 
-**Earnings** lists the missions you complete with totals for this session, today, and everything listed. The game's log doesn't say what a contract paid, so the amount comes from the change in your aUEC balance while the game connection is on. When two contracts finish together or you spend money at the same moment, the amount is left for you to enter. You can correct any amount, or enter the reward when you add a mission. An hourly rate appears once a session covers enough time.
+**Earnings** lists the missions you complete with totals for this session, today, and everything listed. The game's log doesn't say what a contract paid, so the amount comes from the change in your aUEC balance while the game connection is on. When two contracts finish together, or your balance changes more than once around that time, the amount is left for you to enter. Buying or selling within seconds of finishing can still make it wrong, so check it then. You can correct any amount, or enter the reward when you add or edit a mission, and what you enter is kept. An hourly rate appears once a session covers enough time.
 
 ## Game log imports
 

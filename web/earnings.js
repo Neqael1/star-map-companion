@@ -20,8 +20,9 @@ export function earningId(mission) {
 
 /**
  * Note a finished mission, or add better data to its entry. Call it once the whole contract is
- * done. The amount the player entered wins, then what the game paid (`earned`), then what was
- * already recorded, then the mission's reward. The first recorded time is kept.
+ * done. What the player entered wins, here or as the mission's reward, since other spending can
+ * change the balance that `earned` is read from. Then comes `earned`, then what was already
+ * recorded. The first recorded time is kept.
  * A contract that ended without completing is ignored. `at` is required.
  */
 export function recordCompleted(earnings, mission, { at, earned } = {}) {
@@ -31,9 +32,9 @@ export function recordCompleted(earnings, mission, { at, earned } = {}) {
   if (!existing && !Number.isFinite(at)) throw new TypeError("recordCompleted needs the time of completion.");
   let { amount = null, source = null } = existing ?? {};
   if (source !== "entered") {
-    const found = isAmount(earned) ? earned : amount ?? (isAmount(mission.reward) ? mission.reward : null);
-    amount = found;
-    source = found === null ? null : "game";
+    const known = isAmount(mission.reward);
+    amount = known ? mission.reward : isAmount(earned) ? earned : amount;
+    source = known ? "entered" : amount === null ? null : "game";
   }
   const title = String(mission.title ?? "").replace(/ \(trip \d+ of \d+\)$/, "") || existing?.title || "Mission";
   const entry = { id, title, at: existing?.at ?? at, amount, source };

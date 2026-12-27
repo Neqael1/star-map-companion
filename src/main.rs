@@ -352,10 +352,20 @@ async fn runs_route(
     planning_response(move || make_runs(&catalog, &request)).await
 }
 
+/// Each plan can take tens of megabytes and a processor core, so only a few are
+/// worked out at once, however many a paired device asks for.
+static PLANNING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
 async fn planning_response(
     plan: impl FnOnce() -> Result<String, String> + Send + 'static,
 ) -> Result<impl IntoResponse, ApiError> {
-    tokio::task::spawn_blocking(plan)
+    let turn = PLANNING.acquire().await.ok();
+    // The work carries on if the device gives up, and keeps its turn until then.
+    let work = move || {
+        let _turn = turn;
+        plan()
+    };
+    tokio::task::spawn_blocking(work)
         .await
         .map_err(|_| {
             api_error(

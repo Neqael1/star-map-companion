@@ -12,7 +12,22 @@ const entry = (id, ago, amount) => ({ id, title: id, at: now - ago, amount, sour
 
 test("records one entry per contract and improves it without losing anything", () => {
   const original = [];
-  const first = recordCompleted(original, mission({ log: { id: "c1" }, reward: 100 }), { at: now });
+  const first = recordCompleted(original, mission({ log: { id: "c1" } }), { at: now });
+  assert.deepEqual(first, [{ id: "c1", title: "Haul", at: now, amount: null, source: null }]);
+  assert.deepEqual(original, []);
+  const paid = recordCompleted(first, mission({ log: { id: "c1" } }), { at: now + 5, earned: 120 });
+  assert.deepEqual(paid, [{ ...first[0], amount: 120, source: "game" }]);
+  assert.deepEqual(recordCompleted(paid, mission({ log: { id: "c1" } }), { at: now }), paid);
+  const typed = setAmount(paid, "c1", 999);
+  assert.equal(typed[0].source, "entered");
+  assert.deepEqual(recordCompleted(typed, mission({ log: { id: "c1" } }), { earned: 1 }), typed);
+});
+
+test("a reward the player entered is not replaced by what the balance suggests", () => {
+  const first = recordCompleted([], mission({ log: { id: "c1" }, reward: 100 }), { at: now, earned: 98 });
+  assert.deepEqual(first, [{ id: "c1", title: "Haul", at: now, amount: 100, source: "entered" }]);
+  assert.deepEqual(recordCompleted(first, mission({ log: { id: "c1" }, reward: 100 }), { at: now, earned: 98 }), first);
+});
   assert.deepEqual(first, [{ id: "c1", title: "Haul", at: now, amount: 100, source: "game" }]);
   assert.deepEqual(original, []);
   const paid = recordCompleted(first, mission({ log: { id: "c1" } }), { at: now + 5, earned: 120 });

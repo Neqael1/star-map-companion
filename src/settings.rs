@@ -72,10 +72,19 @@ pub fn set_game_install(path: Option<&str>) -> Result<GameInstallStatus, GameIns
     })?;
     let path = settings_path().ok_or_else(|| GameInstallError::Storage(NO_FOLDER.into()))?;
     // Choosing an installation is also how a player replaces an unreadable file.
-    let mut settings = load_from(&path).unwrap_or_default();
+    let mut settings = load_or_replace(&path);
     settings.game_log = game_log;
     save_to(&path, &settings).map_err(GameInstallError::Storage)?;
     Ok(install_status(settings.game_log))
+}
+
+/// The settings to change. An unreadable file is replaced, but it may have held
+/// a "no" to automatic updates, so that stays the answer until the player asks.
+fn load_or_replace(path: &Path) -> Settings {
+    load_from(path).unwrap_or_else(|_| Settings {
+        auto_update: false,
+        ..Settings::default()
+    })
 }
 
 /// Whether new versions may be installed without asking. An unreadable file
@@ -287,6 +296,7 @@ mod tests {
         fs::write(&file, "{").unwrap();
         assert!(!auto_update(&file));
         assert!(set_auto_update(&file, true).is_err());
+        assert!(!load_or_replace(&file).auto_update, "replacing it");
         assert_eq!(fs::read_to_string(&file).unwrap(), "{");
     }
 }

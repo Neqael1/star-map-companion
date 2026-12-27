@@ -86,6 +86,13 @@ mod tests {
     async fn start(
         connections: u32,
     ) -> (std::net::SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
+        start_on(listen().await, connections).await
+    }
+
+    async fn start_on(
+        listener: TcpListener,
+        connections: u32,
+    ) -> (std::net::SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
         let app = Router::new().route("/", get(async || "ok")).route(
             "/slow",
             get(async || {
@@ -93,7 +100,6 @@ mod tests {
                 "done"
             }),
         );
-        let listener = listen().await;
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
         let serving = serve(listener, app, connections, async {
@@ -165,7 +171,10 @@ mod tests {
 
     #[tokio::test]
     async fn stopping_finishes_running_requests_but_waits_for_nobody_else() {
-        let (address, stop, serving) = start(5).await;
+        // Not one of the ports the other tests share, or one of them could take
+        // it over and answer in the end.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (address, stop, serving) = start_on(listener, 5).await;
         let slow =
             tokio::spawn(
                 async move { ask(address, "GET /slow HTTP/1.1\r\nHost: a\r\n\r\n").await },

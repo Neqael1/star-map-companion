@@ -43,7 +43,7 @@ function Start-App([string]$Name, [string[]]$Arguments = @()) {
 }
 
 function Get-Errors([string]$Name) {
-    return [string](Get-Content (Join-Path $Temp "$Name.err") -Raw)
+    return "$(Get-Content (Join-Path $Temp "$Name.err") -Raw)" # An empty file reads as null.
 }
 
 try {

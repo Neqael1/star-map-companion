@@ -9,7 +9,7 @@ Download the archive for your operating system from [GitHub Releases](https://gi
 - **Windows (x86-64).** Extract the ZIP and launch `star-map-companion.exe`.
 - **Linux (x86-64).** Extract the archive and run `./star-map-companion`, or run `./install.sh` to add it to your application menu. The tray uses a desktop with StatusNotifierItem support, such as KDE, Waybar with its tray enabled, or GNOME with AppIndicator support.
 
-The app opens in your default browser and keeps running in the system tray when the browser closes. Use **Open Companion** in the tray to reopen it or **Quit** to stop it. The desktop page is available at <http://127.0.0.1:4173>. Set `STAR_MAP_PORT` before launching to use a different port. Run with `--no-tray` for a server-only session.
+The app opens in your default browser and keeps running in the system tray when the browser closes. Use **Open Companion** in the tray to reopen it or **Quit** to stop it. Launching the app again while it is running also reopens the page. The desktop page is available at <http://127.0.0.1:4173>. Set `STAR_MAP_PORT` before launching to use a different port. Run with `--no-tray` for a server-only session.
 
 ## Plan a route
 
@@ -29,7 +29,7 @@ Choose a **Final destination** in the flight plan to end at a specific station o
 
 ## Use a phone or tablet
 
-On the computer running the companion, choose **Open on phone** and **Start phone sharing**. Scan the code from a phone or tablet on the same trusted local network. The QR code pairs that browser with the companion. Its first visit copies your current plan, and later edits are saved in that browser. Paired devices receive telemetry from the game computer. **Stop sharing** closes mobile access. If the address shown is for the wrong network, set `STAR_MAP_LAN_IP` to the computer's private IPv4 address before starting the companion.
+On the computer running the companion, choose **Open on phone** and **Start phone sharing**. Scan the code from a phone or tablet on the same trusted local network. The QR code pairs that browser with the companion. Its first visit copies your latest plan from the computer, and later edits are saved in that browser. Paired devices receive telemetry from the game computer. **Stop sharing** closes mobile access. If the address shown is for the wrong network, set `STAR_MAP_LAN_IP` to the computer's private IPv4 address before starting the companion.
 
 ## Connect game telemetry
 
@@ -63,6 +63,8 @@ Open **Show load map** on a pickup or **Show unload map** on a delivery to highl
 The main-page **Cargo loading** panel shows the selected ship as a translucent 3D hologram around the cargo grids. Use **Bay** and **Stack level** to inspect stacked cargo in a close-up. Drag to rotate. Use **Pan**, Shift+drag, or right-drag to reposition the view. On touchscreens, drag with two fingers to pan and pinch to zoom. Fill colors identify commodities, and outlines show cargo status. **Show box labels** toggles the labels above the crates and remembers your choice in this browser. Select a crate or resource below the view to highlight a box and see its bay, mission, delivery, and grid coordinates. The view previews the next actionable stop and marks it as reached when **Follow game location** matches it. Pickups at the same stop have a combined view, as do same-stop deliveries. Stops that mix pickups and deliveries have ordered previews so freed cells can be reused. The hulls are original low-poly schematics, and the Railen deck spacing is approximate.
 
 ## Game log imports
+
+The queue follows each imported contract in `Game.log`. Pickups and deliveries are marked complete when the game records them, and **Undo stop** reverses one if needed. A contract that ends in game leaves the route: a completed contract has its stops marked done, and an abandoned or failed one is labeled so you can remove it. Removed hauls stay removed after a refresh. While the game still lists them, **Restore removed** brings them back. If `Game.log` can't be found, the queue says so.
 
 On the game computer, choose **Test recent missions** in the mission queue to load up to ten of the latest contract acceptances still recorded in `Game.log`. The test queue starts recovered actions as incomplete so you can replay the route. Use **Reload last 10** to read the log again and **Return to live queue** to resume the usual plan and imports.
 

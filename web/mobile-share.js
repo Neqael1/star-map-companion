@@ -24,14 +24,30 @@ function readPlan() {
   try {
     const plan = JSON.parse(localStorage.getItem(planStorageKey));
     if (plan && typeof plan.start === "string" && Array.isArray(plan.missions)) {
-      const { start, end, ship, placements, missions, followGame } = plan;
+      const { start, end, ship, placements, missions, followGame, dismissedHauls, dismissedContract } = plan;
       const aboard = ship && placements?.[ship] ? { [ship]: placements[ship] } : {};
-      return { start, end, ship, placements: aboard, missions, followGame };
+      return { start, end, ship, placements: aboard, missions, followGame, dismissedHauls, dismissedContract };
     }
   } catch {
     // The mobile browser can open an empty plan on its own.
   }
   return null;
+}
+
+let pendingShare;
+
+/** Keep the companion's copy current, so a phone paired later starts from the latest plan. */
+export function sharePlan() {
+  clearTimeout(pendingShare);
+  pendingShare = setTimeout(() => {
+    const plan = readPlan();
+    if (!plan) return;
+    fetch("/api/mobile-share", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(plan),
+    }).catch(() => {}); // The next change, or starting to share, sends the plan again.
+  }, 300);
 }
 
 export function bindPhoneSharing() {

@@ -13,7 +13,12 @@ const PRIVATE_NETWORKS: &str =
 pub struct Config {
     /// Where players reach the server, without a slash at the end.
     pub public_url: String,
+    /// The same as a browser writes it where a request comes from: without the
+    /// port that goes without saying.
+    pub origin: String,
     pub name: String,
+    /// Whether members can also use a browser instead of the app.
+    pub portal: bool,
     pub listen: SocketAddr,
     pub data: PathBuf,
     pub proxies: Proxies,
@@ -50,8 +55,15 @@ impl Config {
             None => discord,
         };
         let name = settings("SERVER_NAME").map(|name| text::clean(&name, 60));
+        let portal = match settings("WEB_PORTAL").as_deref() {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(_) => return Err("WEB_PORTAL must be \"on\" or \"off\", in quotes.".into()),
+        };
         Ok(Self {
+            origin: origin(&public_url),
             public_url,
+            portal,
             name: name
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "Star Map community".into()),
@@ -100,6 +112,16 @@ pub fn public_url(settings: Settings) -> Result<String, String> {
         return Err(wrong());
     }
     Ok(format!("{scheme}://{authority}").to_ascii_lowercase())
+}
+
+fn origin(public_url: &str) -> String {
+    let usual_port = if public_url.starts_with("https:") {
+        ":443"
+    } else {
+        ":80"
+    };
+    let origin = public_url.strip_suffix(usual_port);
+    origin.unwrap_or(public_url).to_owned()
 }
 
 fn client_secret(settings: Settings) -> Result<String, String> {
@@ -163,6 +185,7 @@ mod tests {
         assert_eq!(config.listen, "0.0.0.0:8080".parse().unwrap());
         assert_eq!(config.data, PathBuf::from("/data"));
         assert_eq!(config.name, "Star Map community");
+        assert!(config.portal);
     }
 
     #[test]
@@ -176,6 +199,7 @@ mod tests {
             ("LISTEN", "8080"),
             ("TRUSTED_PROXIES", "nginx"),
             ("CLIENT_IP_HEADER", "a b"),
+            ("WEB_PORTAL", "false"),
         ] {
             let problem = read(&[(name, value)]).err().unwrap();
             assert!(problem.contains(name), "{problem}");
@@ -183,6 +207,27 @@ mod tests {
         }
         let problem = read(&[("DISCORD_CLIENT_SECRET", "two words")]).err();
         assert!(!problem.unwrap().contains("two words"));
+    }
+
+    #[test]
+    fn the_portal_can_be_turned_off() {
+        let portal = |value| read(&[("WEB_PORTAL", value)]).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!portal("off").portal);
+        assert!(portal("on").portal);
+    }
+
+    #[test]
+    fn the_origin_is_what_browsers_send() {
+        for (url, origin) in [
+            ("https://A.example/", "https://a.example"),
+            ("https://a.example:443", "https://a.example"),
+            ("https://a.example:8443", "https://a.example:8443"),
+            ("https://a.example:80", "https://a.example:80"),
+            ("http://localhost:80", "http://localhost"),
+        ] {
+            let config = read(&[("PUBLIC_URL", url)]).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(config.origin, origin);
+        }
     }
 
     #[test]

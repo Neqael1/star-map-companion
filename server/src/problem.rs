@@ -49,7 +49,7 @@ impl Problem {
             Self::Blocked => (
                 StatusCode::FORBIDDEN,
                 "blocked",
-                "The owner of this community has removed you, so you can't join it again.",
+                "You were removed from this community, so you can't join it again.",
             ),
             Self::CodeInvalid => (
                 StatusCode::BAD_REQUEST,
@@ -62,6 +62,11 @@ impl Problem {
                 "You are signed out. Sign in again.",
             ),
             Self::NotAllowed(message) => (StatusCode::FORBIDDEN, "not_allowed", message),
+            Self::RateLimited(120..) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "You have done as much as your rank may in one day. Try again later, or ask an owner.",
+            ),
             Self::RateLimited(_) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",

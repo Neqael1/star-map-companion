@@ -30,6 +30,11 @@ pub fn hash(secret: &str) -> Hash {
     hash
 }
 
+/// Names a file by its content.
+pub fn fingerprint(content: &[u8]) -> String {
+    base64url(digest(&SHA256, content).as_ref())
+}
+
 /// The PKCE S256 challenge that belongs to a verifier.
 pub fn challenge(verifier: &str) -> String {
     base64url(&hash(verifier))

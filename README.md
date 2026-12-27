@@ -92,11 +92,18 @@ The flight plan shows one run at a time and moves on when it is finished. **Fly 
 
 This is the start of the app's org features, and it is optional: everything else works without it.
 
-A community is a private, invite-only server that someone you know runs. To join, open **Community** at the top of the page on the computer, paste the invite link you were given and sign in with Discord. Your browser opens Discord's own page, so the app and the server never see your password.
+A community is a private, invite-only server that someone you know runs. There is no central one. There are two ways to join with an invite link:
 
-The server keeps your Discord ID and display name, the days you joined and were last seen, and what kind of device you use. It gets nothing from the game. **Delete account** removes it all. Copies can stay in the server's backups for about 14 days.
+- **In a browser:** open the link, also on a phone, and choose **Join with Discord**. The page then shows how to get the app. In the app, open **Community** at the top of the page on the computer, paste the server's address and sign in with Discord.
+- **In the app:** open **Community**, paste the invite link and sign in with Discord.
 
-The app keeps your sign-in in the system keyring. If the server is down, you stay signed in and the rest of the app works as usual.
+Either way you sign in on Discord's own page, so the app and the server never see your password.
+
+**Members** have a rank, which decides whether they may invite people, remove members, give ranks or read the activity log. Owners may do everything and set up the ranks. All of this works in the app and on the community's web page, at the server's address.
+
+The server keeps your Discord ID and display name, your rank, the days you joined and were last seen, and what kind of device you use. Other members see your name, rank and when you joined. Owners, and members who may remove others, also see when you were last seen. An activity log keeps for 90 days who joined, was removed or changed something. The server gets nothing from the game. **Delete account** removes it all, also your name from the log. Copies can stay in the server's backups for about 14 days.
+
+The app keeps your sign-in in the system keyring. If the server is down, you stay signed in and the rest of the app works as usual. A browser stays signed in for 7 days.
 
 While the app runs, other programs and other people signed in to the same PC can reach its page, including **Community**. On a shared PC, sign out when you're done.
 

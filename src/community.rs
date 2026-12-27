@@ -17,7 +17,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use http_body_util::Full;
 use hyper::{body::Bytes, header::HeaderValue};
@@ -46,6 +46,13 @@ const FIRST_RETRY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 
 const MAX_RETRY: Duration = Duration::from_secs(5 * 60);
 /// While all is well: how often to notice that the sign-in was ended elsewhere.
 const RECHECK: Duration = Duration::from_secs(15 * 60);
+/// How often the page can have the server asked who we are.
+const REFRESH_EVERY: Duration = Duration::from_secs(5);
+/// What a rank can allow. Anything else a server names means nothing here.
+const PERMISSIONS: [&str; 4] = ["invite", "remove_members", "assign_ranks", "view_log"];
+/// Far more than the server accepts, which is what explains its own limits.
+const NAME_LIMIT: usize = 200;
+const LIST_LIMIT: usize = 32;
 /// For the player to answer an unlock prompt of the system keyring.
 const UNLOCK_AT_START: Duration = Duration::from_secs(120);
 const UNLOCK_TO_SAVE: Duration = Duration::from_secs(30);
@@ -185,6 +192,8 @@ struct Session {
     key: Option<Key>,
     account: Account,
     standing: Standing,
+    /// The server asked to be left alone until then.
+    quiet_until: Option<Instant>,
 }
 
 enum Stage {
@@ -240,6 +249,9 @@ struct Inner {
     state: Mutex<State>,
     /// Held while the settings and keyring are brought in line with `state`.
     kept: AsyncMutex<Kept>,
+    /// Held while the server is asked who we are, so that answers arrive in
+    /// order. Holds when that was last done.
+    asked: AsyncMutex<Option<Instant>>,
     /// Told when the background check has something new to wait for.
     wake: Notify,
 }
@@ -312,12 +324,22 @@ fn is_id(id: &str) -> bool {
 
 fn checked(account: Account) -> Option<Account> {
     let name = plain(&account.name, 64);
+    let rank = account.rank.map(|rank| plain(&rank, 64));
+    let permissions = account.permissions.map(|given| {
+        PERMISSIONS
+            .iter()
+            .filter(|&&known| given.iter().any(|it| it == known))
+            .map(|&known| known.to_owned())
+            .collect()
+    });
     (is_id(&account.id) && is_id(&account.role)).then(|| Account {
         name: if name.is_empty() {
             "Unnamed player".into()
         } else {
             name
         },
+        rank: rank.filter(|rank| !rank.is_empty()),
+        permissions,
         ..account
     })
 }
@@ -377,10 +399,38 @@ struct Supported {
     max: u32,
 }
 
+/// An account as the server sends it. Server 0.1.0 has no ranks and leaves
+/// out both of the last two.
+#[derive(Deserialize)]
+struct Reported {
+    id: String,
+    name: String,
+    role: String,
+    rank: Option<Rank>,
+    permissions: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct Rank {
+    name: String,
+}
+
+impl Reported {
+    fn checked(self) -> Option<Account> {
+        checked(Account {
+            id: self.id,
+            name: self.name,
+            role: self.role,
+            rank: self.rank.map(|rank| rank.name),
+            permissions: self.permissions,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct NewSession {
     token: String,
-    account: Account,
+    account: Reported,
 }
 
 impl Community {
@@ -412,6 +462,7 @@ impl Community {
                     key: None,
                     account,
                     standing: Standing::Good,
+                    quiet_until: None,
                 }
             });
         }
@@ -422,6 +473,7 @@ impl Community {
             patience,
             state: Mutex::new(state),
             kept: AsyncMutex::new(kept),
+            asked: AsyncMutex::new(None),
             wake: Notify::new(),
         }))
     }
@@ -464,6 +516,7 @@ impl Community {
             .route("/api/community/cancel", post(cancel))
             .route("/api/community/sign-out", post(sign_out))
             .route("/api/community/account", delete(delete_account))
+            .route("/api/community/refresh", post(check_now))
             .route(
                 "/api/community/invites",
                 get(list_invites).post(create_invite),
@@ -471,6 +524,17 @@ impl Community {
             .route("/api/community/invites/{id}", delete(delete_invite))
             .route("/api/community/accounts", get(list_accounts))
             .route("/api/community/accounts/{id}", delete(remove_account))
+            .route("/api/community/accounts/{id}/rank", put(give_rank))
+            .route("/api/community/accounts/{id}/role", put(change_role))
+            .route(
+                "/api/community/ranks",
+                get(list_ranks).post(make_rank).put(order_ranks),
+            )
+            .route(
+                "/api/community/ranks/{id}",
+                put(change_rank).delete(delete_rank),
+            )
+            .route("/api/community/log", get(read_log))
             .route("/api/community/blocked", get(list_blocked))
             .route("/api/community/blocked/{id}", delete(unblock))
             .layer(middleware::from_fn(refuse_other_sites))
@@ -668,14 +732,41 @@ impl Community {
         }
     }
 
-    /// Ask the server whether the sign-in still stands. Returns how long it
-    /// wants to be left alone, if it said so.
+    /// The page asks, so that a new rank shows at once.
+    async fn check_now(&self) {
+        // A sign-in on its way is left to finish, and brings the account.
+        if self.state().attempt.is_none() {
+            self.refresh_unless_asked_within(REFRESH_EVERY).await;
+        }
+    }
+
+    /// Ask the server whether the sign-in still stands, and who we are now.
+    /// Returns how long it wants to be left alone, if it said so.
     async fn refresh(&self) -> Option<Duration> {
-        let key = self.state().session.as_ref()?.key.clone()?;
+        self.refresh_unless_asked_within(Duration::ZERO).await
+    }
+
+    async fn refresh_unless_asked_within(&self, recent: Duration) -> Option<Duration> {
+        let mut asked = self.0.asked.lock().await;
+        let key = {
+            let state = self.state();
+            let session = state.session.as_ref()?;
+            let quiet = session
+                .quiet_until
+                .and_then(|until| until.checked_duration_since(Instant::now()));
+            if quiet.is_some() {
+                return quiet;
+            }
+            session.key.clone()?
+        };
+        if asked.is_some_and(|at| at.elapsed() < recent) {
+            return None;
+        }
+        *asked = Some(Instant::now());
         let answer = self
-            .read::<Account>(&key.address, Method::GET, "/v1/me", Some(&key), None)
+            .read::<Reported>(&key.address, Method::GET, "/v1/me", Some(&key), None)
             .await
-            .and_then(|account| checked(account).ok_or_else(|| unexpected(&key.address)));
+            .and_then(|account| account.checked().ok_or_else(|| unexpected(&key.address)));
         let answer = answer.map_err(|trouble| match trouble.code() {
             "signed_out" | "update_required" | "server_outdated" | "rate_limited" => trouble,
             // The server is there, but there is nothing to do with it like this.
@@ -704,6 +795,14 @@ impl Community {
     /// Record what an answer to `key` says about the sign-in. Only the server
     /// itself can end one; being unreachable or broken never does.
     async fn note(&self, key: &Key, trouble: Option<&Trouble>) {
+        if let Some(Trouble::Refused {
+            wait: Some(wait), ..
+        }) = trouble
+            && let Some(session) = self.state().session.as_mut()
+            && session.key.as_ref() == Some(key)
+        {
+            session.quiet_until = Some(Instant::now() + *wait);
+        }
         let (standing, message) = match trouble {
             None => (Some(Standing::Good), None),
             Some(Trouble::Unreachable(message)) => (Some(Standing::Unreachable), Some(message)),
@@ -977,7 +1076,9 @@ impl Community {
             .and_then(|new| {
                 let key = Key::new(address.clone(), &new.token);
                 // As in every other answer, the key may not hide in the rest.
-                let account = checked(new.account)
+                let account = new
+                    .account
+                    .checked()
                     .filter(|account| !json!(account).to_string().contains(&new.token));
                 key.zip(account).ok_or_else(|| unexpected(&address))
             });
@@ -1010,6 +1111,7 @@ impl Community {
                     key: Some(key),
                     account,
                     standing: Standing::Good,
+                    quiet_until: None,
                 });
                 true
             }
@@ -1383,7 +1485,50 @@ async fn forget(Extension(community): Extension<Community>) -> StatusAnswer {
     Ok(Json(community.status()))
 }
 
-/// Pass the owner's request on. The server decides whether it is the owner's.
+#[derive(Deserialize, Serialize)]
+struct GiveRankRequest {
+    rank: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    Owner,
+    Member,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RoleRequest {
+    role: Role,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RankRequest {
+    name: String,
+    permissions: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OrderRequest {
+    order: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    before: Option<String>,
+}
+
+async fn check_now(Extension(community): Extension<Community>) -> StatusAnswer {
+    let work = community.clone();
+    finish(async move {
+        work.check_now().await;
+        Ok(())
+    })
+    .await?;
+    Ok(Json(community.status()))
+}
+
+/// Pass a request on. The server decides whether the player may make it.
 async fn pass_on(
     community: Community,
     method: Method,
@@ -1391,10 +1536,46 @@ async fn pass_on(
     body: Option<Value>,
 ) -> Result<Response, ApiError> {
     let answer = finish(async move { community.act(method, &path, body.as_ref()).await }).await?;
-    Ok(match answer {
+    Ok(passed_back(answer))
+}
+
+fn passed_back(answer: Value) -> Response {
+    match answer {
         Value::Null => StatusCode::NO_CONTENT.into_response(),
         answer => Json(answer).into_response(),
+    }
+}
+
+/// An ID goes into a path, so it must not be able to lead anywhere else.
+fn known(id: &str) -> Result<(), ApiError> {
+    if is_id(id) {
+        Ok(())
+    } else {
+        Err(refused("This entry doesn't exist any more.".into()))
+    }
+}
+
+/// Pass on a change to somebody's rank or role. If it may be our own, ask who
+/// we are before answering, so that the page shows what we can do now.
+async fn change_standing(
+    community: Community,
+    id: String,
+    what: &str,
+    body: Value,
+) -> Result<Response, ApiError> {
+    known(&id)?;
+    let own = (community.state().session.as_ref()).is_some_and(|it| it.account.id == id);
+    let path = format!("/v1/accounts/{id}/{what}");
+    let answer = finish(async move {
+        let answer = community.act(Method::PUT, &path, Some(&body)).await;
+        // Also after a failure: the change may have been made all the same.
+        if own {
+            community.refresh().await;
+        }
+        answer
     })
+    .await?;
+    Ok(passed_back(answer))
 }
 
 async fn pass_on_removal(
@@ -1402,9 +1583,7 @@ async fn pass_on_removal(
     kind: &str,
     id: String,
 ) -> Result<Response, ApiError> {
-    if !is_id(&id) {
-        return Err(refused("This entry doesn't exist any more.".into()));
-    }
+    known(&id)?;
     let path = format!("/v1/{kind}/{id}");
     pass_on(community, Method::DELETE, path, None).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -1449,6 +1628,94 @@ async fn unblock(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     pass_on_removal(community, "blocked", id).await
+}
+
+async fn give_rank(
+    Extension(community): Extension<Community>,
+    Path(id): Path<String>,
+    Json(request): Json<GiveRankRequest>,
+) -> Result<Response, ApiError> {
+    known(&request.rank)?;
+    change_standing(community, id, "rank", json!(request)).await
+}
+
+async fn change_role(
+    Extension(community): Extension<Community>,
+    Path(id): Path<String>,
+    Json(request): Json<RoleRequest>,
+) -> Result<Response, ApiError> {
+    change_standing(community, id, "role", json!(request)).await
+}
+
+async fn list_ranks(Extension(community): Extension<Community>) -> Result<Response, ApiError> {
+    pass_on(community, Method::GET, "/v1/ranks".into(), None).await
+}
+
+fn bounded(rank: RankRequest) -> Result<Value, ApiError> {
+    let fits = |text: &str| text.len() <= NAME_LIMIT;
+    if fits(&rank.name)
+        && rank.permissions.len() <= LIST_LIMIT
+        && rank.permissions.iter().all(|it| fits(it))
+    {
+        Ok(json!(rank))
+    } else {
+        Err(refused("That is too long for a rank.".into()))
+    }
+}
+
+async fn make_rank(
+    Extension(community): Extension<Community>,
+    Json(request): Json<RankRequest>,
+) -> Result<Response, ApiError> {
+    let body = bounded(request)?;
+    pass_on(community, Method::POST, "/v1/ranks".into(), Some(body)).await
+}
+
+async fn change_rank(
+    Extension(community): Extension<Community>,
+    Path(id): Path<String>,
+    Json(request): Json<RankRequest>,
+) -> Result<Response, ApiError> {
+    known(&id)?;
+    let body = bounded(request)?;
+    let path = format!("/v1/ranks/{id}");
+    pass_on(community, Method::PUT, path, Some(body)).await
+}
+
+async fn order_ranks(
+    Extension(community): Extension<Community>,
+    Json(request): Json<OrderRequest>,
+) -> Result<Response, ApiError> {
+    if request.order.len() > LIST_LIMIT {
+        return Err(refused("There are too many ranks in that list.".into()));
+    }
+    request.order.iter().try_for_each(|id| known(id))?;
+    let body = json!(request);
+    pass_on(community, Method::PUT, "/v1/ranks".into(), Some(body)).await
+}
+
+async fn delete_rank(
+    Extension(community): Extension<Community>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    pass_on_removal(community, "ranks", id).await
+}
+
+/// The newest entries of the activity log, or those `before` one already read.
+async fn read_log(
+    Extension(community): Extension<Community>,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    let wrong = || refused("That part of the log doesn't exist.".into());
+    let Query(query) = Query::<LogQuery>::try_from_uri(&uri).map_err(|_| wrong())?;
+    let path = match query.before.as_deref() {
+        None | Some("") => "/v1/log".into(),
+        Some(before) => {
+            let before: u64 = before.parse().map_err(|_| wrong())?;
+            format!("/v1/log?before={before}")
+        }
+    };
+    pass_on(community, Method::GET, path, None).await
 }
 
 #[cfg(test)]
@@ -1508,6 +1775,8 @@ mod tests {
         Redirect(String),
         Huge,
         Silent,
+        /// Too many requests; try again after so many seconds.
+        Busy(u64),
         /// Sends its answer a little at a time without ever finishing.
         Endless,
     }
@@ -1522,8 +1791,12 @@ mod tests {
         tokens: Vec<String>,
         joined: bool,
         issued: usize,
+        /// Who `/v1/me` says we are; without it, what server 0.1.0 says.
+        account: Option<Value>,
         /// `METHOD /path authorization` of every request.
         seen: Vec<String>,
+        /// The bodies of requests made with a key, by `METHOD /path`.
+        sent: Vec<(String, Value)>,
         hold: Option<Arc<Notify>>,
     }
 
@@ -1587,13 +1860,17 @@ mod tests {
             let (head, body) = request.into_parts();
             assert_eq!(head.headers["x-star-map-api"], "1");
             assert_eq!(head.headers["x-star-map-app"], env!("CARGO_PKG_VERSION"));
-            assert!(head.uri.query().is_none(), "nothing secret in a URL");
+            if let Some(query) = head.uri.query() {
+                let before = query.strip_prefix("before=").unwrap_or_default();
+                assert_eq!(head.uri.path(), "/v1/log", "nothing secret in a URL");
+                assert!(before.parse::<u64>().is_ok(), "{query}");
+            }
             let given = head.headers.get(header::AUTHORIZATION);
             let token = given
                 .and_then(|it| it.to_str().unwrap().strip_prefix("Bearer "))
                 .unwrap_or_default()
                 .to_owned();
-            let line = format!("{} {}", head.method, head.uri.path());
+            let line = format!("{} {}", head.method, head.uri);
             let (fault, hold) = {
                 let mut script = self.script();
                 script.seen.push(format!("{line} {token}"));
@@ -1614,12 +1891,18 @@ mod tests {
                 }
                 Some(Fault::Huge) => return vec![b' '; ANSWER_LIMIT as usize + 1].into_response(),
                 Some(Fault::Silent) => std::future::pending().await,
+                Some(Fault::Busy(seconds)) => {
+                    let wait = [(header::RETRY_AFTER, seconds.to_string())];
+                    let body = Json(json!({"error": "rate_limited", "message": "x"}));
+                    return (StatusCode::TOO_MANY_REQUESTS, wait, body).into_response();
+                }
                 Some(Fault::Endless) => return Body::new(Endless(None)).into_response(),
             }
             let body = body.collect().await.unwrap().to_bytes();
             let body: Value = serde_json::from_slice(&body).unwrap_or_default();
             let mut script = self.script();
-            let account = json!({"id": "a1", "name": "Mira", "role": "owner"});
+            let account = (script.account.clone())
+                .unwrap_or_else(|| json!({"id": "a1", "name": "Mira", "role": "owner"}));
             if line == "GET /v1/status" {
                 let (min, max) = script.api.unwrap_or((1, 1));
                 return json_answer(
@@ -1656,8 +1939,22 @@ mod tests {
             if !script.tokens.contains(&token) {
                 return json_answer(401, json!({"error": "signed_out", "message": "x"}));
             }
+            script.sent.push((line.clone(), body.clone()));
             match line.as_str() {
                 "GET /v1/me" => json_answer(200, account),
+                "PUT /v1/accounts/a1/role" => {
+                    script.account = Some(member());
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                "PUT /v1/accounts/a2/rank"
+                | "PUT /v1/accounts/a2/role"
+                | "PUT /v1/ranks"
+                | "DELETE /v1/ranks/r1" => StatusCode::NO_CONTENT.into_response(),
+                "GET /v1/ranks" => json_answer(200, json!({"ranks": [{"id": "member"}]})),
+                "POST /v1/ranks" => json_answer(200, json!({"id": "r1", "asked": body})),
+                "PUT /v1/ranks/r1" => json_answer(200, json!({"id": "r1", "asked": body})),
+                "GET /v1/log" => json_answer(200, json!({"entries": [], "more": true})),
+                "GET /v1/log?before=41" => json_answer(200, json!({"entries": [], "more": false})),
                 "DELETE /v1/session" => {
                     script.tokens.retain(|it| *it != token);
                     StatusCode::NO_CONTENT.into_response()
@@ -1685,6 +1982,17 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// A member with a rank, as a server with ranks describes one.
+    fn member() -> Value {
+        json!({
+            "id": "a1",
+            "name": "Mira",
+            "role": "member",
+            "rank": {"id": "officer", "name": "Off\u{202e}icer"},
+            "permissions": ["view_log", "rule_the_world", "invite", "invite"],
+        })
     }
 
     struct Endless(Option<std::pin::Pin<Box<tokio::time::Sleep>>>);
@@ -1964,7 +2272,8 @@ mod tests {
         assert_eq!(signed_in["state"], "signed_in");
         assert_eq!(
             signed_in["account"],
-            json!({"id": "a1", "name": "Mira", "role": "owner"})
+            json!({"id": "a1", "name": "Mira", "role": "owner",
+                "rank": null, "permissions": null})
         );
         assert_eq!(signed_in["session_only"], false);
         let token = fake.script().tokens[0].clone();
@@ -2203,7 +2512,7 @@ mod tests {
         assert_eq!(app.keyring.uses.load(Ordering::SeqCst), 0);
     }
 
-    const ROUTES: [(&str, &str); 15] = [
+    const ROUTES: [(&str, &str); 24] = [
         ("GET", "/api/community"),
         ("DELETE", "/api/community"),
         ("POST", "/api/community/sign-in"),
@@ -2218,6 +2527,15 @@ mod tests {
         ("DELETE", "/api/community/accounts/a2"),
         ("GET", "/api/community/blocked"),
         ("DELETE", "/api/community/blocked/b1"),
+        ("POST", "/api/community/refresh"),
+        ("PUT", "/api/community/accounts/a2/rank"),
+        ("PUT", "/api/community/accounts/a1/role"),
+        ("GET", "/api/community/ranks"),
+        ("POST", "/api/community/ranks"),
+        ("PUT", "/api/community/ranks"),
+        ("PUT", "/api/community/ranks/r1"),
+        ("DELETE", "/api/community/ranks/r1"),
+        ("GET", "/api/community/log?before=41"),
         ("GET", "/signed-in"),
     ];
 
@@ -2237,7 +2555,8 @@ mod tests {
                 for (name, value) in headers {
                     request = request.header(*name, *value);
                 }
-                let body = r#"{"link":null,"everywhere":true,"uses":1,"days":1}"#;
+                let body = r#"{"link":null,"everywhere":true,"uses":1,"days":1,
+                    "rank":"member","role":"member","name":"x","permissions":[],"order":[]}"#;
                 request.body(Body::from(body)).unwrap()
             };
             for headers in [
@@ -2278,6 +2597,24 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(answer.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            // A browser asks before another site's PUT or DELETE; nothing says yes.
+            for origin in ["https://evil.example", "http://127.0.0.1:4173"] {
+                let preflight = Request::options(path)
+                    .header(header::HOST, HOST)
+                    .header(header::ORIGIN, origin)
+                    .header("access-control-request-method", method)
+                    .body(Body::empty())
+                    .unwrap();
+                let answer = app.router.clone().oneshot(preflight).await.unwrap();
+                assert!(!answer.status().is_success(), "{method} {path}");
+                let allowed = answer.headers().keys();
+                assert!(
+                    allowed
+                        .map(|name| name.as_str())
+                        .all(|name| !name.starts_with("access-control-")),
+                    "{method} {path}"
+                );
+            }
         }
         assert_eq!(fake.script().seen.len(), before);
         assert_eq!(app.status().await["state"], "signed_in");
@@ -2678,6 +3015,256 @@ mod tests {
             (&json!("signed_out"), &Value::Null)
         );
         assert_eq!(app.keyring.entry(), None);
+    }
+
+    /// Let the time pass after which the server may be asked again.
+    async fn later(app: &App) {
+        *app.community.0.asked.lock().await = Instant::now().checked_sub(REFRESH_EVERY);
+    }
+
+    async fn refresh(app: &App) -> Value {
+        app.act("POST", "/api/community/refresh", json!({})).await
+    }
+
+    #[tokio::test]
+    async fn a_server_without_ranks_and_one_with_them() {
+        let fake = Fake::start().await;
+        let mut app = App::new("ranks");
+        app.sign_in(&fake).await;
+        let status = refresh(&app).await;
+        assert_eq!(status["account"]["rank"], Value::Null);
+        assert_eq!(status["account"]["permissions"], Value::Null);
+
+        // The community updates its server.
+        fake.script().account = Some(member());
+        later(&app).await;
+        let expected = json!({"id": "a1", "name": "Mira", "role": "member",
+            "rank": "Officer", "permissions": ["invite", "view_log"]});
+        assert_eq!(refresh(&app).await["account"], expected);
+        app.restart();
+        assert_eq!(app.status().await["account"], expected);
+
+        // No permissions is not the same as not knowing about them.
+        fake.script().account = Some(json!({"id": "a1", "name": "Mira", "role": "member",
+            "rank": {"id": "member", "name": "\u{202e}"}, "permissions": []}));
+        app.community.start();
+        let asked = async {
+            while app.status().await["account"]["permissions"] != json!([]) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), asked).await.unwrap();
+        assert_eq!(app.status().await["account"]["rank"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn asking_again_has_limits() {
+        let fake = Fake::start().await;
+        let app = App::new("refresh");
+        assert_eq!(refresh(&app).await["state"], "off");
+
+        // A sign-in in progress is left alone.
+        let begun = app.begin(&fake, fake.invite().into()).await;
+        let seen = fake.script().seen.len();
+        assert_eq!(refresh(&app).await["state"], "signing_in");
+        assert_eq!(fake.script().seen.len(), seen);
+        app.browser(&App::approve(&fake, begun)).await;
+        assert_eq!(app.status().await["state"], "signed_in");
+
+        let asked = || fake.seen("GET /v1/me");
+        assert_eq!(asked(), 0);
+        refresh(&app).await;
+        assert_eq!(asked(), 1);
+        fake.script().account = Some(member());
+        assert_eq!(refresh(&app).await["account"]["role"], "owner");
+        assert_eq!(asked(), 1, "not again so soon");
+        later(&app).await;
+        assert_eq!(refresh(&app).await["account"]["role"], "member");
+        assert_eq!(asked(), 2);
+
+        // The server asks for a rest, which even a later request gives it.
+        fake.fault(Some(Fault::Busy(60)));
+        later(&app).await;
+        assert_eq!(refresh(&app).await["state"], "signed_in");
+        assert_eq!(asked(), 3);
+        fake.fault(None);
+        later(&app).await;
+        refresh(&app).await;
+        let wait = app.community.refresh().await.unwrap();
+        assert!(wait > Duration::from_secs(50));
+        assert_eq!(asked(), 3);
+        app.community.state().session.as_mut().unwrap().quiet_until = Some(Instant::now());
+        refresh(&app).await;
+        assert_eq!(asked(), 4);
+
+        // A rest asked for while doing something else counts too.
+        fake.fault(Some(Fault::Busy(60)));
+        app.refused("GET", "/api/community/ranks", Value::Null)
+            .await;
+        fake.fault(None);
+        later(&app).await;
+        refresh(&app).await;
+        assert_eq!(asked(), 4);
+
+        app.community.state().session.as_mut().unwrap().quiet_until = None;
+        fake.script().tokens.clear();
+        let status = refresh(&app).await;
+        assert_eq!(status["state"], "signed_out");
+        assert!(status["message"].as_str().unwrap().contains("has ended"));
+    }
+
+    #[tokio::test]
+    async fn ranks_and_the_log_are_passed_on() {
+        let fake = Fake::start().await;
+        let app = App::new("orgs");
+        for path in ["/api/community/ranks", "/api/community/log"] {
+            let error = app.refused("GET", path, Value::Null).await;
+            assert!(error.contains("Sign in"));
+        }
+        app.sign_in(&fake).await;
+        let sent = || fake.script().sent.last().cloned().unwrap();
+        let as_sent = |line: &str, body: Value| (line.to_owned(), body);
+
+        let ranks = app.act("GET", "/api/community/ranks", Value::Null).await;
+        assert_eq!(ranks["ranks"][0]["id"], "member");
+        let rank = json!({"name": "Scout", "permissions": ["invite"]});
+        for (method, path) in [
+            ("POST", "/api/community/ranks"),
+            ("PUT", "/api/community/ranks/r1"),
+        ] {
+            let made = app.act(method, path, rank.clone()).await;
+            assert_eq!(made["asked"], rank);
+        }
+        for (method, path, body, line) in [
+            (
+                "PUT",
+                "/api/community/ranks",
+                json!({"order": ["r1", "officer"]}),
+                "PUT /v1/ranks",
+            ),
+            (
+                "DELETE",
+                "/api/community/ranks/r1",
+                Value::Null,
+                "DELETE /v1/ranks/r1",
+            ),
+            (
+                "PUT",
+                "/api/community/accounts/a2/rank",
+                json!({"rank": "officer"}),
+                "PUT /v1/accounts/a2/rank",
+            ),
+            (
+                "PUT",
+                "/api/community/accounts/a2/role",
+                json!({"role": "owner"}),
+                "PUT /v1/accounts/a2/role",
+            ),
+        ] {
+            let (status, _) = app.send(method, path, body.clone()).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{path}");
+            assert_eq!(sent(), as_sent(line, body));
+        }
+        assert_eq!(fake.seen("GET /v1/me"), 0, "nothing of ours changed");
+
+        let newest = app.act("GET", "/api/community/log", Value::Null).await;
+        assert_eq!(newest["more"], true);
+        let empty = app
+            .act("GET", "/api/community/log?before=", Value::Null)
+            .await;
+        assert_eq!(empty["more"], true);
+        let older = app
+            .act("GET", "/api/community/log?before=41", Value::Null)
+            .await;
+        assert_eq!(older["more"], false);
+
+        // Stepping down: the answer comes once we know what we are now.
+        let body = json!({"role": "member"});
+        let (status, _) = app
+            .send("PUT", "/api/community/accounts/a1/role", body)
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(fake.seen("GET /v1/me"), 1);
+        let account = app.status().await["account"].clone();
+        assert_eq!(account["role"], "member");
+        assert_eq!(account["rank"], "Officer");
+
+        // The server's refusal reaches the page.
+        let body = json!({"rank": "officer"});
+        let refused = app.refused("PUT", "/api/community/accounts/a1/rank", body);
+        assert_eq!(refused.await, "You can't do that.");
+    }
+
+    #[tokio::test]
+    async fn wrong_ids_and_oversized_requests_go_nowhere() {
+        let fake = Fake::start().await;
+        let app = App::new("wrong");
+        app.sign_in(&fake).await;
+        let before = fake.script().seen.len();
+        let rank = json!({"name": "Scout", "permissions": []});
+        for id in ["..%2Fme", "a%3Fb", "%2e%2e", &"a".repeat(65)] {
+            for (method, path, body) in [
+                (
+                    "PUT",
+                    format!("accounts/{id}/rank"),
+                    json!({"rank": "officer"}),
+                ),
+                (
+                    "PUT",
+                    format!("accounts/{id}/role"),
+                    json!({"role": "owner"}),
+                ),
+                ("PUT", format!("ranks/{id}"), rank.clone()),
+                ("DELETE", format!("ranks/{id}"), Value::Null),
+            ] {
+                app.refused(method, &format!("/api/community/{path}"), body)
+                    .await;
+            }
+        }
+        for id in ["", "../me", "a?b", "a/b"] {
+            let body = json!({ "rank": id });
+            app.refused("PUT", "/api/community/accounts/a2/rank", body)
+                .await;
+            let body = json!({"order": ["officer", id]});
+            app.refused("PUT", "/api/community/ranks", body).await;
+        }
+        for (method, path, body) in [
+            (
+                "POST",
+                "ranks",
+                json!({"name": "x".repeat(NAME_LIMIT + 1), "permissions": []}),
+            ),
+            (
+                "PUT",
+                "ranks/r1",
+                json!({"name": "x", "permissions": vec!["invite"; LIST_LIMIT + 1]}),
+            ),
+            ("PUT", "ranks", json!({"order": vec!["a"; LIST_LIMIT + 1]})),
+        ] {
+            app.refused(method, &format!("/api/community/{path}"), body)
+                .await;
+        }
+        for before in ["x", "-1", "1.5", "1%26x%3D2", "1&before=2"] {
+            let path = format!("/api/community/log?before={before}");
+            app.refused("GET", &path, Value::Null).await;
+        }
+        // Not the shapes these take.
+        for (method, path, body) in [
+            ("PUT", "accounts/a2/role", json!({"role": "captain"})),
+            ("PUT", "accounts/a2/rank", json!({"rank": 1})),
+            ("POST", "ranks", json!({"name": "x"})),
+            ("PUT", "ranks", json!({"order": "officer"})),
+            (
+                "POST",
+                "ranks",
+                json!({"name": "x".repeat(20_000), "permissions": []}),
+            ),
+        ] {
+            let path = format!("/api/community/{path}");
+            let (status, _) = app.send(method, &path, body).await;
+            assert!(status.is_client_error(), "{path}: {status}");
+        }
+        assert_eq!(fake.script().seen.len(), before);
     }
 
     #[tokio::test]

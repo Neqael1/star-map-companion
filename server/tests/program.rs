@@ -184,6 +184,11 @@ async fn the_server_starts_answers_and_stops() {
     assert!(made.status.success());
     assert!(!text(&made).contains(&link) && text(&made).contains(PUBLIC_URL));
 
+    assert_eq!(text(&run(&["owners"])), "There is no owner yet.\n");
+    let refused = run(&["end-owner", "nobody"]);
+    assert!(!refused.status.success());
+    assert_eq!(text(&refused), "There is no owner with this ID.\n");
+
     let rest = server.stop();
     assert!(rest.ends_with("The server has stopped."), "{rest}");
     assert!(!rest.contains(CLIENT_SECRET) && !rest.contains("127.0.0.1"));
@@ -287,6 +292,9 @@ async fn a_player_stays_signed_in_across_a_restart() {
         assert!(Instant::now() < deadline, "{backups}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
+    let id = body["account"]["id"].as_str().unwrap();
+    assert_eq!(run(&["owners"]), format!("{id}  Ada\n"));
+    assert_eq!(run(&["end-owner", id]), "This is the only owner.\n");
     assert!(!server.stop().contains("/invite/"));
     let restored = run(&["restore", &backup]);
     assert!(

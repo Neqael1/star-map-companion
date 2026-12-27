@@ -124,7 +124,7 @@ impl Proxies {
 }
 
 /// One home or phone usually has a whole IPv6 /64 to pick addresses from.
-fn client_key(address: IpAddr) -> IpAddr {
+pub fn client_key(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
         IpAddr::V6(address) => first_bits(address, 64),
         address => address,

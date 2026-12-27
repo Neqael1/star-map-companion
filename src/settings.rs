@@ -40,6 +40,10 @@ pub struct Account {
     pub id: String,
     pub name: String,
     pub role: String,
+    /// The rank's name. Owners have none to show.
+    pub rank: Option<String>,
+    /// `None` if the server knows no ranks, as in files from 0.7.0.
+    pub permissions: Option<Vec<String>>,
 }
 
 impl Default for Settings {
@@ -344,6 +348,22 @@ mod tests {
         set_community(&file, None).unwrap();
         let text = fs::read_to_string(&file).unwrap();
         assert!(!text.contains("community") && text.contains("future"));
+    }
+
+    #[test]
+    fn a_sign_in_remembered_by_0_7_0_still_loads() {
+        let file = file("before-ranks");
+        fs::write(
+            &file,
+            r#"{"game_log": null, "auto_update": false, "community": {
+                "address": "https://community.example", "name": "Example",
+                "account": {"id": "a1", "name": "Mira", "role": "member"}}}"#,
+        )
+        .unwrap();
+        let account = community(&file).unwrap().account.unwrap();
+        assert_eq!((account.name.as_str(), account.rank), ("Mira", None));
+        assert_eq!(account.permissions, None);
+        assert!(!auto_update(&file));
     }
 
     #[test]

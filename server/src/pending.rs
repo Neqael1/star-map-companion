@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{Mutex, PoisonError},
 };
 
@@ -17,19 +18,50 @@ pub const PATIENCE: u64 = 10 * 60 * 1000;
 /// How long a one-time code lasts until the app has shown that it is the one
 /// the code is for. The app does so at once; only a thief needs longer.
 pub const FIRST_USE: u64 = 60 * 1000;
-/// The limits on requests let through fewer than this in that time.
-const LIMIT: usize = 5000;
+/// Enough for a crowd, and little enough to fit in memory.
+const LIMIT: usize = 20_000;
+/// Those of one client. Beyond that its oldest one goes, so that a few clients
+/// can't take up the room of all others.
+const LIMIT_EACH: usize = 40;
 
 /// A browser that was sent to Discord. Found by the state Discord sends back.
 pub struct Attempt {
+    pub client: IpAddr,
     /// Hash of the cookie, so that no other browser can finish this attempt.
     pub browser: Hash,
-    pub port: u16,
-    /// What the app wants to see again, and its challenge.
-    pub state: String,
-    pub challenge: String,
     /// Our own PKCE verifier for Discord.
     pub verifier: String,
+    pub goal: Goal,
+}
+
+/// Where a sign-in started, which is also where it ends.
+pub enum Goal {
+    /// With what the app wants to see again, and its challenge.
+    App {
+        port: u16,
+        state: String,
+        challenge: String,
+    },
+    /// With the invite, and this browser's session from before if it has one.
+    Web {
+        invite: Option<String>,
+        replaces: Option<Hash>,
+    },
+}
+
+impl Pending<Attempt> {
+    /// Make room for another one of this client.
+    pub fn make_room(&self, client: IpAddr) {
+        let mut items = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let theirs = items.iter().filter(|(_, kept)| kept.item.client == client);
+        let mut theirs: Vec<_> = theirs.map(|(key, kept)| (kept.made, *key)).collect();
+        if theirs.len() >= LIMIT_EACH {
+            theirs.sort_unstable();
+            for (_, oldest) in &theirs[..=theirs.len() - LIMIT_EACH] {
+                items.remove(oldest);
+            }
+        }
+    }
 }
 
 /// A player Discord has identified. Found by the one-time code for the app.
@@ -134,5 +166,37 @@ mod tests {
         assert_eq!(pending.0.lock().unwrap().len(), 2);
         pending.tidy(3 * PATIENCE);
         assert!(pending.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_client_only_takes_up_so_much_room() {
+        let attempt = |client: u8, made: u64| Kept {
+            made,
+            lasts: PATIENCE,
+            item: Attempt {
+                client: [10, 0, 0, client].into(),
+                browser: [0; 32],
+                verifier: String::new(),
+                goal: Goal::Web {
+                    invite: None,
+                    replaces: None,
+                },
+            },
+        };
+        let pending = Pending::new();
+        let start = |client: u8, number: u64| {
+            pending.make_room([10, 0, 0, client].into());
+            let secret = format!("{client}/{number}");
+            assert!(pending.keep(&secret, number, attempt(client, number)));
+        };
+        start(1, 0);
+        for number in 1..=LIMIT_EACH as u64 + 5 {
+            start(2, number);
+        }
+        assert_eq!(pending.0.lock().unwrap().len(), 1 + LIMIT_EACH);
+        // The oldest went, and nobody else's.
+        assert!(pending.take("2/5", 50, |_| true).is_none());
+        assert!(pending.take("2/6", 50, |_| true).is_some());
+        assert!(pending.take("1/0", 50, |_| true).is_some());
     }
 }

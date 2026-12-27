@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#181f26">
+<meta name="community" content="{community}">
+<meta name="description" content="{description}">
+<meta property="og:title" content="{title}">
+<meta property="og:description" content="{description}">
+<title>{title}</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/portal.css">
+<script type="module" src="/portal.js"></script>
+</head>
+<body>
+<main>
+  <noscript>
+    <h1>{community}</h1>
+    <p>This page needs JavaScript. You can also paste its address into Star Map Companion on your computer, under Community.</p>
+  </noscript>
+
+  <div id="banner" class="banner" hidden>
+    <p id="banner-text" role="alert"></p>
+    <button type="button" id="banner-retry" class="button" hidden>Try again</button>
+  </div>
+
+  <p id="view-loading" class="note" role="status" hidden>Loading…</p>
+
+  <section id="view-down" class="view" hidden>
+    <h1 tabindex="-1">{community}</h1>
+    <p id="down-text" role="alert"></p>
+    <button type="button" id="down-retry" class="button primary wide">Try again</button>
+  </section>
+
+  <section id="view-sign-in" class="view" hidden>
+    <h1 id="sign-title" tabindex="-1">{community}</h1>
+    <p id="sign-notice" class="notice" role="alert" hidden></p>
+    <p id="sign-about">A private community of Star Citizen players.</p>
+
+    <div id="signed-already" class="view" hidden>
+      <p id="signed-already-text"></p>
+      <a class="button primary wide" href="/">Open {community}</a>
+      <button type="button" id="sign-again" class="button quiet" aria-describedby="sign-again-note">Use this link anyway</button>
+      <p id="sign-again-note" class="note">For joining with another Discord account, or for a link that makes you an owner.</p>
+    </div>
+
+    <button type="button" id="sign-in" class="button primary wide">Sign in with Discord</button>
+
+    <form id="paste-form" class="view divided" novalidate>
+      <p>Not a member yet? Joining takes an invite.</p>
+      <label class="field">Paste your invite link<input id="paste" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="paste-problem"></label>
+      <p id="paste-problem" class="warning" role="alert"></p>
+      <button type="submit" id="paste-join" class="button wide">Join with Discord</button>
+    </form>
+
+    <p id="privacy" class="note">This community's server stores your Discord name and ID. It gets no email address or password, and nothing from the game is sent. Other members see your name, rank and when you joined, and the activity log keeps what was done for 90 days. Signing in here keeps this browser signed in for 7 days with a cookie.</p>
+
+    <div id="have-app" class="view divided" hidden>
+      <p class="note">Have Star Map Companion already? You can also paste this link there, under Community.</p>
+      <button type="button" id="copy-link" class="button">Copy this link</button>
+      <p id="link-copied" class="note" role="status"></p>
+    </div>
+  </section>
+
+  <section id="view-welcome" class="view" hidden>
+    <h1 tabindex="-1">Welcome to {community}</h1>
+    <p>You're in. To use the community while you fly, set up the app on your PC.</p>
+    <ol class="steps">
+      <li><a class="button" href="https://github.com/Neqael1/star-map-companion/releases/latest" rel="noopener noreferrer">Download Star Map Companion</a> <span class="note">For Windows and Linux PCs, not phones.</span></li>
+      <li>Open <strong>Community</strong> in it.</li>
+      <li>Paste the address of this server:
+        <span class="address"><code data-address></code><button type="button" class="button" data-copy-address>Copy address</button></span></li>
+      <li>Sign in with Discord. No invite is needed for that.</li>
+    </ol>
+    <p class="note" role="status" data-address-copied></p>
+    <button type="button" id="welcome-continue" class="button primary wide">Continue to {community}</button>
+  </section>
+
+  <div id="view-app" hidden>
+    <header>
+      <h1 id="app-title" tabindex="-1">{community}</h1>
+      <p id="who" class="note"></p>
+    </header>
+    <nav id="nav" aria-label="Community sections">
+      <a href="#invites" data-section="invites">Invites</a>
+      <a href="#members" data-section="members">Members</a>
+      <a href="#ranks" data-section="ranks">Ranks</a>
+      <a href="#activity" data-section="activity">Activity</a>
+      <a href="#account" data-section="account">Account</a>
+    </nav>
+
+    <section id="account" class="view" aria-labelledby="account-title" hidden>
+      <h2 id="account-title">Account</h2>
+      <dl class="facts">
+        <dt>Name</dt><dd id="account-name"></dd>
+        <dt id="account-role-label">Rank</dt><dd id="account-role"></dd>
+      </dl>
+      <div class="actions">
+        <button type="button" id="sign-out" class="button">Sign out</button>
+        <button type="button" id="sign-out-all" class="button" aria-describedby="sign-out-all-note">Sign out on all devices</button>
+      </div>
+      <p id="sign-out-all-note" class="note">Signing out on all devices signs the app out too.</p>
+      <div class="view divided">
+        <h3>Get the app</h3>
+        <a class="button" href="https://github.com/Neqael1/star-map-companion/releases/latest" rel="noopener noreferrer">Download Star Map Companion</a>
+        <p class="note">It is for Windows and Linux PCs, not phones. Open Community in it and paste this address:</p>
+        <p class="address"><code data-address></code><button type="button" class="button" data-copy-address>Copy address</button></p>
+        <p class="note" role="status" data-address-copied></p>
+      </div>
+      <div class="view divided">
+        <button type="button" id="delete" class="button quiet">Delete account</button>
+        <div id="delete-confirm" class="community-confirm" role="group" aria-labelledby="delete-question" hidden>
+          <p id="delete-question">Delete your account in {community}? This removes the account, your Discord name and ID, and your sign-ins on all devices. Copies can stay in the server's backups for up to 14 days. You'd need a new invite to join again.</p>
+          <div class="community-row-actions">
+            <button type="button" id="delete-yes" class="button primary">Delete my account</button>
+            <button type="button" id="delete-no" class="button">Keep it</button>
+          </div>
+        </div>
+      </div>
+      <p id="account-problem" class="warning" role="alert"></p>
+    </section>
+
+    <div id="community-panels" hidden>
+      <section id="community-invites-section" aria-labelledby="community-invites-title">
+        <h2 id="community-invites-title">Invites</h2>
+        <form id="community-invite-form" class="community-invite-form">
+          <label class="field">Uses<input id="community-uses" type="number" inputmode="numeric" min="1" max="50" value="1" required></label>
+          <label class="field">Days valid<input id="community-days" type="number" inputmode="numeric" min="1" max="30" value="7" required></label>
+          <button type="submit" id="community-create" class="button primary">Create invite</button>
+        </form>
+        <ul id="community-invites" class="community-list" aria-labelledby="community-invites-title"></ul>
+      </section>
+      <section id="community-members-section" aria-labelledby="community-members-title">
+        <h2 id="community-members-title" tabindex="-1">Members</h2>
+        <label id="community-filter-field" class="field" hidden>Find a member<input id="community-filter" type="search" autocomplete="off" spellcheck="false"></label>
+        <p id="community-filter-count" class="note" role="status"></p>
+        <ul id="community-members" class="community-list" aria-labelledby="community-members-title"></ul>
+      </section>
+      <section id="community-removed-section" aria-labelledby="community-removed-title" hidden>
+        <h2 id="community-removed-title">Removed players</h2>
+        <ul id="community-removed" class="community-list" aria-labelledby="community-removed-title"></ul>
+      </section>
+      <section id="community-ranks-section" aria-labelledby="community-ranks-title">
+        <h2 id="community-ranks-title" tabindex="-1">Ranks</h2>
+        <p class="note">Owners stand above every rank and may do everything. Ranks are for members, and each rank stands above the ones listed below it.</p>
+        <ol id="community-ranks" class="community-list" aria-labelledby="community-ranks-title"></ol>
+        <div id="community-rank-new"></div>
+        <button type="button" id="community-rank-add" class="button" hidden>Add a rank</button>
+      </section>
+      <section id="community-activity-section" aria-labelledby="community-activity-title">
+        <h2 id="community-activity-title" tabindex="-1">Activity</h2>
+        <div id="community-log" class="community-log"></div>
+        <button type="button" id="community-log-more" class="button" hidden>Show older</button>
+      </section>
+      <p id="community-owner-status" class="community-says" role="status"></p>
+    </div>
+  </div>
+</main>
+</body>
+</html>

@@ -24,6 +24,11 @@ start() {
 
 start
 curl -fs "$url/v1/status"; echo
+# The page for browsers and its files are in the image.
+grep -q '<title>Star Map community</title>' <<< "$(curl -fs "$url/")"
+for file in portal.js community-panel.js portal.css fonts/barlow-400.woff2; do
+  curl -fs -o /dev/null "$url/$file"
+done
 $tool exec "$name" /star-map-server healthcheck
 $tool exec "$name" /star-map-server --version
 grep -q 'https://starmap.example.org/invite/' <<< "$($tool logs "$name" 2>&1)"

@@ -1,4 +1,8 @@
-// The Community window: signing in to an invite-only server, and its owner's invites, members and removed players.
+// The Community window: signing in to an invite-only server, and its members, invites, ranks and activity.
+import { createCommunityPanel, sectionsFor } from "./community-panel.js";
+
+export * from "./community-panel.js";
+
 const WAIT = { signing_in: 1500, needs_invite: 5000, unreachable: 10_000, signed_in: 30_000 };
 const UNAFFECTED = "The rest of the app works as usual.";
 
@@ -32,7 +36,7 @@ export function describe(status) {
   const view = {
     message: message ?? "", problem: false, intro: false, form: null, waiting: false, cancel: false,
     account: null, signOut: false, signOutEverywhere: false, remove: false, sessionNote: false,
-    forget: false, updates: false, owner: false, poll: WAIT[state] ?? null,
+    forget: false, updates: false, owner: false, sections: [], poll: WAIT[state] ?? null,
   };
   if (needsInvite && state !== "signed_in") {
     return {
@@ -46,12 +50,12 @@ export function describe(status) {
   if (state === "signing_in") {
     return { ...view, waiting: true, cancel: true, message: message ?? "Finish signing in to " + serverName(server) + " with Discord in your browser. This window updates by itself." };
   }
-  view.account = account && { name: account.name, server: serverName(server), role: account.role === "owner" ? "Owner" : "Member" };
+  view.account = account && { name: account.name, server: serverName(server), role: account.role === "owner" ? "Owner" : account.rank ?? "Member" };
   view.signOut = Boolean(account);
   view.forget = !account && Boolean(server);
   view.sessionNote = Boolean(account) && sessionOnly;
   if (state === "signed_in") {
-    return { ...view, signOutEverywhere: true, remove: true, owner: account?.role === "owner" };
+    return { ...view, signOutEverywhere: true, remove: true, owner: account?.role === "owner", sections: sectionsFor(account) };
   }
   view.problem = true;
   if (state === "unreachable") view.message = (message ?? serverName(server) + " can't be reached right now.") + " " + UNAFFECTED;
@@ -62,19 +66,6 @@ export function describe(status) {
   if (state === "server_outdated") view.message = "This community's server is older than your app, so they can't talk yet. Ask its owner to update it. " + UNAFFECTED;
   return view;
 }
-
-const day = (time) => new Date(time).toLocaleDateString(undefined, { dateStyle: "medium" });
-
-export function inviteSummary({ uses_left: uses, expires_at: expires }) {
-  return uses + (uses === 1 ? " use left" : " uses left") + " · expires " + day(expires);
-}
-
-export function memberSummary({ role, joined_at: joined, last_seen_at: seen }, self) {
-  return [self ? "You" : "", role === "owner" ? "Owner" : "Member", joined ? "joined " + day(joined) : "", seen ? "last seen " + day(seen) : ""].filter(Boolean).join(" · ");
-}
-
-// The server only names the day, so it must not shift with the time zone.
-export const removedSummary = ({ blocked_at: at }) => "Removed " + new Date(at).toLocaleDateString(undefined, { dateStyle: "medium", timeZone: "UTC" });
 
 export function bindCommunity({ hidden }) {
   const $ = (id) => document.getElementById(id);
@@ -91,8 +82,7 @@ export function bindCommunity({ hidden }) {
   let problem = "";
   let signInUrl = null;
   let tabOpened = false;
-  let ownerLoaded = false;
-
+  let section = "account";
   const say = (id, text) => {
     // Unchanged text stays put, so a screen reader doesn't repeat it at every check.
     if ($(id).textContent !== text) $(id).textContent = text;
@@ -130,28 +120,36 @@ export function bindCommunity({ hidden }) {
     if (signInUrl) link.href = signInUrl;
     say("community-open-link", tabOpened ? "Open the sign-in page again" : "Open the sign-in page");
     $("community-cancel").hidden = !view?.cancel;
-    $("community-account").hidden = !view?.account;
+    const sections = view?.sections ?? [];
+    if (view && !sections.includes(section)) section = "account";
+    const tabbed = sections.length > 0;
+    $("community-tabs").hidden = !tabbed;
+    for (const tab of $("community-tabs").children) {
+      tab.hidden = !sections.includes(tab.dataset.section);
+      tab.setAttribute("aria-pressed", String(tab.dataset.section === section));
+    }
+    const account = !tabbed || section === "account";
+    $("community-account").hidden = !view?.account || !account;
     say("community-name", view?.account?.name ?? "");
     say("community-server", view?.account?.server ?? "");
     say("community-role", view?.account?.role ?? "");
+    say("community-role-label", tabbed && status.account.role !== "owner" ? "Rank" : "Role");
     $("community-session-note").hidden = !view?.sessionNote;
     $("community-sign-out").hidden = !view?.signOut;
     $("community-sign-out-all").hidden = !view?.signOutEverywhere;
     $("community-delete").hidden = !view?.remove;
-    if (!view?.remove) $("community-delete-confirm").hidden = true;
+    if (!view?.remove || !account) $("community-delete-confirm").hidden = true;
     $("community-forget").hidden = !view?.forget;
     $("community-updates").hidden = !view?.updates;
-    $("community-owner").hidden = !view?.owner;
-    if (!view?.owner) {
-      ownerLoaded = false;
-      $("community-invites").replaceChildren();
-      $("community-members").replaceChildren();
-      showRemoved([]);
-      say("community-owner-status", "");
-    } else if (!ownerLoaded && dialog.open) {
-      ownerLoaded = true;
-      void loadOwner();
-    }
+    // A server without ranks shows its owner the three lists below the account.
+    const signedIn = view?.account && status.state === "signed_in" ? status.account : null;
+    const lists = tabbed ? section !== "account" && section : view?.owner && "all";
+    panel.show({
+      account: signedIn,
+      identity: signedIn ? status.server.host + " " + signedIn.id : null,
+      section: signedIn && lists || null,
+      visible: dialog.open,
+    });
     keepFocus();
   }
 
@@ -159,7 +157,7 @@ export function bindCommunity({ hidden }) {
   function keepFocus() {
     const focused = document.activeElement;
     if (!dialog.open || focused !== document.body && focused !== dialog && !(dialog.contains(focused) && !focused.getClientRects().length)) return;
-    const next = [field, $("community-continue"), $("community-cancel"), $("community-sign-out")].find((node) => node.getClientRects().length);
+    const next = [field, $("community-continue"), $("community-cancel"), $("community-tabs").querySelector("[aria-pressed=true]"), $("community-sign-out")].find((node) => node.getClientRects().length);
     (next ?? $("close-community")).focus();
   }
 
@@ -179,11 +177,16 @@ export function bindCommunity({ hidden }) {
     if (delay) timer = setTimeout(check, delay);
   }
 
-  async function check() {
+  async function check(refresh = false) {
     const request = ++latest;
     try {
-      const next = await call("");
-      if (request === latest) show(next);
+      // Asking the server who we are shows a new rank at once. The last status does if that fails.
+      const next = refresh ? await call("/refresh", "POST", {}).catch(() => call("")) : await call("");
+      if (request === latest) {
+        // Only the timed check retries, so a failing list can't ask over and over.
+        if (!refresh) panel.retry();
+        show(next);
+      }
     } catch (error) {
       // Said in this window only: the rest of the app is unaffected.
       if (request === latest && !status) {
@@ -238,139 +241,26 @@ export function bindCommunity({ hidden }) {
     });
   }
 
-  function button(label, className, onClick, name) {
-    const node = document.createElement("button");
-    node.type = "button";
-    node.className = className;
-    node.textContent = label;
-    if (name) node.setAttribute("aria-label", name);
-    node.addEventListener("click", onClick);
-    return node;
-  }
-
-  function row(title, summary, ...controls) {
-    const item = document.createElement("li");
-    const text = document.createElement("div");
-    const heading = document.createElement("p");
-    const note = document.createElement("p");
-    heading.textContent = title;
-    note.textContent = summary;
-    note.className = "note";
-    text.append(heading, note);
-    item.append(text, ...controls);
-    return item;
-  }
-
-  const ownerSays = (text) => say("community-owner-status", text);
-
-  async function copy(link, source) {
-    try {
-      await navigator.clipboard.writeText(link);
-      ownerSays("Invite link copied.");
-    } catch {
-      getSelection().selectAllChildren(source);
-      ownerSays("Copying isn't available. The link is selected, so copy it yourself.");
-    }
-  }
-
-  function inviteRow(invite) {
-    const what = "invite, " + inviteSummary(invite);
-    const controls = document.createElement("div");
-    controls.className = "community-row-actions";
-    const item = row(invite.link, inviteSummary(invite), controls);
-    controls.append(
-      button("Copy", "button", () => void copy(invite.link, item.querySelector("p")), "Copy " + what),
-      button("Remove", "button quiet", () => void ownerAction(async () => {
-        await call("/invites/" + encodeURIComponent(invite.id), "DELETE");
-        item.remove();
-        $("community-create").focus();
-        ownerSays("Invite removed. Its link no longer works.");
-      }), "Remove " + what),
-    );
-    return item;
-  }
-
-  function memberRow(member) {
-    const self = member.id === status.account?.id;
-    const summary = memberSummary(member, self);
-    if (self || member.role === "owner") return row(member.name, summary);
-    const confirm = document.createElement("div");
-    confirm.className = "community-confirm";
-    confirm.hidden = true;
-    const question = document.createElement("p");
-    question.textContent = "Remove " + member.name + "? Their account is deleted and that Discord user can't rejoin unless you let them back in.";
-    const remove = button("Remove", "button quiet", () => {
-      confirm.hidden = false;
-      remove.hidden = true;
-      keep.focus();
-    }, "Remove " + member.name);
-    const keep = button("Keep", "button", () => {
-      confirm.hidden = true;
-      remove.hidden = false;
-      remove.focus();
-    });
-    const yes = button("Remove for good", "button primary", () => void ownerAction(async () => {
-      await call("/accounts/" + encodeURIComponent(member.id), "DELETE");
-      item.remove();
-      $("community-members-title").focus();
-      ownerSays(member.name + " was removed.");
-      showRemoved((await call("/blocked")).blocked);
-    }));
-    const answers = document.createElement("div");
-    answers.className = "community-row-actions";
-    answers.append(yes, keep);
-    confirm.append(question, answers);
-    const item = row(member.name, summary, remove, confirm);
-    return item;
-  }
-
-  function removedRow(player) {
-    const back = button("Let back in", "button", () => void ownerAction(async () => {
-      await call("/blocked/" + encodeURIComponent(player.id), "DELETE");
-      item.remove();
-      $("community-removed-section").hidden = !$("community-removed").children.length;
-      $("community-members-title").focus();
-      ownerSays(player.name + " can join again, but needs a new invite.");
-    }), "Let " + player.name + " back in");
-    const item = row(player.name, removedSummary(player), back);
-    return item;
-  }
-
-  function showRemoved(players) {
-    $("community-removed").replaceChildren(...players.map(removedRow));
-    $("community-removed-section").hidden = !players.length;
-  }
-
-  async function ownerAction(work) {
-    ownerSays("");
-    try {
-      await work();
-    } catch (error) {
-      ownerSays(error.message);
-      void check(); // The sign-in may have ended or the server gone away.
-    }
-  }
-
-  function loadOwner() {
-    return ownerAction(async () => {
-      const [{ invites }, { accounts }, { blocked }] = await Promise.all([call("/invites"), call("/accounts"), call("/blocked")]);
-      $("community-invites").replaceChildren(...invites.map(inviteRow));
-      $("community-members").replaceChildren(...accounts.map(memberRow));
-      showRemoved(blocked);
-    });
-  }
+  const panel = createCommunityPanel({ root: $("community-panels"), call, recheck: () => check(true), settled: keepFocus });
 
   open.addEventListener("click", () => {
     dialog.showModal();
     problem = "";
-    ownerLoaded = false;
     render();
-    void check();
+    void check(true);
   });
   $("close-community").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => {
     clearTimeout(timer);
     $("community-delete-confirm").hidden = true;
+    panel.close();
+  });
+  $("community-tabs").addEventListener("click", (event) => {
+    const chosen = event.target.dataset.section;
+    if (!chosen || chosen === section) return;
+    section = chosen;
+    render();
+    dialog.scrollTop = 0;
   });
   field.addEventListener("input", () => {
     if (field.hasAttribute("aria-invalid")) {
@@ -414,14 +304,4 @@ export function bindCommunity({ hidden }) {
     $("community-delete").focus();
   });
   $("community-delete-yes").addEventListener("click", () => void act(() => call("/account", "DELETE")));
-  $("community-invite-form").addEventListener("submit", (event) => {
-    event.preventDefault();
-    void ownerAction(async () => {
-      const invite = await call("/invites", "POST", { uses: Number($("community-uses").value), days: Number($("community-days").value) });
-      const item = inviteRow(invite);
-      $("community-invites").prepend(item);
-      item.querySelector("button").focus();
-      ownerSays("Invite created. Copy the link and send it to who you're inviting.");
-    });
-  });
 }

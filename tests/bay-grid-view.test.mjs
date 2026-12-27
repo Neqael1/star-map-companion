@@ -90,8 +90,9 @@ test("describes a bay's container size limits", () => {
   assert.equal(limit(undefined, undefined), "");
 });
 
-test("only claims a nose direction for ships with a hull model", () => {
-  assert.match(orientationNote({ id: "caterpillar", scene: { hologram: [] } }), /nose toward engines/);
-  assert.match(orientationNote({ id: "railen", scene: { hologram: [] } }), /facing the nose/);
+test("only describes directions for ships with a hull model", () => {
+  const scene = { model: "/models/ship.glb" };
+  assert.equal(orientationNote({ id: "caterpillar", scene }), "Top view. Columns run from port to starboard, rows from nose to aft.");
+  assert.match(orientationNote({ id: "railen", scene }), /^Seen from the open side.*Level 1 is against the rack\.$/);
   assert.equal(orientationNote({ id: "cutlass-black", scene: {} }), "Top view.");
 });

@@ -17,48 +17,47 @@ const point = (value) => Array.isArray(value)
   ? { x: number(value[0]), y: number(value[1]), z: number(value[2]) }
   : { x: number(value?.x), y: number(value?.y), z: number(value?.z) };
 
-function corners(position, dimensions) {
+const IDENTITY_AXES = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
+// Hull depth bands, far to near: nearer creases are brighter.
+const HULL_FILLS = [0.035, 0.05, 0.07];
+const HULL_STROKES = [0.2, 0.38, 0.62];
+
+/** The scene position `x, y, z` cells along a grid's own axes from its cell-(0,0,0) corner. */
+export function cellPoint(position, axes = IDENTITY_AXES, x = 0, y = 0, z = 0) {
   const p = point(position);
-  const d = dimensions || {};
-  const x0 = p.x, y0 = p.y, z0 = p.z;
-  const x1 = x0 + Math.max(0.01, number(d.width, 1));
-  const y1 = y0 + Math.max(0.01, number(d.height, 1));
-  const z1 = z0 + Math.max(0.01, number(d.length, 1));
-  return [
-    { x: x0, y: y0, z: z0 }, { x: x1, y: y0, z: z0 },
-    { x: x1, y: y1, z: z0 }, { x: x0, y: y1, z: z0 },
-    { x: x0, y: y0, z: z1 }, { x: x1, y: y0, z: z1 },
-    { x: x1, y: y1, z: z1 }, { x: x0, y: y1, z: z1 },
-  ];
+  return {
+    x: p.x + axes.x[0] * x + axes.y[0] * y + axes.z[0] * z,
+    y: p.y + axes.x[1] * x + axes.y[1] * y + axes.z[1] * z,
+    z: p.z + axes.x[2] * x + axes.y[2] * y + axes.z[2] * z,
+  };
 }
 
-function buildHologram(pieces = []) {
-  const vertices = [];
-  const faces = [];
-  for (const { rings, accent } of pieces) {
-    const sides = rings[0].length;
-    const start = vertices.length;
-    vertices.push(...rings.flatMap((ring) => ring.map(point)));
-    const first = rings[0].map((_, i) => start + i);
-    const last = (rings.length - 1) * sides;
-    faces.push({ indices: first, accent }, { indices: first.map((i) => i + last), accent });
-    for (let ring = 0; ring < rings.length - 1; ring++) {
-      for (let side = 0; side < sides; side++) {
-        const a = start + ring * sides + side;
-        const b = start + ring * sides + (side + 1) % sides;
-        faces.push({ indices: [a, b, b + sides, a + sides], accent });
-      }
-    }
-  }
-  return { vertices, faces };
+/** The 8 corners of a grid or box: the width-height face at length 0, then the one at full length. */
+export function corners(position, dimensions, axes = IDENTITY_AXES) {
+  const d = dimensions || {};
+  const w = Math.max(0.01, number(d.width, 1));
+  const h = Math.max(0.01, number(d.height, 1));
+  const l = Math.max(0.01, number(d.length, 1));
+  return [0, l].flatMap((z) => [[0, 0], [w, 0], [w, h], [0, h]]
+    .map(([x, y]) => cellPoint(position, axes, x, y, z)));
+}
+
+/** Rotate a scene point into view space: x right, y up, depth towards the viewer. */
+export function toCamera(p, yaw, pitch) {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const depth = p.x * sy + p.z * cy;
+  return { x: p.x * cy - p.z * sy, y: p.y * cp - depth * sp, depth: p.y * sp + depth * cp };
 }
 
 /**
  * Create an interactive, dependency-free 3D cargo bay view.
  * Coordinates use ship-local cargo-grid units: x across, y up, z along the ship.
- * `setScene` takes `{ ship: { name, hologram? }, grids, boxes }`; each grid and box has
- * `{ id, name?, position, dimensions }`, and boxes also have `kind` (load,
- * unload, or aboard), `label`, and optional `detail`.
+ * `setScene` takes `{ ship: { name, labels? }, grids, boxes, hull? }`; each grid and box has
+ * `{ id, name?, position, dimensions, axes? }`, and boxes also have `kind` (load,
+ * unload, or aboard), `label`, and optional `detail`. `position` is the cell-(0,0,0)
+ * corner and `axes` the unit directions of width, height and length, identity by default.
+ * `hull` is `{ vertices, faces, edges }` as returned by `parseShipModel`.
  */
 export function createCargoSceneView(canvas, { onSelect } = {}) {
   if (!(canvas instanceof HTMLCanvasElement)) throw new TypeError("A canvas element is required");
@@ -66,7 +65,7 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
   if (!context) throw new Error("Canvas 2D is unavailable");
 
   let scene = { ship: { name: "Cargo bay" }, grids: [], boxes: [] };
-  let hull = buildHologram();
+  let hull = null;
   let yaw = -0.66;
   let pitch = 0.58;
   let zoom = 1;
@@ -99,43 +98,68 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
     if (!frame && !destroyed) frame = requestAnimationFrame(render);
   }
 
-  function camera(p) {
-    const cy = Math.cos(yaw), sy = Math.sin(yaw);
-    const cp = Math.cos(pitch), sp = Math.sin(pitch);
-    const horizontal = p.x * cy - p.z * sy;
-    const depth = p.x * sy + p.z * cy;
-    return { x: horizontal, y: p.y * cp - depth * sp, depth: p.y * sp + depth * cp };
-  }
-
-  function allPoints() {
-    const result = [];
-    for (const grid of visibleGrids()) result.push(...corners(grid.position, grid.dimensions));
-    for (const box of scene.boxes || []) result.push(...corners(box.position, box.dimensions));
-    if (focusedGridIds === null) result.push(...hull.vertices);
-    if (!result.length) result.push({ x: -5, y: -1, z: -10 }, { x: 5, y: 3, z: 10 });
-    return result.map(camera);
-  }
+  const camera = (p) => toCamera(p, yaw, pitch);
 
   function visibleGrids() {
     const grids = scene.grids || [];
     return focusedGridIds === null ? grids : grids.filter((grid) => focusedGridIds.has(String(grid.id)));
   }
 
-  function viewTransform() {
-    const projected = allPoints();
-    const minX = Math.min(...projected.map((p) => p.x));
-    const maxX = Math.max(...projected.map((p) => p.x));
-    const minY = Math.min(...projected.map((p) => p.y));
-    const maxY = Math.max(...projected.map((p) => p.y));
-    const spanX = Math.max(1, maxX - minX);
-    const spanY = Math.max(1, maxY - minY);
-    const scale = Math.max(0.01, Math.min(width / spanX, height / spanY) * 0.76 * zoom);
-    const centerX = (minX + maxX) / 2;
-    const centerY = (minY + maxY) / 2;
-    return (value) => {
-      const p = camera(value);
-      return { x: width / 2 + panX + (p.x - centerX) * scale, y: height / 2 + panY - (p.y - centerY) * scale, depth: p.depth };
+  /** Copy the hull into flat arrays once, so that dragging allocates nothing per triangle. */
+  function prepareHull(source) {
+    if (!source?.vertices.length) return null;
+    return {
+      source,
+      vertices: Float32Array.from(source.vertices.flatMap(({ x, y, z }) => [x, y, z])),
+      projected: new Float32Array(source.vertices.length * 3),
+      faces: Uint32Array.from(source.faces.flat()),
+      faceBands: new Uint8Array(source.faces.length),
+      edges: Uint32Array.from(source.edges.flat()),
+      edgeBands: new Uint8Array(source.edges.length),
     };
+  }
+
+  function viewTransform() {
+    const points = [];
+    for (const grid of visibleGrids()) points.push(...corners(grid.position, grid.dimensions, grid.axes));
+    for (const box of scene.boxes || []) points.push(...corners(box.position, box.dimensions, box.axes));
+    if (!points.length) points.push({ x: -5, y: -1, z: -10 }, { x: 5, y: 3, z: 10 });
+    let centerX, centerY, scale;
+    let minZoom = 0.35;
+    const bounds = (values) => [Math.min(...values), Math.max(...values)];
+    const middle = (values) => bounds(values).reduce((a, b) => a + b) / 2;
+    const center = { x: middle(points.map((p) => p.x)), y: middle(points.map((p) => p.y)), z: middle(points.map((p) => p.z)) };
+    const projected = points.map(camera);
+    if (hull && focusedGridIds === null) {
+      // Frame the cargo, not the far larger hull, at a scale that holds steady while rotating.
+      const radius = Math.max(1, ...points.map((p) => Math.hypot(p.x - center.x, p.y - center.y, p.z - center.z)));
+      ({ x: centerX, y: centerY } = camera(center));
+      scale = Math.min(width, height) / (2 * radius) * 0.9;
+    } else {
+      const [minX, maxX] = bounds(projected.map((p) => p.x));
+      const [minY, maxY] = bounds(projected.map((p) => p.y));
+      scale = Math.min(width / Math.max(1, maxX - minX), height / Math.max(1, maxY - minY)) * 0.76;
+      centerX = (minX + maxX) / 2;
+      centerY = (minY + maxY) / 2;
+    }
+    if (hull) {
+      // Zooming all the way out must fit the whole hull, whichever way it is turned.
+      const at = camera(center);
+      let reach = 1;
+      for (let i = 0; i < hull.vertices.length; i += 3) {
+        reach = Math.max(reach, Math.hypot(hull.vertices[i] - center.x, hull.vertices[i + 1] - center.y, hull.vertices[i + 2] - center.z));
+      }
+      const offset = Math.hypot(at.x - centerX, at.y - centerY);
+      minZoom = Math.min(minZoom, Math.min(width, height) / (2 * (reach + offset)) * 0.95 / Math.max(0.01, scale));
+    }
+    scale = Math.max(0.01, scale * zoom);
+    const originX = width / 2 + panX - centerX * scale;
+    const originY = height / 2 + panY + centerY * scale;
+    const project = (value) => {
+      const p = camera(value);
+      return { x: originX + p.x * scale, y: originY - p.y * scale, depth: p.depth };
+    };
+    return { project, scale, originX, originY, minZoom };
   }
 
   function line(a, b, color, lineWidth = 1, alpha = 1, dash = []) {
@@ -151,31 +175,65 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
     context.restore();
   }
 
-  function renderHologram(project) {
-    const vertices = hull.vertices.map(project);
-    const faces = hull.faces.map(({ indices, accent }) => {
-      const points = indices.map((index) => vertices[index]);
-      const depth = points.reduce((sum, p) => sum + p.depth, 0) / points.length;
-      return { points, depth, accent };
-    }).sort((a, b) => b.depth - a.depth);
-    context.save();
-    context.lineWidth = 0.85;
-    context.lineJoin = "round";
-    for (const { points, accent } of faces) {
+  /** A faint ghost behind the cargo: three depth bands, each one fill and one stroke. */
+  function renderHull({ scale, originX, originY }) {
+    const { vertices, projected, faces, faceBands, edges, edgeBands } = hull;
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+    let far = Infinity, near = -Infinity;
+    for (let i = 0; i < vertices.length; i += 3) {
+      const x = vertices[i], y = vertices[i + 1], z = vertices[i + 2];
+      const along = x * sy + z * cy;
+      const depth = y * sp + along * cp;
+      projected[i] = originX + (x * cy - z * sy) * scale;
+      projected[i + 1] = originY - (y * cp - along * sp) * scale;
+      projected[i + 2] = depth;
+      far = Math.min(far, depth);
+      near = Math.max(near, depth);
+    }
+    const bandsPerDepth = HULL_FILLS.length / Math.max(0.001, near - far);
+    const bandOf = (depth) => Math.min(HULL_FILLS.length - 1, Math.floor((depth - far) * bandsPerDepth));
+    for (let i = 0; i < faceBands.length; i++) {
+      faceBands[i] = bandOf((projected[faces[i * 3] * 3 + 2] + projected[faces[i * 3 + 1] * 3 + 2] + projected[faces[i * 3 + 2] * 3 + 2]) / 3);
+    }
+    for (let i = 0; i < edgeBands.length; i++) {
+      edgeBands[i] = bandOf((projected[edges[i * 2] * 3 + 2] + projected[edges[i * 2 + 1] * 3 + 2]) / 2);
+    }
+    const strength = focusedGridIds === null ? 1 : 0.45;
+    context.fillStyle = "#59b4dc";
+    context.strokeStyle = "#78c3e6";
+    context.lineWidth = 0.7;
+    context.setLineDash([]);
+    for (let band = 0; band < HULL_FILLS.length; band++) {
       context.beginPath();
-      context.moveTo(points[0].x, points[0].y);
-      for (const p of points.slice(1)) context.lineTo(p.x, p.y);
-      context.closePath();
-      context.fillStyle = accent ? "rgba(60, 182, 221, .15)" : "rgba(69, 143, 179, .10)";
-      context.strokeStyle = accent ? "rgba(120, 207, 237, .44)" : "rgba(109, 169, 201, .31)";
+      for (let i = 0; i < faceBands.length; i++) {
+        if (faceBands[i] !== band) continue;
+        const a = faces[i * 3] * 3;
+        let b = faces[i * 3 + 1] * 3, c = faces[i * 3 + 2] * 3;
+        // Wind every triangle the same way, so overlaps within one fill cannot cancel into holes.
+        if ((projected[b] - projected[a]) * (projected[c + 1] - projected[a + 1]) <
+            (projected[b + 1] - projected[a + 1]) * (projected[c] - projected[a])) [b, c] = [c, b];
+        context.moveTo(projected[a], projected[a + 1]);
+        context.lineTo(projected[b], projected[b + 1]);
+        context.lineTo(projected[c], projected[c + 1]);
+        context.closePath();
+      }
+      context.globalAlpha = HULL_FILLS[band] * strength;
       context.fill();
+      context.beginPath();
+      for (let i = 0; i < edgeBands.length; i++) {
+        if (edgeBands[i] !== band) continue;
+        const a = edges[i * 2] * 3, b = edges[i * 2 + 1] * 3;
+        context.moveTo(projected[a], projected[a + 1]);
+        context.lineTo(projected[b], projected[b + 1]);
+      }
+      context.globalAlpha = HULL_STROKES[band] * strength;
       context.stroke();
     }
-    context.restore();
+    context.globalAlpha = 1;
   }
 
   function renderBox(box, project, faceQueue, labels) {
-    const pts = corners(box.position, box.dimensions).map(project);
+    const pts = corners(box.position, box.dimensions, box.axes).map(project);
     const faces = [
       [0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4],
       [3, 2, 6, 7], [0, 3, 7, 4], [1, 2, 6, 5],
@@ -183,7 +241,7 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
     const statusColor = CARGO_STATUS_COLORS[box.kind] || CARGO_STATUS_COLORS.aboard;
     const color = box.color || statusColor;
     const selected = String(box.id) === selectedBoxId;
-    const nearDepth = Math.min(...faces.map((face) => face.depth));
+    const nearDepth = Math.max(...faces.map((face) => face.depth));
     for (const face of faces) faceQueue.push({
       ...face, box, color, statusColor, selected, alpha: face.depth === nearDepth ? 0.55 : 0.24,
     });
@@ -214,7 +272,7 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
   }
 
   function renderFaces(faces) {
-    faces.sort((a, b) => b.depth - a.depth);
+    faces.sort((a, b) => a.depth - b.depth);
     for (const face of faces) {
       context.beginPath();
       context.moveTo(face.points[0].x, face.points[0].y);
@@ -233,7 +291,7 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
   }
 
   function renderLabels(labels) {
-    for (const entry of labels.sort((a, b) => Number(b.selected) - Number(a.selected) || a.depth - b.depth)) {
+    for (const entry of labels.sort((a, b) => Number(b.selected) - Number(a.selected) || b.depth - a.depth)) {
       const { center, width: labelWidth } = entry;
       let rect;
       for (const [column, row] of LABEL_OFFSETS) {
@@ -276,7 +334,7 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
     const ux = u.x - origin.x, uy = u.y - origin.y;
     const vx = v.x - origin.x, vy = v.y - origin.y;
     const determinant = ux * vy - uy * vx;
-    if (Math.abs(determinant) < 1e-8 || !pointInPolygon(x, y, polygon)) return Infinity;
+    if (Math.abs(determinant) < 1e-8 || !pointInPolygon(x, y, polygon)) return -Infinity;
     const dx = x - origin.x, dy = y - origin.y;
     const a = (dx * vy - dy * vx) / determinant;
     const b = (ux * dy - uy * dx) / determinant;
@@ -290,20 +348,20 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
     context.clearRect(0, 0, width, height);
     hits = [];
     labelHits = [];
-    const project = viewTransform();
-    renderHologram(project);
+    const view = viewTransform();
+    const { project } = view;
+    if (hull) renderHull(view);
 
     for (const grid of visibleGrids()) {
-      const pts = corners(grid.position, grid.dimensions).map(project);
+      const pts = corners(grid.position, grid.dimensions, grid.axes).map(project);
       const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
       for (const [a, b] of edges) line(pts[a], pts[b], CARGO_SCENE_COLORS.grid, 1, 0.65, [3, 4]);
-      const origin = point(grid.position);
       const w = Math.max(0, Math.floor(number(grid.dimensions?.width)));
       const l = Math.max(0, Math.floor(number(grid.dimensions?.length)));
       if (w * l <= 900) {
-        const floorY = origin.y;
-        for (let x = 0; x <= w; x++) line(project({ x: origin.x + x, y: floorY, z: origin.z }), project({ x: origin.x + x, y: floorY, z: origin.z + l }), CARGO_SCENE_COLORS.grid, 0.65, 0.22);
-        for (let z = 0; z <= l; z++) line(project({ x: origin.x, y: floorY, z: origin.z + z }), project({ x: origin.x + w, y: floorY, z: origin.z + z }), CARGO_SCENE_COLORS.grid, 0.65, 0.22);
+        const floor = (x, z) => project(cellPoint(grid.position, grid.axes, x, 0, z));
+        for (let x = 0; x <= w; x++) line(floor(x, 0), floor(x, l), CARGO_SCENE_COLORS.grid, 0.65, 0.22);
+        for (let z = 0; z <= l; z++) line(floor(0, z), floor(w, z), CARGO_SCENE_COLORS.grid, 0.65, 0.22);
       }
     }
 
@@ -364,9 +422,8 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
   }
 
   function setScene(next) {
-    const previousHologram = scene.ship?.hologram;
     scene = next && typeof next === "object" ? next : { ship: { name: "Cargo bay" }, grids: [], boxes: [] };
-    if (scene.ship?.hologram !== previousHologram) hull = buildHologram(scene.ship?.hologram);
+    if (scene.hull !== hull?.source) hull = prepareHull(scene.hull);
     if (selectedBoxId !== null && !(scene.boxes || []).some((box) => String(box.id) === selectedBoxId)) selectedBoxId = null;
     requestRender();
   }
@@ -401,7 +458,7 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
   }
 
   function setZoom(next, x = width / 2, y = height / 2) {
-    const clamped = Math.max(0.35, Math.min(4, next));
+    const clamped = Math.max(Math.min(zoom, viewTransform().minZoom), Math.min(4, next));
     const ratio = clamped / zoom;
     panX = x - width / 2 + (width / 2 + panX - x) * ratio;
     panY = y - height / 2 + (height / 2 + panY - y) * ratio;
@@ -487,11 +544,11 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
       onSelect(label.box);
       return;
     }
-    let nearest = Infinity;
+    let nearest = -Infinity;
     let selected = null;
     for (const { box, polygons } of hits) {
-      const depth = Math.min(...polygons.map((polygon) => depthAt(x, y, polygon)));
-      if (depth < nearest) {
+      const depth = Math.max(...polygons.map((polygon) => depthAt(x, y, polygon)));
+      if (depth > nearest) {
         nearest = depth;
         selected = box;
       }

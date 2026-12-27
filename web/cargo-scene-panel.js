@@ -1,5 +1,6 @@
 import { buildCargoSceneState } from "./cargo-scene-state.js";
-import { createCargoSceneView } from "./cargo-scene-view.js";
+import { cellPoint, corners, createCargoSceneView } from "./cargo-scene-view.js";
+import { parseShipModel } from "./ship-model.js";
 
 const $ = (id) => document.getElementById(id);
 const sizeOf = ({ placement: { dimensions: { width, height, length } } }) => width * height * length;
@@ -16,38 +17,62 @@ function setText(node, text) {
   if (node.textContent !== text) node.textContent = text;
 }
 
-function buildShipFrame(ship) {
+const shipModels = new Map();
+
+/** Fetch and parse each hull model once; a failure is forgotten so that it can be retried. */
+function loadShipModel(url) {
+  if (!shipModels.has(url)) {
+    const request = fetch(url).then(async (response) => {
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      return parseShipModel(await response.arrayBuffer());
+    });
+    request.catch(() => shipModels.delete(url));
+    shipModels.set(url, request);
+  }
+  return shipModels.get(url);
+}
+
+/**
+ * Place a ship's grids: on their nodes in its model or, without a model, axis-aligned at their
+ * scene origins. A ship still waiting for its model leaves out grids it has no scene origin for.
+ */
+export function buildShipFrame(ship, model) {
+  const nodes = new Map(model?.grids.map((node) => [node.name, node]));
   const byBay = new Map();
   const bayLabels = new Map();
   const grids = ship.bays.flatMap((bay) => {
     byBay.set(bay.id, bay);
-    const parts = bay.grids.map(({ scene_origin, offset, width, height, length }, index) => ({
-      id: bay.id + "/" + index,
-      bay: bay.id,
-      name: bay.name,
-      position: scene_origin ?? offset ?? { x: 0, y: 0, z: 0 },
-      dimensions: { width, height, length },
-    }));
-    if (parts.length) bayLabels.set(bay.id, {
-      name: bay.name,
-      position: {
-        x: (Math.min(...parts.map(({ position }) => position.x)) +
-          Math.max(...parts.map(({ position, dimensions }) => position.x + dimensions.width))) / 2,
-        y: Math.max(...parts.map(({ position, dimensions }) => position.y + dimensions.height)) + 0.8,
-        z: (Math.min(...parts.map(({ position }) => position.z)) +
-          Math.max(...parts.map(({ position, dimensions }) => position.z + dimensions.length))) / 2,
-      },
+    const parts = bay.grids.flatMap(({ node, scene_origin, offset, width, height, length }, index) => {
+      const placed = nodes.get(node);
+      if (model && !placed) throw new Error("The hull model has no grid " + node);
+      const position = placed?.position ?? scene_origin ?? (ship.scene?.model ? undefined : offset ?? { x: 0, y: 0, z: 0 });
+      return position ? [{
+        id: bay.id + "/" + index,
+        bay: bay.id,
+        name: bay.name,
+        position,
+        axes: placed?.axes,
+        dimensions: { width, height, length },
+      }] : [];
     });
+    if (parts.length) {
+      const points = parts.flatMap(({ position, dimensions, axes }) => corners(position, dimensions, axes));
+      const middle = (axis) => (Math.min(...points.map((p) => p[axis])) + Math.max(...points.map((p) => p[axis]))) / 2;
+      bayLabels.set(bay.id, {
+        name: bay.name,
+        position: { x: middle("x"), y: Math.max(...points.map((p) => p.y)) + 0.8, z: middle("z") },
+      });
+    }
     return parts;
   });
   const byGrid = new Map(grids.map((grid) => [grid.id, grid]));
-  return { byBay, byGrid, bayLabels, grids, ship: { name: ship.name, ...ship.scene } };
+  return { byBay, byGrid, bayLabels, grids, hull: model?.hull, ship: { name: ship.name, ...ship.scene } };
 }
 
-function plottedBox(record, kind, color, frame, missionName, locationName) {
+export function plottedBox(record, kind, color, frame, missionName, locationName) {
   const { lot, bay, placement } = record;
-  const origin = frame.byGrid.get(bay + "/" + placement.gridIndex)?.position;
-  if (!origin) return null;
+  const placed = frame.byGrid.get(bay + "/" + placement.gridIndex);
+  if (!placed) return null;
   const { x, y, z } = placement.position;
   const { width, height, length } = placement.dimensions;
   const compartment = frame.byBay.get(bay);
@@ -63,7 +88,8 @@ function plottedBox(record, kind, color, frame, missionName, locationName) {
     commodity: lot.commodity,
     color,
     level,
-    position: { x: origin.x + x, y: origin.y + y, z: origin.z + z },
+    position: cellPoint(placed.position, placed.axes, x, y, z),
+    axes: placed.axes,
     dimensions: placement.dimensions,
     label: size + " SCU",
     detail: [
@@ -213,7 +239,7 @@ export function createCargoScenePanel({ missionName, locationName }) {
       signature = nextSignature;
       const activeBays = bayId ? [bayId] : [...new Set(boxes.map(({ bay }) => bay))];
       const labels = [...(frame.ship.labels ?? []), ...activeBays.map((bay) => frame.bayLabels.get(bay)).filter(Boolean)];
-      controls.setScene({ ship: { ...frame.ship, labels }, grids: frame.grids, boxes });
+      controls.setScene({ ship: { ...frame.ship, labels }, grids: frame.grids, boxes, hull: frame.hull });
       renderResources(boxes);
     }
     $("cargo-scene-planned-legend").hidden = !boxes.some(({ kind }) => kind === "planned");
@@ -238,7 +264,7 @@ export function createCargoScenePanel({ missionName, locationName }) {
     }
 
     const notes = [];
-    if ((bayId || level !== null) && !boxes.length) notes.push(level === null ? "No positioned boxes in this bay." : "No positioned boxes at this level.");
+    if ((bayId || level !== null) && !boxes.length && frame.grids.length) notes.push(level === null ? "No positioned boxes in this bay." : "No positioned boxes at this level.");
     if (stage && !stage.load.length && !stage.unload.length && !stage.unpositioned.length) {
       notes.push("Enter box counts for this shipment to show its grid positions.");
     }
@@ -287,6 +313,34 @@ export function createCargoScenePanel({ missionName, locationName }) {
     })));
   }
 
+  function setHullNote(text) {
+    const note = $("cargo-scene-hull");
+    note.hidden = !text;
+    setText(note, text);
+  }
+
+  function showModel(ship) {
+    const waiting = frame;
+    setHullNote("Loading hull model…");
+    loadShipModel(ship.scene.model).then((model) => buildShipFrame(ship, model)).then((loaded) => {
+      // Ignore a model that arrives after another ship was selected.
+      if (frame !== waiting || currentShip !== ship.id) return;
+      frame = loaded;
+      setHullNote("");
+      const level = levelSelect.value;
+      updateBayFocus();
+      levelSelect.value = level;
+      signature = "";
+      renderScene();
+      controls.reset();
+    }).catch((error) => {
+      console.warn("Hull model " + ship.scene.model + " could not be loaded:", error);
+      if (frame !== waiting || currentShip !== ship.id) return;
+      setHullNote("The hull model could not be loaded" +
+        (frame.grids.length ? "; the cargo grids are shown alone." : ", so the cargo grids cannot be drawn."));
+    });
+  }
+
   return {
     update(ship, plan, visits, location, lots = []) {
       panel.hidden = !ship;
@@ -294,14 +348,14 @@ export function createCargoScenePanel({ missionName, locationName }) {
         currentShip = null;
         return;
       }
-      if (ship.id !== currentShip) {
+      const newShip = ship.id !== currentShip;
+      if (newShip) {
         currentShip = ship.id;
         frame = buildShipFrame(ship);
         signature = "";
         stageKey = "";
         baySelect.replaceChildren(new Option("Whole ship", ""), ...ship.bays.map(({ id, name }) => new Option(name, id)));
         baySelect.parentElement.hidden = ship.bays.length < 2;
-        $("cargo-scene-hull").hidden = Boolean(ship.scene?.hologram);
         updateBayFocus();
         selectBox(null);
         controls.reset();
@@ -319,6 +373,10 @@ export function createCargoScenePanel({ missionName, locationName }) {
       }
       renderStages();
       renderScene();
+      if (newShip) {
+        if (ship.scene?.model) showModel(ship);
+        else setHullNote("Hull model not available yet; the cargo grids are shown alone.");
+      }
     },
   };
 }

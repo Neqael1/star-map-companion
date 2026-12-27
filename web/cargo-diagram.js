@@ -56,10 +56,15 @@ export function containerLimit({ grids, max_container_scu: max }) {
   return max ? "Max container " + max + " SCU" : "";
 }
 
+/** Ships with a hull model have their grids placed in a verified frame. */
 export function orientationNote(ship) {
-  if (ship.id === "caterpillar") return "Top view. Rows increase from nose toward engines.";
-  return ship.scene?.hologram ? "Top view. Read columns left to right while facing the nose. Rows run from rear toward nose." :
-    "Top view.";
+  if (!ship.scene?.model) return "Top view.";
+  if (["hull-a", "hull-b", "hull-c"].includes(ship.id)) {
+    return "Seen from the open side of each cargo arm. Level 1 is against the arm.";
+  }
+  return ship.id === "railen" ?
+    "Seen from the open side of each rack. Columns run from port to starboard (bottom to top on the side racks), rows from nose to aft. Level 1 is against the rack." :
+    "Top view. Columns run from port to starboard, rows from nose to aft.";
 }
 
 export function createCargoDiagram({ missionName, locationName, onClose }) {

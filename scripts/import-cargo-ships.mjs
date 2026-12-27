@@ -2,7 +2,7 @@
 //   git clone https://github.com/sccargospace/sc-cargo.space /tmp/sc-cargo
 //   git -C /tmp/sc-cargo checkout <COMMIT below>
 //   node scripts/import-cargo-ships.mjs /tmp/sc-cargo
-// Ships that already have a hull model were laid out by hand and are kept as they are.
+// Ships that have a hull model take their layout from the game's own files and are kept as they are.
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CRATE_SIZES } from "../web/crate-fit.js";
@@ -125,12 +125,11 @@ function readShips(checkout) {
 
 const [checkout] = process.argv.slice(2);
 if (!checkout) throw new Error("Usage: node scripts/import-cargo-ships.mjs <sc-cargo.space checkout>");
-const kept = JSON.parse(readFileSync(DATA, "utf8")).ships.filter(({ scene }) => scene.hologram);
-const imported = [...readShips(checkout), ...EXTRA_SHIPS];
+const kept = JSON.parse(readFileSync(DATA, "utf8")).ships.filter(({ scene }) => scene.model);
+const imported = [...readShips(checkout), ...EXTRA_SHIPS].map(buildShip);
 const ships = [
-  ...kept.map(({ id, name, ...ship }) => ({ id, name,
-    manufacturer: imported.find(({ file }) => file === id).manufacturer, ...ship })),
-  ...imported.filter(({ file }) => !kept.some(({ id }) => id === file)).map(buildShip),
+  ...kept,
+  ...imported.filter((ship) => !kept.some(({ id }) => id === ship.id)),
 ].sort((a, b) => a.name.localeCompare(b.name, "en"));
 writeFileSync(DATA, '{"ships":[\n' + ships.map((ship) => JSON.stringify(ship)).join(",\n") + "\n]}\n");
 console.log(ships.length + " ships");

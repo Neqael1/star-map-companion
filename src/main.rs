@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -658,6 +658,38 @@ mod host_tests {
 
 const PAGE: &str = include_str!("../web/index.html");
 
+/// The hull model a ship's `scene.model` in `data/cargo-ships.json` points to.
+fn ship_model(file: &str) -> Option<&'static [u8]> {
+    macro_rules! models {
+        ($($file:literal)*) => {
+            match file {
+                $($file => Some(include_bytes!(concat!("../web/models/", $file))),)*
+                _ => None,
+            }
+        };
+    }
+    models!(
+        "890.glb"
+        "c2-herc.glb"
+        "carrack.glb"
+        "caterpillar.glb"
+        "centaurus.glb"
+        "hermes.glb"
+        "hull-a.glb"
+        "hull-b.glb"
+        "hull-c.glb"
+        "ironclad.glb"
+        "ironclad-assault.glb"
+        "liberator.glb"
+        "m2-herc.glb"
+        "polaris.glb"
+        "railen.glb"
+        "reclaimer.glb"
+        "starfarer.glb"
+        "starfarer-gemini.glb"
+    )
+}
+
 fn common_routes() -> Router<Arc<Catalog>> {
     Router::new()
         .route(
@@ -721,6 +753,23 @@ fn common_routes() -> Router<Arc<Catalog>> {
                     [(header::CONTENT_TYPE, "text/javascript")],
                     include_str!("../web/mission-sync.js"),
                 )
+            }),
+        )
+        .route(
+            "/ship-model.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/ship-model.js"),
+                )
+            }),
+        )
+        .route(
+            "/models/{file}",
+            get(|Path(file): Path<String>| async move {
+                ship_model(&file)
+                    .map(|model| ([(header::CONTENT_TYPE, "model/gltf-binary")], model))
+                    .ok_or(StatusCode::NOT_FOUND)
             }),
         )
         .route(
@@ -960,6 +1009,22 @@ mod tests {
         }))
         .unwrap();
         serde_json::from_str(&make_plan(catalog, &request).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn serves_every_ship_model_the_cargo_data_names() {
+        let data: Value = serde_json::from_str(include_str!("../data/cargo-ships.json")).unwrap();
+        let ships = data["ships"].as_array().unwrap();
+        let models: Vec<_> = ships
+            .iter()
+            .filter_map(|ship| ship["scene"]["model"].as_str())
+            .collect();
+        assert!(models.len() >= 18);
+        for model in models {
+            let file = model.strip_prefix("/models/").unwrap();
+            assert!(ship_model(file).unwrap().starts_with(b"glTF"), "{file}");
+        }
+        assert!(ship_model("../main.rs").is_none());
     }
 
     #[test]

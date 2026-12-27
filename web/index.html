@@ -34,6 +34,7 @@
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M8 10l4 4 4-4"/></symbol>
     <symbol id="i-earnings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v10M15 9.2c-.6-.8-1.7-1.2-3-1.2-1.7 0-2.9.8-2.9 2s1.2 1.7 2.9 2 3 .8 3 2.1-1.3 2-3 2c-1.4 0-2.5-.5-3.1-1.4"/></symbol>
     <symbol id="i-update" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14"/></symbol>
+    <symbol id="i-community" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 19.5c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5M15.5 5.2a3 3 0 0 1 0 5.6M17.5 14.4c2.1.8 3.5 2.6 3.5 5.1"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
   </svg>
 
@@ -50,6 +51,7 @@
       <a href="#earnings" data-nav="earnings"><svg class="icon" aria-hidden="true"><use href="#i-earnings"/></svg><span>Earnings</span></a>
     </nav>
     <div class="app-actions">
+      <button type="button" id="open-community" class="button quiet" aria-label="Community" title="Community"><svg class="icon" aria-hidden="true"><use href="#i-community"/></svg></button>
       <button type="button" id="open-update" class="button quiet" aria-label="App updates" title="App updates"><svg class="icon" aria-hidden="true"><use href="#i-update"/></svg><span id="update-label"></span></button>
       <button type="button" id="open-telemetry" class="button quiet connection" data-phase="idle"><i aria-hidden="true"></i><span id="connection-label">Connect game</span></button>
       <button type="button" id="open-mobile" class="button quiet" aria-label="Open on phone"><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg><span>Phone</span></button>
@@ -363,6 +365,71 @@
       <p id="restart-note" class="note" hidden>Your plan is kept. Phones need to scan the code again, and a game passphrase you chose not to remember has to be entered again.</p>
       <label class="switch"><input type="checkbox" role="switch" id="auto-update">Install updates automatically</label>
       <p class="note">New versions are downloaded in the background and used the next time the app starts. It never restarts by itself.</p>
+    </div>
+  </dialog>
+
+  <dialog id="community-dialog" aria-labelledby="community-title">
+    <div class="dialog-head">
+      <h2 id="community-title">Community</h2>
+      <button type="button" id="close-community" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="dialog-body">
+      <p id="community-status" class="connection-state" role="status"></p>
+      <div id="community-sign-in" class="community-block" hidden>
+        <p id="community-intro">Sign in to a private, invite-only community run by someone you know. The rest of the app works without it.</p>
+        <form id="community-form" class="community-block" novalidate>
+          <label id="community-link-field" class="field">Invite link or server address<input id="community-link" type="url" inputmode="url" autocomplete="off" spellcheck="false" aria-describedby="community-host"></label>
+          <p id="community-host" class="note"></p>
+          <div class="telemetry-controls"><button type="submit" id="community-continue" class="button primary" aria-describedby="community-host">Sign in with Discord</button></div>
+        </form>
+        <p id="community-privacy" class="note">That community's server stores your Discord name and ID. It gets no email address or password, and nothing from the game is sent.</p>
+      </div>
+      <div class="telemetry-controls">
+        <a id="community-open-link" class="button" target="_blank" rel="noopener noreferrer" hidden>Open the sign-in page</a>
+        <button type="button" id="community-cancel" class="button" hidden>Cancel</button>
+        <button type="button" id="community-updates" class="button primary" hidden>Open App updates</button>
+        <button type="button" id="community-forget" class="button" hidden>Use a different server</button>
+      </div>
+      <div id="community-account" class="community-block" hidden>
+        <dl class="community-account">
+          <dt>Name</dt><dd id="community-name"></dd>
+          <dt>Community</dt><dd id="community-server"></dd>
+          <dt>Role</dt><dd id="community-role"></dd>
+        </dl>
+        <p id="community-session-note" class="warning" hidden>Your system keyring wouldn't store the sign-in, so it ends when the app closes.</p>
+        <div class="telemetry-controls">
+          <button type="button" id="community-sign-out" class="button">Sign out</button>
+          <button type="button" id="community-sign-out-all" class="button">Sign out on all devices</button>
+          <button type="button" id="community-delete" class="button quiet">Delete account</button>
+        </div>
+        <div id="community-delete-confirm" class="community-confirm" role="group" aria-labelledby="community-delete-question" hidden>
+          <p id="community-delete-question"></p>
+          <div class="community-row-actions">
+            <button type="button" id="community-delete-yes" class="button primary">Delete my account</button>
+            <button type="button" id="community-delete-no" class="button">Keep it</button>
+          </div>
+        </div>
+      </div>
+      <div id="community-owner" class="community-block" hidden>
+        <section class="setting" aria-labelledby="community-invites-title">
+          <h3 id="community-invites-title">Invites</h3>
+          <form id="community-invite-form" class="community-invite-form">
+            <label class="field">Uses<input id="community-uses" type="number" min="1" max="50" value="1" required></label>
+            <label class="field">Days valid<input id="community-days" type="number" min="1" max="30" value="7" required></label>
+            <button type="submit" id="community-create" class="button">Create invite</button>
+          </form>
+          <ul id="community-invites" class="community-list" aria-labelledby="community-invites-title"></ul>
+        </section>
+        <p id="community-owner-status" class="note" role="status"></p>
+        <section class="setting" aria-labelledby="community-members-title">
+          <h3 id="community-members-title" tabindex="-1">Members</h3>
+          <ul id="community-members" class="community-list" aria-labelledby="community-members-title"></ul>
+        </section>
+        <section id="community-removed-section" class="setting" aria-labelledby="community-removed-title" hidden>
+          <h3 id="community-removed-title">Removed players</h3>
+          <ul id="community-removed" class="community-list" aria-labelledby="community-removed-title"></ul>
+        </section>
+      </div>
     </div>
   </dialog>
 

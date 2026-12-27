@@ -1,0 +1,111 @@
+//! Everything that can go wrong with a request, as the app is told about it.
+
+use axum::{
+    Json,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Problem {
+    UpdateRequired,
+    ServerOutdated,
+    InviteRequired,
+    InviteInvalid,
+    Blocked,
+    CodeInvalid,
+    SignedOut,
+    NotAllowed(&'static str),
+    /// With the seconds to wait.
+    RateLimited(u64),
+    NotFound,
+    BadRequest(&'static str),
+    Unavailable,
+}
+
+impl Problem {
+    pub fn describe(self) -> (StatusCode, &'static str, &'static str) {
+        match self {
+            Self::UpdateRequired => (
+                StatusCode::UPGRADE_REQUIRED,
+                "update_required",
+                "This community needs a newer Star Map Companion. Update the app and try again.",
+            ),
+            Self::ServerOutdated => (
+                StatusCode::BAD_REQUEST,
+                "server_outdated",
+                "This community's server is too old for your app. Ask its owner to update it.",
+            ),
+            Self::InviteRequired => (
+                StatusCode::FORBIDDEN,
+                "invite_required",
+                "You need an invite link to join this community.",
+            ),
+            Self::InviteInvalid => (
+                StatusCode::FORBIDDEN,
+                "invite_invalid",
+                "This invite link doesn't work. Ask for a new one.",
+            ),
+            Self::Blocked => (
+                StatusCode::FORBIDDEN,
+                "blocked",
+                "The owner of this community has removed you, so you can't join it again.",
+            ),
+            Self::CodeInvalid => (
+                StatusCode::BAD_REQUEST,
+                "code_invalid",
+                "This sign-in has expired. Start it again.",
+            ),
+            Self::SignedOut => (
+                StatusCode::UNAUTHORIZED,
+                "signed_out",
+                "You are signed out. Sign in again.",
+            ),
+            Self::NotAllowed(message) => (StatusCode::FORBIDDEN, "not_allowed", message),
+            Self::RateLimited(_) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "That was too often. Wait a moment and try again.",
+            ),
+            Self::NotFound => (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "There is nothing like that here.",
+            ),
+            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "bad_request", message),
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "The community server has a problem. Try again later.",
+            ),
+        }
+    }
+
+    /// Finish an answer that has the right status and body.
+    pub fn answer(self, body: impl IntoResponse) -> Response {
+        let mut response = (self.describe().0, body).into_response();
+        if let Self::RateLimited(seconds) = self {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, seconds.into());
+        }
+        response
+    }
+}
+
+impl IntoResponse for Problem {
+    fn into_response(self) -> Response {
+        let (_, code, message) = self.describe();
+        self.answer(Json(
+            serde_json::json!({ "error": code, "message": message }),
+        ))
+    }
+}
+
+/// SQLite's messages name tables and columns but never what is in them.
+impl From<rusqlite::Error> for Problem {
+    fn from(error: rusqlite::Error) -> Self {
+        eprintln!("The database could not do its work: {error}");
+        Self::Unavailable
+    }
+}

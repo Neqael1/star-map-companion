@@ -4,6 +4,7 @@
 
     python3 scripts/third-party-notices.py . THIRD-PARTY-NOTICES.txt THIRD-PARTY-NOTICES.txt
 
+For the community server, the first argument is `server` and the other two are `server/THIRD-PARTY-NOTICES.txt`.
 Everything above the dependency index is kept as it is.
 """
 import glob,hashlib,os,re,subprocess,sys,json
@@ -16,7 +17,7 @@ for t in ('x86_64-unknown-linux-gnu','x86_64-pc-windows-msvc'):
         l=l.replace(' (*)','').strip()
         if not l: continue
         p,lic=l.split('|'); n,v=p.split()[:2]
-        if n!='star-map-companion': pk.add((n,v[1:],lic))
+        if n not in ('star-map-companion','star-map-server'): pk.add((n,v[1:],lic))
 text=open(old).read(); head=text[:text.index('LOCKED DEPENDENCY INDEX')]
 pat=re.compile(r'^(licen[cs]e|copying|copyright|notice|unlicense)',re.I)
 rows=[];texts={}

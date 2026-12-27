@@ -1,0 +1,78 @@
+//! Text from outside that ends up on somebody's screen.
+
+/// Keep up to `limit` characters, without anything that could hide or reorder
+/// the text around them.
+pub fn clean(text: &str, limit: usize) -> String {
+    let shown: String = text
+        .chars()
+        .map(|character| {
+            if character.is_whitespace() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .filter(|character| !character.is_control() && !is_invisible(*character))
+        .collect();
+    let words: Vec<_> = shown.split(' ').filter(|word| !word.is_empty()).collect();
+    let cut: String = words.join(" ").chars().take(limit).collect();
+    cut.trim_end().to_owned()
+}
+
+/// Characters that change the direction of text or take up no space. The
+/// joiners U+200C and U+200D stay, because scripts and emoji need them.
+fn is_invisible(character: char) -> bool {
+    matches!(
+        character,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+pub fn escape(text: &str) -> String {
+    let mut escaped = String::new();
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_lose_what_could_mislead() {
+        assert_eq!(clean("  Ada \n\t Lovelace\u{0} ", 32), "Ada Lovelace");
+        assert_eq!(clean("\u{202e}nimda\u{202c}\u{2066}\u{200f}", 32), "nimda");
+        assert_eq!(clean("a\u{2028}b\u{85}c", 32), "a b c");
+        assert_eq!(clean(&"é".repeat(40), 32), "é".repeat(32));
+        assert_eq!(clean("\u{200b}\u{feff}\u{7f}", 32), "");
+        assert_eq!(clean("👩\u{200d}🚀", 32), "👩\u{200d}🚀");
+        assert_eq!(clean("ab cd", 3), "ab");
+    }
+
+    #[test]
+    fn html_is_escaped() {
+        assert_eq!(
+            escape("<a href=\"x\" id='y'>&"),
+            "&lt;a href=&quot;x&quot; id=&#39;y&#39;&gt;&amp;"
+        );
+    }
+}

@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod community;
 mod game_log;
+mod https;
 mod instance;
 mod mission;
 mod mobile_share;
@@ -12,6 +14,7 @@ mod telemetry;
 mod telemetry_service;
 mod tray;
 mod update;
+mod vault;
 
 use std::sync::{Arc, OnceLock};
 
@@ -871,6 +874,15 @@ fn common_routes() -> Router<Arc<Catalog>> {
             }),
         )
         .route(
+            "/community.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/community.js"),
+                )
+            }),
+        )
+        .route(
             "/live-telemetry.js",
             get(|| async {
                 (
@@ -1113,6 +1125,66 @@ fn common_routes() -> Router<Arc<Catalog>> {
         .route("/api/logged-hauls", get(logged_hauls))
 }
 
+/// Everything a paired device can reach.
+fn mobile_app(
+    catalog: Arc<Catalog>,
+    telemetry: TelemetryService,
+    shared_plan: &SharedPlan,
+) -> Router {
+    common_routes()
+        .route(
+            "/",
+            get(|| async { Html(PAGE.replacen("<html ", "<html data-companion=\"paired\" ", 1)) }),
+        )
+        .route("/api/mobile-telemetry", get(telemetry_status))
+        .layer(Extension(telemetry))
+        .merge(shared_plan.routes())
+        .with_state(catalog)
+}
+
+/// Everything the player can do on this computer, at `host` only.
+fn desktop_app(
+    host: String,
+    catalog: Arc<Catalog>,
+    telemetry: TelemetryService,
+    shared_plan: &SharedPlan,
+    sharing: PhoneSharing,
+    updater: &update::Updater,
+    community: &community::Community,
+) -> Router {
+    common_routes()
+        .merge(updater.routes())
+        .merge(community.routes())
+        .route("/", get(|| async { Html(PAGE) }))
+        .route("/api/recent-missions", get(recent_missions))
+        .route(
+            "/api/game-install",
+            get(game_install_status)
+                .put(configure_game_install)
+                .delete(reset_game_install),
+        )
+        .route(
+            "/api/telemetry",
+            get(telemetry_status)
+                .post(configure_telemetry)
+                .delete(forget_telemetry),
+        )
+        .route("/api/telemetry/pause", post(pause_telemetry))
+        .route("/api/telemetry/resume", post(resume_telemetry))
+        .route(
+            "/api/mobile-share",
+            get(phone_status)
+                .post(start_phone_sharing)
+                .delete(stop_phone_sharing),
+        )
+        .layer(DefaultBodyLimit::max(16_384))
+        .layer(Extension(telemetry))
+        .layer(Extension(sharing))
+        .merge(shared_plan.routes())
+        .with_state(catalog)
+        .layer(middleware::from_fn_with_state(host, check_host))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -1147,57 +1219,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let catalog = Arc::new(Catalog::load()?);
     let telemetry = TelemetryService::new();
     let shared_plan = SharedPlan::open(address.port());
-    let mobile_app = common_routes()
-        .route(
-            "/",
-            get(|| async { Html(PAGE.replacen("<html ", "<html data-companion=\"paired\" ", 1)) }),
-        )
-        .route("/api/mobile-telemetry", get(telemetry_status))
-        .layer(Extension(telemetry.clone()))
-        .merge(shared_plan.routes())
-        .with_state(catalog.clone());
+    let community = community::Community::new(address.port());
+    let mobile_app = mobile_app(catalog.clone(), telemetry.clone(), &shared_plan);
     let sharing = PhoneSharing {
         share: MobileShare::default(),
         mobile_app,
         port: address.port(),
     };
     let share = sharing.share.clone();
-    let app = common_routes()
-        .merge(updater.routes())
-        .route("/", get(|| async { Html(PAGE) }))
-        .route("/api/recent-missions", get(recent_missions))
-        .route(
-            "/api/game-install",
-            get(game_install_status)
-                .put(configure_game_install)
-                .delete(reset_game_install),
-        )
-        .route(
-            "/api/telemetry",
-            get(telemetry_status)
-                .post(configure_telemetry)
-                .delete(forget_telemetry),
-        )
-        .route("/api/telemetry/pause", post(pause_telemetry))
-        .route("/api/telemetry/resume", post(resume_telemetry))
-        .route(
-            "/api/mobile-share",
-            get(phone_status)
-                .post(start_phone_sharing)
-                .delete(stop_phone_sharing),
-        )
-        .layer(DefaultBodyLimit::max(16_384))
-        .layer(Extension(telemetry))
-        .layer(Extension(sharing))
-        .merge(shared_plan.routes())
-        .with_state(catalog)
-        .layer(middleware::from_fn_with_state(
-            address.to_string(),
-            check_host,
-        ));
+    let app = desktop_app(
+        address.to_string(),
+        catalog,
+        telemetry,
+        &shared_plan,
+        sharing,
+        &updater,
+        &community,
+    );
     let url = format!("http://{address}");
     println!("Star Map Companion → {url}");
     updater.start();
+    community.start();
     let quit = async {
         if no_tray {
             std::future::pending::<()>().await;

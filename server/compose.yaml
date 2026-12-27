@@ -1,0 +1,43 @@
+# The community server for Star Map Companion. README.md explains each step.
+# Change the lines marked CHANGE.
+services:
+  star-map-server:
+    image: ghcr.io/neqael1/star-map-server:0.1.0
+    container_name: star-map-server
+    restart: unless-stopped
+    ports:
+      # CHANGE: this machine's own address in your network. The reverse proxy
+      # connects to it at port 30480. Without an address, Docker would open the
+      # port on every network this machine is in, past most firewalls.
+      - "192.168.1.10:30480:8080"
+    environment:
+      # CHANGE: the address players use, exactly as in the browser.
+      PUBLIC_URL: "https://starmap.example.org"
+      # CHANGE: from the Discord application. Keep the quotes, or the number is
+      # rounded.
+      DISCORD_CLIENT_ID: "000000000000000000"
+      DISCORD_CLIENT_SECRET_FILE: /run/secrets/discord
+      # CHANGE: the name players see.
+      SERVER_NAME: "My community"
+      # CHANGE: the address your reverse proxy connects from. If it is wrong, the
+      # log names the right one. README.md says what to write if the proxy runs
+      # on this machine.
+      TRUSTED_PROXIES: "192.168.1.5"
+    volumes:
+      # CHANGE: the part before the colon, to your own dataset. Both must belong
+      # to the user and group 568 (apps).
+      - /mnt/tank/apps/star-map/data:/data
+      - /mnt/tank/apps/star-map/discord-secret.txt:/run/secrets/discord:ro
+    user: "568:568"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 128
+    stop_grace_period: 10s
+    # The log can't fill the disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "3"

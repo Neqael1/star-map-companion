@@ -88,6 +88,20 @@ The flight plan shows one run at a time and moves on when it is finished. **Fly 
 
 **Earnings** lists the missions you complete with totals for this session, today, and everything listed. The game's log doesn't say what a contract paid, so the amount comes from the change in your aUEC balance while the game connection is on. When two contracts finish together, or your balance changes more than once around that time, the amount is left for you to enter. Buying or selling within seconds of finishing can still make it wrong, so check it then. You can correct any amount, or enter the reward when you add or edit a mission, and what you enter is kept. An hourly rate appears once a session covers enough time.
 
+## Community
+
+This is the start of the app's org features, and it is optional: everything else works without it.
+
+A community is a private, invite-only server that someone you know runs. To join, open **Community** at the top of the page on the computer, paste the invite link you were given and sign in with Discord. Your browser opens Discord's own page, so the app and the server never see your password.
+
+The server keeps your Discord ID and display name, the days you joined and were last seen, and what kind of device you use. It gets nothing from the game. **Delete account** removes it all. Copies can stay in the server's backups for about 14 days.
+
+The app keeps your sign-in in the system keyring. If the server is down, you stay signed in and the rest of the app works as usual.
+
+While the app runs, other programs and other people signed in to the same PC can reach its page, including **Community**. On a shared PC, sign out when you're done.
+
+To run a community yourself with Docker, see [server/README.md](server/README.md).
+
 ## Game log imports
 
 The queue follows each imported contract in `Game.log`. Pickups and deliveries are marked complete when the game records them, and **Undo stop** reverses one if needed. A contract that ends in game leaves the route: a completed contract has its stops marked done, and an abandoned or failed one is labeled so you can remove it. Removed hauls stay removed after a refresh. While the game still lists them, **Restore removed missions**, in the menu beside **Add mission**, brings them back. If `Game.log` can't be found, the queue says so.

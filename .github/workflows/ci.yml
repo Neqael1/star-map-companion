@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    # Match the release build, which targets Ubuntu 22.04.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify cargo and interface logic
+        run: node --test tests/*.test.mjs
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Lint
+        run: cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      - name: Test
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+
+  windows-launch:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows package
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -OutputDir package
+      - name: Launch the packaged app
+        shell: pwsh
+        run: |
+          Expand-Archive package/*.zip -DestinationPath unpacked
+          ./scripts/test-windows-launch.ps1 -Exe (Get-ChildItem unpacked -Recurse -Filter star-map-companion.exe).FullName
+      - uses: actions/upload-artifact@v4
+        with:
+          name: star-map-companion-windows-x64-test
+          path: package/*.zip

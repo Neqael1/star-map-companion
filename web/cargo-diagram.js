@@ -34,6 +34,39 @@ function boxLevels(bay, { placement }) {
 
 const range = (start, width) => width === 1 ? String(start + 1) : (start + 1) + "–" + (start + width);
 
+/** Ships grouped by manufacturer, both sorted, labelled so type-ahead matches the model name. */
+export function shipGroups(ships) {
+  const groups = new Map();
+  for (const { id, name, manufacturer, capacity } of ships) {
+    const model = name.startsWith(manufacturer + " ") ? name.slice(manufacturer.length + 1) : name;
+    if (!groups.has(manufacturer)) groups.set(manufacturer, []);
+    groups.get(manufacturer).push({ id, model, label: model + " · " + capacity + " SCU" });
+  }
+  const compare = (left, right) => left.localeCompare(right, undefined, { numeric: true });
+  return [...groups].sort(([a], [b]) => compare(a, b)).map(([manufacturer, options]) =>
+    ({ manufacturer, options: options.sort((a, b) => compare(a.model, b.model)) }));
+}
+
+/** A short description of the container sizes a bay accepts, or "" when unrestricted. */
+export function containerLimit({ grids, max_container_scu: max }) {
+  const min = grids.every((grid) => grid.min_container_scu) ?
+    Math.min(...grids.map((grid) => grid.min_container_scu)) : 1;
+  if (min === max) return max + " SCU containers only";
+  if (min > 1) return max ? "Containers " + min + "–" + max + " SCU" : "Min container " + min + " SCU";
+  return max ? "Max container " + max + " SCU" : "";
+}
+
+/** Ships with a hull model have their grids placed in a verified frame. */
+export function orientationNote(ship) {
+  if (!ship.scene?.model) return "Top view.";
+  if (["hull-a", "hull-b", "hull-c"].includes(ship.id)) {
+    return "Seen from the open side of each cargo arm. Level 1 is against the arm.";
+  }
+  return ship.id === "railen" ?
+    "Seen from the open side of each rack. Columns run from port to starboard (bottom to top on the side racks), rows from nose to aft. Level 1 is against the rack." :
+    "Top view. Columns run from port to starboard, rows from nose to aft.";
+}
+
 export function createCargoDiagram({ missionName, locationName, onClose }) {
   const dialog = $("cargo-diagram");
   const selector = $("cargo-diagram-bays");
@@ -75,6 +108,7 @@ export function createCargoDiagram({ missionName, locationName, onClose }) {
   }
 
   function renderBaySelector(ship, target, estimates) {
+    selector.hidden = ship.bays.length < 2;
     selector.style.setProperty("--bay-columns", Math.max(...ship.bays.map((bay) => bay.overview.column)));
     selector.dataset.ship = ship.id;
     selector.replaceChildren(...ship.bays.map((bay) => {
@@ -169,8 +203,7 @@ export function createCargoDiagram({ missionName, locationName, onClose }) {
       .filter((space) => space.bay === bay.id).reduce((total, space) => total + space.amount, 0), 0);
     if (otherVolume) notes.push(otherVolume + " SCU of other cargo in this bay has no recorded box positions.");
     if (boxesHere.length || othersHere.length) {
-      notes.push(ship.id === "caterpillar" ? "Top view. Rows increase from nose toward engines." :
-        "Top view. Read columns left to right while facing the nose. Rows run from rear toward nose.");
+      notes.push(orientationNote(ship));
       notes.push("A tall box appears on every level it occupies.");
     }
     $("cargo-diagram-notes").replaceChildren(...notes.map((note) => element("li", note)));

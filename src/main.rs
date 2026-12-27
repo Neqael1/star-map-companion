@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod game_log;
+mod instance;
 mod mission;
 mod mobile_share;
 mod routing;
@@ -9,11 +10,11 @@ mod telemetry;
 mod telemetry_service;
 mod tray;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -52,6 +53,9 @@ struct Catalog {
     edges: Vec<Edge>,
     #[serde(skip)]
     freight_markers: Vec<FreightMarkerReference>,
+    /// Filled by the first plan, then reused. See [`Catalog::network`].
+    #[serde(skip)]
+    network: OnceLock<Result<routing::Network, String>>,
 }
 
 impl Catalog {
@@ -107,6 +111,15 @@ impl Catalog {
             ]);
         }
         Ok(edges)
+    }
+
+    /// The shortest paths over the whole map, which take most of the time of a
+    /// plan. They are computed only once, as a loaded map never changes.
+    fn network(&self) -> Result<&routing::Network, String> {
+        self.network
+            .get_or_init(|| routing::Network::new(self.locations.len(), &self.graph_edges()?))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     fn cargo_node(&self, id: &str) -> Result<usize, String> {
@@ -189,13 +202,7 @@ fn make_plan(catalog: &Catalog, request: &PlanRequest) -> Result<String, String>
         .transpose()?;
     let (objectives, labels) = mission::objectives(&request.missions, |id| catalog.cargo_node(id))?;
 
-    let route = routing::plan_to(
-        catalog.locations.len(),
-        &catalog.graph_edges()?,
-        start,
-        &objectives,
-        end,
-    )?;
+    let route = routing::plan_to(catalog.network()?, start, &objectives, end)?;
     let stops = route
         .legs
         .into_iter()
@@ -250,8 +257,22 @@ fn enabled_by_default() -> bool {
     true
 }
 
-#[derive(Clone)]
-struct InitialPhonePlan(Arc<Option<serde_json::Value>>);
+/// The desktop's latest plan, copied by each phone on its first visit.
+#[derive(Clone, Default)]
+struct PhonePlan(Arc<Mutex<Option<serde_json::Value>>>);
+
+impl PhonePlan {
+    fn get(&self) -> Option<serde_json::Value> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, plan: Option<serde_json::Value>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = plan;
+    }
+}
 
 #[derive(Deserialize)]
 struct GameInstallRequest {
@@ -262,6 +283,7 @@ struct GameInstallRequest {
 struct PhoneSharing {
     share: MobileShare,
     mobile_app: Router,
+    plan: PhonePlan,
     port: u16,
 }
 
@@ -360,9 +382,17 @@ async fn reset_game_install() -> Result<Json<GameInstallStatus>, ApiError> {
 }
 
 async fn initial_phone_plan(
-    Extension(plan): Extension<InitialPhonePlan>,
+    Extension(plan): Extension<PhonePlan>,
 ) -> Json<Option<serde_json::Value>> {
-    Json(plan.0.as_ref().clone())
+    Json(plan.get())
+}
+
+async fn update_phone_plan(
+    Extension(settings): Extension<PhoneSharing>,
+    Json(plan): Json<Option<serde_json::Value>>,
+) -> StatusCode {
+    settings.plan.set(plan);
+    StatusCode::NO_CONTENT
 }
 
 async fn phone_status(Extension(settings): Extension<PhoneSharing>) -> Json<Option<ShareInvite>> {
@@ -373,12 +403,10 @@ async fn start_phone_sharing(
     Extension(settings): Extension<PhoneSharing>,
     Json(plan): Json<Option<serde_json::Value>>,
 ) -> Result<Json<ShareInvite>, ApiError> {
-    let app = settings
-        .mobile_app
-        .layer(Extension(InitialPhonePlan(Arc::new(plan))));
+    settings.plan.set(plan);
     settings
         .share
-        .start(app, settings.port)
+        .start(settings.mobile_app, settings.port)
         .await
         .map(Json)
         .map_err(|error| api_error(StatusCode::SERVICE_UNAVAILABLE, error))
@@ -387,6 +415,12 @@ async fn start_phone_sharing(
 async fn stop_phone_sharing(Extension(settings): Extension<PhoneSharing>) -> StatusCode {
     settings.share.stop().await;
     StatusCode::NO_CONTENT
+}
+
+#[derive(Serialize)]
+struct GameLogHauls {
+    hauls: Vec<LoggedHaul>,
+    ended: Vec<game_log::EndedMission>,
 }
 
 #[derive(Serialize)]
@@ -515,9 +549,9 @@ fn map_logged_mission(catalog: &Catalog, mission: game_log::LoggedMission) -> Lo
     }
 }
 
-async fn read_log_missions(
-    read: impl FnOnce() -> Result<Vec<game_log::LoggedMission>, String> + Send + 'static,
-) -> Result<Vec<game_log::LoggedMission>, ApiError> {
+async fn read_log_missions<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(read)
         .await
         .map_err(|_| {
@@ -534,20 +568,17 @@ async fn read_log_missions(
         })
 }
 
-async fn logged_hauls(
-    State(catalog): State<Arc<Catalog>>,
-) -> Result<Json<Vec<LoggedHaul>>, ApiError> {
-    let missions = read_log_missions(game_log::read_hauling).await?;
-    Ok(Json(
-        missions
-            .into_iter()
-            .filter_map(|mission| {
-                let template = mission.template.to_ascii_lowercase();
-                (template.contains("cargohauling") || template.contains("haulcargo"))
-                    .then(|| map_logged_mission(&catalog, mission))
-            })
-            .collect(),
-    ))
+async fn logged_hauls(State(catalog): State<Arc<Catalog>>) -> Result<Json<GameLogHauls>, ApiError> {
+    let (missions, ended) = read_log_missions(game_log::read_hauling).await?;
+    let hauls = missions
+        .into_iter()
+        .filter_map(|mission| {
+            let template = mission.template.to_ascii_lowercase();
+            (template.contains("cargohauling") || template.contains("haulcargo"))
+                .then(|| map_logged_mission(&catalog, mission))
+        })
+        .collect();
+    Ok(Json(GameLogHauls { hauls, ended }))
 }
 
 async fn recent_missions(
@@ -581,10 +612,83 @@ async fn check_host(State(host): State<String>, request: Request, next: Next) ->
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
+    response.headers_mut().insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
     response
 }
 
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn desktop_requests_are_checked_and_cannot_be_framed() {
+        let app =
+            Router::new()
+                .route("/", get(|| async { "ok" }))
+                .layer(middleware::from_fn_with_state(
+                    "127.0.0.1:4173".to_string(),
+                    check_host,
+                ));
+        let send = |host: &str, origin: Option<&str>| {
+            let mut request = Request::get("/").header(header::HOST, host);
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            app.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+
+        for origin in [None, Some("http://127.0.0.1:4173")] {
+            let response = send("127.0.0.1:4173", origin).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
+        }
+        let wrong_host = send("evil.example:4173", None).await.unwrap();
+        assert_eq!(wrong_host.status(), StatusCode::FORBIDDEN);
+        let foreign_origin = send("127.0.0.1:4173", Some("http://evil.example"))
+            .await
+            .unwrap();
+        assert_eq!(foreign_origin.status(), StatusCode::FORBIDDEN);
+    }
+}
+
 const PAGE: &str = include_str!("../web/index.html");
+
+/// The hull model a ship's `scene.model` in `data/cargo-ships.json` points to.
+fn ship_model(file: &str) -> Option<&'static [u8]> {
+    macro_rules! models {
+        ($($file:literal)*) => {
+            match file {
+                $($file => Some(include_bytes!(concat!("../web/models/", $file))),)*
+                _ => None,
+            }
+        };
+    }
+    models!(
+        "890.glb"
+        "c2-herc.glb"
+        "carrack.glb"
+        "caterpillar.glb"
+        "centaurus.glb"
+        "hermes.glb"
+        "hull-a.glb"
+        "hull-b.glb"
+        "hull-c.glb"
+        "ironclad.glb"
+        "ironclad-assault.glb"
+        "liberator.glb"
+        "m2-herc.glb"
+        "polaris.glb"
+        "railen.glb"
+        "reclaimer.glb"
+        "starfarer.glb"
+        "starfarer-gemini.glb"
+    )
+}
 
 fn common_routes() -> Router<Arc<Catalog>> {
     Router::new()
@@ -640,6 +744,32 @@ fn common_routes() -> Router<Arc<Catalog>> {
                     [(header::CONTENT_TYPE, "text/javascript")],
                     include_str!("../web/mission-objective.js"),
                 )
+            }),
+        )
+        .route(
+            "/mission-sync.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/mission-sync.js"),
+                )
+            }),
+        )
+        .route(
+            "/ship-model.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/ship-model.js"),
+                )
+            }),
+        )
+        .route(
+            "/models/{file}",
+            get(|Path(file): Path<String>| async move {
+                ship_model(&file)
+                    .map(|model| ([(header::CONTENT_TYPE, "model/gltf-binary")], model))
+                    .ok_or(StatusCode::NOT_FOUND)
             }),
         )
         .route(
@@ -796,10 +926,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|value| value.parse::<u16>())
         .transpose()?
         .unwrap_or(4173);
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let listener = match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await
+    {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            return instance::port_taken(port, no_tray).await;
+        }
+        Err(error) => return Err(error.into()),
+    };
     let address = listener.local_addr()?;
     let catalog = Arc::new(Catalog::load()?);
     let telemetry = TelemetryService::new();
+    let phone_plan = PhonePlan::default();
     let mobile_app = common_routes()
         .route(
             "/",
@@ -808,10 +946,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/mobile-plan", get(initial_phone_plan))
         .route("/api/mobile-telemetry", get(telemetry_status))
         .layer(Extension(telemetry.clone()))
+        .layer(Extension(phone_plan.clone()))
         .with_state(catalog.clone());
     let sharing = PhoneSharing {
         share: MobileShare::default(),
         mobile_app,
+        plan: phone_plan,
         port: address.port(),
     };
     let app = common_routes()
@@ -835,8 +975,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/mobile-share",
             get(phone_status)
                 .post(start_phone_sharing)
+                .put(update_phone_plan)
                 .delete(stop_phone_sharing)
-                .layer(DefaultBodyLimit::max(256 * 1024)),
+                .layer(DefaultBodyLimit::max(1024 * 1024)),
         )
         .layer(DefaultBodyLimit::max(16_384))
         .layer(Extension(telemetry))
@@ -871,6 +1012,22 @@ mod tests {
     }
 
     #[test]
+    fn serves_every_ship_model_the_cargo_data_names() {
+        let data: Value = serde_json::from_str(include_str!("../data/cargo-ships.json")).unwrap();
+        let ships = data["ships"].as_array().unwrap();
+        let models: Vec<_> = ships
+            .iter()
+            .filter_map(|ship| ship["scene"]["model"].as_str())
+            .collect();
+        assert!(models.len() >= 18);
+        for model in models {
+            let file = model.strip_prefix("/models/").unwrap();
+            assert!(ship_model(file).unwrap().starts_with(b"glTF"), "{file}");
+        }
+        assert!(ship_model("../main.rs").is_none());
+    }
+
+    #[test]
     fn each_outpost_has_its_celestial_body_as_an_approach() {
         let catalog: Catalog = serde_json::from_str(include_str!("../data/map.json")).unwrap();
         for outpost in catalog
@@ -886,6 +1043,24 @@ mod tests {
             let path = stops[0]["path"].as_array().unwrap();
             assert_eq!(path[path.len() - 2], body);
             assert_eq!(path.last().unwrap(), outpost.id.as_str());
+        }
+    }
+
+    #[test]
+    fn plans_share_one_network_and_keep_reporting_an_invalid_gate_pairing() {
+        let mut catalog = Catalog::load().unwrap();
+        delivery_plan(&catalog, "everus", "checkmate");
+        let network: *const _ = catalog.network().unwrap();
+        delivery_plan(&catalog, "checkmate", "levski");
+        assert!(std::ptr::eq(network, catalog.network().unwrap()));
+
+        let gate = catalog.node("stanton-pyro").unwrap();
+        catalog.locations[gate].gate_to = Some("Nyx".into());
+        catalog.network = OnceLock::new();
+        let request = serde_json::from_value(json!({ "start": "everus", "missions": [] })).unwrap();
+        for _ in 0..2 {
+            let error = make_plan(&catalog, &request).unwrap_err();
+            assert!(error.starts_with("Invalid jump gate pairing:"), "{error}");
         }
     }
 

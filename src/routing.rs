@@ -5,6 +5,12 @@ pub const MAX_OBJECTIVES: usize = u128::BITS as usize;
 /// Only small plans use the exponential subset dynamic program.
 pub const EXACT_OBJECTIVES: usize = 16;
 
+/// Rounds of ruin and recreate that [`large_order`] spends on every plan.
+const SEARCH_ROUNDS: usize = 5_000;
+/// Most actions taken out of the order in one of those rounds.
+const MAX_REMOVED: usize = 32;
+
+/// Best (jumps, cost) for every pair of nodes, or `None` if unreachable.
 type Distances = [Vec<Option<(usize, u32)>>];
 
 /// A directed travel option between two map nodes. Jump edges count as a
@@ -49,40 +55,85 @@ pub struct EndLeg {
     pub path: Vec<usize>,
 }
 
-/// Plans all objectives in dependency order. Orders are optimal through
-/// [`EXACT_OBJECTIVES`], then use bounded multi-start search and local improvement.
+/// The best path between every pair of nodes. Building one is far more
+/// expensive than planning with it, so keep it for as long as the map is valid.
 ///
-/// Each leg first minimizes jump edges (system crossings), then minimizes its
-/// weighted travel cost. Cargo ordering minimizes total cost, then jump count,
-/// then distinct visits. The returned paths include intermediate graph nodes.
-#[cfg(test)]
-pub fn plan(
-    node_count: usize,
-    edges: &[TravelEdge],
-    start: usize,
-    objectives: &[Objective],
-) -> Result<Route, String> {
-    plan_to(node_count, edges, start, objectives, None)
+/// Each path first minimizes jump edges (system crossings), then minimizes its
+/// weighted travel cost.
+#[derive(Debug)]
+pub struct Network {
+    distance: Vec<Vec<Option<(usize, u32)>>>,
+    /// First step of the best path from one node to another.
+    next: Vec<Vec<Option<usize>>>,
 }
 
-/// Plans cargo objectives and optionally minimizes the final leg to `end`.
+impl Network {
+    pub fn new(node_count: usize, edges: &[TravelEdge]) -> Result<Self, String> {
+        for edge in edges {
+            if edge.from >= node_count || edge.to >= node_count {
+                return Err("edge endpoint is outside the graph".into());
+            }
+        }
+
+        let mut distance = vec![vec![None::<(usize, u32)>; node_count]; node_count];
+        let mut next = vec![vec![None; node_count]; node_count];
+        for node in 0..node_count {
+            distance[node][node] = Some((0, 0));
+            next[node][node] = Some(node);
+        }
+        for edge in edges {
+            let candidate = (usize::from(edge.is_jump), edge.cost);
+            if distance[edge.from][edge.to].is_none_or(|old| candidate < old) {
+                distance[edge.from][edge.to] = Some(candidate);
+                next[edge.from][edge.to] = Some(edge.to);
+            }
+        }
+        for middle in 0..node_count {
+            for from in 0..node_count {
+                let Some((first_jumps, first_cost)) = distance[from][middle] else {
+                    continue;
+                };
+                for to in 0..node_count {
+                    let Some((second_jumps, second_cost)) = distance[middle][to] else {
+                        continue;
+                    };
+                    let Some(jumps) = first_jumps.checked_add(second_jumps) else {
+                        continue;
+                    };
+                    let Some(cost) = first_cost.checked_add(second_cost) else {
+                        continue;
+                    };
+                    let candidate = (jumps, cost);
+                    if distance[from][to].is_none_or(|old| candidate < old) {
+                        distance[from][to] = Some(candidate);
+                        next[from][to] = next[from][middle];
+                    }
+                }
+            }
+        }
+        Ok(Self { distance, next })
+    }
+}
+
+/// Plans all objectives in dependency order, then optionally travels to `end`.
+/// Orders are optimal through [`EXACT_OBJECTIVES`], then use a bounded,
+/// deterministic search that is usually close to optimal.
+///
+/// Cargo ordering minimizes total cost, including the final leg, then jump
+/// count, then distinct visits. The returned paths include intermediate nodes.
 pub fn plan_to(
-    node_count: usize,
-    edges: &[TravelEdge],
+    network: &Network,
     start: usize,
     objectives: &[Objective],
     end: Option<usize>,
 ) -> Result<Route, String> {
-    if node_count == 0 || start >= node_count {
+    let Network { distance, next } = network;
+    let node_count = distance.len();
+    if start >= node_count {
         return Err("start node is outside the graph".into());
     }
     if objectives.len() > MAX_OBJECTIVES {
         return Err(format!("at most {MAX_OBJECTIVES} objectives are supported"));
-    }
-    for edge in edges {
-        if edge.from >= node_count || edge.to >= node_count {
-            return Err("edge endpoint is outside the graph".into());
-        }
     }
     if end.is_some_and(|node| node >= node_count) {
         return Err("end node is outside the graph".into());
@@ -98,50 +149,13 @@ pub fn plan_to(
         }
     }
 
-    let mut distance = vec![vec![None::<(usize, u32)>; node_count]; node_count];
-    let mut next = vec![vec![None; node_count]; node_count];
-    for node in 0..node_count {
-        distance[node][node] = Some((0, 0));
-        next[node][node] = Some(node);
-    }
-    for edge in edges {
-        let candidate = (usize::from(edge.is_jump), edge.cost);
-        if distance[edge.from][edge.to].is_none_or(|old| candidate < old) {
-            distance[edge.from][edge.to] = Some(candidate);
-            next[edge.from][edge.to] = Some(edge.to);
-        }
-    }
-    for middle in 0..node_count {
-        for from in 0..node_count {
-            let Some((first_jumps, first_cost)) = distance[from][middle] else {
-                continue;
-            };
-            for to in 0..node_count {
-                let Some((second_jumps, second_cost)) = distance[middle][to] else {
-                    continue;
-                };
-                let Some(jumps) = first_jumps.checked_add(second_jumps) else {
-                    continue;
-                };
-                let Some(cost) = first_cost.checked_add(second_cost) else {
-                    continue;
-                };
-                let candidate = (jumps, cost);
-                if distance[from][to].is_none_or(|old| candidate < old) {
-                    distance[from][to] = Some(candidate);
-                    next[from][to] = next[from][middle];
-                }
-            }
-        }
-    }
-
     let count = objectives.len();
     let order = if count == 0 {
         Some(Vec::new())
     } else if count <= EXACT_OBJECTIVES {
-        exact_order(start, objectives, &distance, end)
+        exact_order(start, objectives, distance, end)
     } else {
-        large_order(start, objectives, &distance, end)
+        large_order(start, objectives, distance, end)
     }
     .ok_or_else(|| {
         if end.is_some() {
@@ -164,7 +178,7 @@ pub fn plan_to(
         total_jumps = total_jumps
             .checked_add(jumps)
             .ok_or("route jump count overflow")?;
-        let path = reconstruct_path(&next, from, to)?;
+        let path = reconstruct_path(next, from, to)?;
         from = to;
         legs.push(RouteLeg {
             objective,
@@ -181,7 +195,7 @@ pub fn plan_to(
             .ok_or("route jump count overflow")?;
         Some(EndLeg {
             cost,
-            path: reconstruct_path(&next, from, to)?,
+            path: reconstruct_path(next, from, to)?,
         })
     } else {
         None
@@ -192,6 +206,16 @@ pub fn plan_to(
         legs,
         end_leg,
     })
+}
+
+#[cfg(test)]
+pub fn plan(
+    node_count: usize,
+    edges: &[TravelEdge],
+    start: usize,
+    objectives: &[Objective],
+) -> Result<Route, String> {
+    plan_to(&Network::new(node_count, edges)?, start, objectives, None)
 }
 
 fn reconstruct_path(
@@ -298,118 +322,253 @@ fn exact_order(
     Some(order)
 }
 
+/// A route score that adds and compares like exact_order's (cost, jumps, visits)
+/// tuple, packed into one integer. The fields cannot run into each other: 129
+/// legs cost under 2^40, and jumps are bounded by the size of the graph.
+type Score = i128;
+/// Outweighs any possible route, while leaving room to add several.
+const UNREACHABLE: Score = 1 << 110;
+
+/// A search over orders of up to 128 actions. Orders are bracketed by the start
+/// and end, which are numbered `count` and `count + 1`, so that every action
+/// has a neighbor on both sides.
+struct OrderSearch {
+    count: usize,
+    /// Every action that must be done earlier, directly or indirectly, one bit
+    /// each. Any order that respects these is also reachable leg by leg.
+    required: Vec<u128>,
+    /// Score of the leg between each pair, indexed by [`OrderSearch::leg`].
+    legs: Vec<Score>,
+}
+
+impl OrderSearch {
+    /// Returns `None` if the dependencies are cyclic.
+    fn new(
+        start: usize,
+        objectives: &[Objective],
+        distance: &Distances,
+        end: Option<usize>,
+    ) -> Option<Self> {
+        let count = objectives.len();
+        let nodes: Vec<_> = objectives
+            .iter()
+            .map(|objective| Some(objective.node))
+            .chain([Some(start), end])
+            .collect();
+        let mut legs = Vec::with_capacity(nodes.len() * nodes.len());
+        for &from in &nodes {
+            for &to in &nodes {
+                legs.push(match (from, to) {
+                    (Some(from), Some(to)) => match distance[from][to] {
+                        Some((jumps, cost)) => {
+                            (Score::from(cost) << 64)
+                                + ((jumps as Score) << 16)
+                                + Score::from(from != to)
+                        }
+                        None => UNREACHABLE,
+                    },
+                    // Without a requested end, finishing anywhere is free.
+                    _ => 0,
+                });
+            }
+        }
+
+        // On directed maps, anything we cannot reach after visiting a node must
+        // also be done first.
+        let mut required = vec![0u128; count];
+        for (i, objective) in objectives.iter().enumerate() {
+            for &prior in &objective.requires {
+                required[i] |= 1 << prior;
+            }
+            for (j, other) in objectives.iter().enumerate() {
+                if distance[objective.node][other.node].is_none() {
+                    required[i] |= 1 << j;
+                }
+            }
+        }
+        // Include indirect requirements, so that they still hold while the
+        // actions linking them are out of the order.
+        for middle in 0..count {
+            for i in 0..count {
+                if required[i] & (1 << middle) != 0 {
+                    required[i] |= required[middle];
+                }
+            }
+        }
+        let cyclic = (0..count).any(|i| required[i] & (1 << i) != 0);
+        (!cyclic).then_some(Self {
+            count,
+            required,
+            legs,
+        })
+    }
+
+    fn leg(&self, from: usize, to: usize) -> Score {
+        self.legs[from * (self.count + 2) + to]
+    }
+
+    fn score(&self, order: &[usize]) -> Score {
+        order.windows(2).map(|leg| self.leg(leg[0], leg[1])).sum()
+    }
+
+    /// Takes the cheapest ready action after each possible first one, and
+    /// returns the best of those orders.
+    fn greedy(&self) -> Option<Vec<usize>> {
+        (0..self.count)
+            .filter(|&first| self.required[first] == 0)
+            .map(|first| {
+                let mut order = vec![self.count, first];
+                let mut done = 1u128 << first;
+                let mut from = first;
+                while let Some(ready) = (0..self.count)
+                    .filter(|&i| done & (1 << i) == 0 && self.required[i] & !done == 0)
+                    .min_by_key(|&i| self.leg(from, i))
+                {
+                    order.push(ready);
+                    done |= 1 << ready;
+                    from = ready;
+                }
+                order.push(self.count + 1);
+                order
+            })
+            .min_by_key(|order| self.score(order))
+    }
+
+    /// Finds the cheapest valid position for an action missing from `order`,
+    /// and the score it adds there. `present` has a bit for each action in
+    /// `order`; those that are absent do not constrain the position.
+    fn cheapest_position(&self, order: &[usize], present: u128, item: usize) -> (usize, Score) {
+        let mut waiting = self.required[item] & present;
+        let mut best = (0, Score::MAX);
+        for (i, leg) in order.windows(2).enumerate() {
+            let (from, to) = (leg[0], leg[1]);
+            if waiting == 0 {
+                let added = self.leg(from, item) + self.leg(item, to) - self.leg(from, to);
+                if added < best.1 {
+                    best = (i + 1, added);
+                }
+            }
+            // Stop at the end, or at the first action that depends on this one.
+            if to > self.count || self.required[to] & (1 << item) != 0 {
+                break;
+            }
+            waiting &= !(1 << to);
+        }
+        best
+    }
+
+    /// Moves each action to its cheapest position, if that is an improvement.
+    fn relocate(&self, order: &mut Vec<usize>) {
+        for item in 0..self.count {
+            let Some(old) = order.iter().position(|&i| i == item) else {
+                continue;
+            };
+            let before = self.score(order);
+            order.remove(old);
+            let removed = before - self.score(order);
+            let (new, added) = self.cheapest_position(order, u128::MAX, item);
+            order.insert(if added < removed { new } else { old }, item);
+        }
+    }
+
+    /// Repeatedly takes some actions out and puts each back where it is
+    /// cheapest. Slightly worse orders are accepted early on to escape local
+    /// optima, but the result is never worse than the given order.
+    fn ruin_and_recreate(&self, order: Vec<usize>) -> Vec<usize> {
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let mut current_score = self.score(&order);
+        let mut current = order.clone();
+        let mut best_score = current_score;
+        let mut best = order;
+        let mut trial = Vec::with_capacity(current.len());
+        let mut removed = Vec::with_capacity(MAX_REMOVED);
+        // Tolerate orders 10% worse than the best at first, falling to none.
+        let tolerance_step = best_score / 10 / SEARCH_ROUNDS as Score;
+
+        for round in 0..SEARCH_ROUNDS {
+            trial.clone_from(&current);
+            removed.clear();
+            let size = 1 + random.below(self.count.min(MAX_REMOVED));
+            if random.below(2) == 0 {
+                let first = 1 + random.below(self.count + 1 - size);
+                removed.extend(trial.drain(first..first + size));
+            } else {
+                for left in (self.count + 1 - size..=self.count).rev() {
+                    removed.push(trial.remove(1 + random.below(left)));
+                }
+            }
+
+            let mut present = u128::MAX;
+            for &item in &removed {
+                present &= !(1 << item);
+            }
+            while !removed.is_empty() {
+                let item = removed.swap_remove(random.below(removed.len()));
+                let (position, _) = self.cheapest_position(&trial, present, item);
+                trial.insert(position, item);
+                present |= 1 << item;
+            }
+
+            let score = self.score(&trial);
+            let tolerance = tolerance_step * (SEARCH_ROUNDS - round) as Score;
+            if score <= current_score || score < best_score + tolerance {
+                std::mem::swap(&mut current, &mut trial);
+                current_score = score;
+                if score < best_score {
+                    best_score = score;
+                    best.clone_from(&current);
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Xorshift generator with a fixed seed, so that equal requests get equal plans.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+}
+
 fn large_order(
     start: usize,
     objectives: &[Objective],
     distance: &Distances,
     end: Option<usize>,
 ) -> Option<Vec<usize>> {
-    let count = objectives.len();
-    // One bit per action, never a table indexed by subsets. On directed maps,
-    // anything we cannot reach after visiting a node must also be done first.
-    let mut required = vec![0u128; count];
-    for (i, objective) in objectives.iter().enumerate() {
-        for &prior in &objective.requires {
-            required[i] |= 1u128 << prior;
-        }
-        for (j, other) in objectives.iter().enumerate() {
-            if distance[objective.node][other.node].is_none() {
-                required[i] |= 1u128 << j;
-            }
-        }
-    }
-
-    // Compare whole routes by the same priorities as exact_order. The wider
-    // cost fits 128 u32 legs, including trials too expensive to return.
-    let score = |order: &[usize]| {
-        let mut from = start;
-        let mut total = (0u64, 0usize, 0usize);
-        for &i in order {
-            let to = objectives[i].node;
-            let (jumps, cost) = distance[from][to]?;
-            total.0 += u64::from(cost);
-            total.1 = total.1.checked_add(jumps)?;
-            total.2 += usize::from(from != to);
-            from = to;
-        }
-        if let Some(node) = end {
-            let (jumps, cost) = distance[from][node]?;
-            total.0 += u64::from(cost);
-            total.1 = total.1.checked_add(jumps)?;
-            total.2 += usize::from(from != node);
-        }
-        Some(total)
-    };
-
-    // Try each feasible first action, then greedily take the cheapest ready
-    // action. A cycle leaves no ready action before the order is complete.
-    let mut best = None;
-    for first in 0..count {
-        if required[first] != 0 || distance[start][objectives[first].node].is_none() {
-            continue;
-        }
-        let mut order = Vec::with_capacity(count);
-        order.push(first);
-        let mut done = 1u128 << first;
-        let mut from = objectives[first].node;
-        while order.len() < count {
-            let candidate = (0..count)
-                .filter(|&i| done & (1u128 << i) == 0 && required[i] & !done == 0)
-                .min_by_key(|&i| {
-                    let to = objectives[i].node;
-                    // An unreachable action would have been required before
-                    // the current one, so all remaining legs are reachable.
-                    let (jumps, cost) = distance[from][to].unwrap();
-                    (cost, jumps, from != to, i)
-                })?;
-            order.push(candidate);
-            done |= 1u128 << candidate;
-            from = objectives[candidate].node;
-        }
-        let trial = score(&order)?;
-        if best.as_ref().is_none_or(|(old, _)| trial < *old) {
-            best = Some((trial, order));
-        }
-    }
-    let (mut best_score, mut order) = best?;
-
-    // Relocate each action between its final prerequisite and its first
-    // dependent. Two sweeps keep the entire search bounded by O(count^3).
+    let search = OrderSearch::new(start, objectives, distance, end)?;
+    let mut order = search.greedy()?;
     for _ in 0..2 {
-        let before = best_score;
-        for item in 0..count {
-            let mut best_pos = order.iter().position(|&i| i == item)?;
-            order.remove(best_pos);
-            let mut done = 0u128;
-            for pos in 0..=order.len() {
-                if required[item] & !done == 0 {
-                    order.insert(pos, item);
-                    if let Some(trial) = score(&order)
-                        && trial < best_score
-                    {
-                        best_score = trial;
-                        best_pos = pos;
-                    }
-                    order.remove(pos);
-                }
-                let Some(&next) = order.get(pos) else { break };
-                if required[next] & (1u128 << item) != 0 {
-                    break;
-                }
-                done |= 1u128 << next;
-            }
-            order.insert(best_pos, item);
-        }
-        if best_score == before {
-            break;
-        }
+        search.relocate(&mut order);
     }
-    Some(order)
+    order = search.ruin_and_recreate(order);
+    // Only the first and last legs can be unreachable here.
+    let reachable = search.score(&order) < UNREACHABLE;
+    reachable.then(|| order[1..=objectives.len()].to_vec())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Objective, TravelEdge, plan, plan_to};
+    use super::{
+        EXACT_OBJECTIVES, Network, Objective, Random, Route, TravelEdge, exact_order, large_order,
+        plan,
+    };
+
+    fn plan_to(
+        node_count: usize,
+        edges: &[TravelEdge],
+        start: usize,
+        objectives: &[Objective],
+        end: Option<usize>,
+    ) -> Result<Route, String> {
+        super::plan_to(&Network::new(node_count, edges)?, start, objectives, end)
+    }
 
     #[test]
     fn fixed_end_station_changes_optimal_cargo_order_and_adds_final_leg() {
@@ -870,6 +1029,120 @@ mod tests {
         let graph = edges(&[(0, 1, u32::MAX), (1, 0, 1)]);
         assert_eq!(
             plan(2, &graph, 0, &objectives).unwrap_err(),
+            "route cost overflow"
+        );
+    }
+
+    /// A connected map of 24 sites, chains of three dependent actions between
+    /// them, and sometimes a requested end. With `dead_end`, there is no way
+    /// back from the last site, so some instances have no valid order.
+    fn random_instance(
+        random: &mut Random,
+        count: usize,
+        dead_end: bool,
+    ) -> (Network, Vec<Objective>, Option<usize>) {
+        let nodes = 24;
+        let mut graph = Vec::new();
+        for node in 1..nodes {
+            let earlier = random.below(node);
+            for (from, to) in [(earlier, node), (node, earlier)] {
+                if !dead_end || from != nodes - 1 {
+                    graph.push(TravelEdge {
+                        from,
+                        to,
+                        cost: 1 + random.below(100) as u32,
+                        is_jump: random.below(8) == 0,
+                    });
+                }
+            }
+        }
+        let objectives = (0..count)
+            .map(|i| Objective {
+                node: random.below(nodes),
+                requires: if i % 3 == 0 { vec![] } else { vec![i - 1] },
+            })
+            .collect();
+        let end = (random.below(2) == 0).then(|| random.below(nodes - 1));
+        (Network::new(nodes, &graph).unwrap(), objectives, end)
+    }
+
+    /// The (cost, jumps, visits) of an order, after checking that it is valid.
+    fn checked_score(
+        network: &Network,
+        objectives: &[Objective],
+        end: Option<usize>,
+        order: &[usize],
+    ) -> (u64, usize, usize) {
+        let mut done = vec![false; objectives.len()];
+        for &i in order {
+            assert!(!done[i]);
+            assert!(objectives[i].requires.iter().all(|&prior| done[prior]));
+            done[i] = true;
+        }
+        assert!(done.iter().all(|&done| done));
+
+        let mut from = 0;
+        let mut total = (0, 0, 0);
+        for to in order.iter().map(|&i| objectives[i].node).chain(end) {
+            let (jumps, cost) = network.distance[from][to].unwrap();
+            total.0 += u64::from(cost);
+            total.1 += jumps;
+            total.2 += usize::from(from != to);
+            from = to;
+        }
+        total
+    }
+
+    #[test]
+    fn large_search_matches_the_exact_order_on_small_plans() {
+        let mut random = Random(1);
+        let mut solved = 0;
+        for round in 0..40 {
+            let (network, objectives, end) = random_instance(&mut random, 10, round % 2 == 0);
+            let exact = exact_order(0, &objectives, &network.distance, end);
+            let large = large_order(0, &objectives, &network.distance, end);
+            assert_eq!(exact.is_some(), large.is_some());
+            if let (Some(exact), Some(large)) = (exact, large) {
+                assert_eq!(
+                    checked_score(&network, &objectives, end, &large),
+                    checked_score(&network, &objectives, end, &exact)
+                );
+                solved += 1;
+            }
+        }
+        assert!(solved >= 20, "only {solved} instances had a route");
+    }
+
+    #[test]
+    fn large_search_is_valid_and_repeatable_beyond_the_exact_limit() {
+        let mut random = Random(2);
+        for count in [EXACT_OBJECTIVES + 1, 60, 128] {
+            let (network, objectives, end) = random_instance(&mut random, count, false);
+            let order = large_order(0, &objectives, &network.distance, end).unwrap();
+            checked_score(&network, &objectives, end, &order);
+            assert_eq!(
+                Some(order),
+                large_order(0, &objectives, &network.distance, end)
+            );
+        }
+    }
+
+    #[test]
+    fn large_search_handles_128_legs_of_the_highest_cost() {
+        let objectives: Vec<_> = (0..128)
+            .map(|i| Objective {
+                node: 1 - i % 2,
+                requires: if i == 0 { vec![] } else { vec![i - 1] },
+            })
+            .collect();
+        let network = Network::new(2, &edges(&[(0, 1, u32::MAX), (1, 0, u32::MAX)])).unwrap();
+        let order = large_order(0, &objectives, &network.distance, Some(1)).unwrap();
+        assert_eq!(
+            checked_score(&network, &objectives, Some(1), &order),
+            (129 * u64::from(u32::MAX), 0, 129)
+        );
+        assert_eq!(
+            super::plan_to(&network, 0, &objectives, Some(1)).unwrap_err(),
             "route cost overflow"
         );
     }

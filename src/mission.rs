@@ -87,16 +87,13 @@ pub fn objectives(
             deliveries.push((&delivery.location, delivery.completed));
         }
 
-        let mut delivery_nodes: Vec<(usize, bool, bool)> = Vec::new();
+        let mut delivery_nodes: Vec<(usize, bool)> = Vec::new();
         for (location, completed) in deliveries {
             let node = lookup(location)?;
-            if let Some((_, pending, has_completed)) =
-                delivery_nodes.iter_mut().find(|(seen, _, _)| *seen == node)
-            {
+            if let Some((_, pending)) = delivery_nodes.iter_mut().find(|(seen, _)| *seen == node) {
                 *pending |= !completed;
-                *has_completed |= completed;
             } else {
-                delivery_nodes.push((node, !completed, completed));
+                delivery_nodes.push((node, !completed));
             }
         }
 
@@ -117,13 +114,8 @@ pub fn objectives(
             }
         }
         let pending_pickups: Vec<usize> = (first_pickup..objectives.len()).collect();
-        for (node, pending, has_completed) in delivery_nodes {
-            if has_completed && !pending_pickups.is_empty() {
-                return Err(format!(
-                    "Mission {} must be picked up before delivery.",
-                    mission_index + 1
-                ));
-            }
+        // The game can complete one delivery while a pickup for another is still open.
+        for (node, pending) in delivery_nodes {
             if pending {
                 let requires = pending_pickups.clone();
                 objectives.push(Objective { node, requires });
@@ -281,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn delivery_nodes_are_deduplicated_and_completed_delivery_requires_pickups_done() {
+    fn delivery_nodes_are_deduplicated_and_a_completed_delivery_leaves_pickups_open() {
         let duplicate: Mission = serde_json::from_str(
             r#"{"deliveries":[{"location":"delivery","completed":true},{"location":"delivery"}]}"#,
         )
@@ -290,11 +282,13 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(labels, [(0, Action::Delivery)]);
 
-        let invalid: Mission = serde_json::from_str(
-            r#"{"pickup":"pickup-a","deliveries":[{"location":"delivery","completed":true}]}"#,
+        let partial: Mission = serde_json::from_str(
+            r#"{"pickup":"pickup-a","deliveries":[{"location":"delivery-a","completed":true},{"location":"delivery-b"}]}"#,
         )
         .unwrap();
-        assert!(objectives(&[invalid], lookup).is_err());
+        let (items, labels) = objectives(&[partial], lookup).unwrap();
+        assert_eq!(labels, [(0, Action::Pickup), (0, Action::Delivery)]);
+        assert_eq!(items[1].requires, [0]);
     }
 
     #[test]

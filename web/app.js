@@ -1,28 +1,32 @@
 import { createMap } from "/map.js";
 import { createLiveTelemetry } from "/live-telemetry.js";
-import { cargoClauses, normalizeLocation, parseCargoDetails, parseDeliveryLocations, parsePickupLocations } from "/mission-objective.js";
+import { cargoClauses, parseCargoDetails } from "/mission-objective.js";
+import { CARGO_ROLES, canRoute, cargoKey, createMissionSync, hasStops, matchingHauls } from "/mission-sync.js";
 import { cargoWaypoints } from "/cargo-route.js";
 import { cargoForStop, cargoLots } from "/mission-cargo.js";
 import { buildLoadingPlan, loadingForAction, loadingLayoutForAction } from "/loading-plan.js";
 import { createCrateEditor, describeBoxes } from "/crate-editor.js";
-import { createCargoDiagram } from "/cargo-diagram.js";
+import { containerLimit, createCargoDiagram, shipGroups } from "/cargo-diagram.js";
 import { createCargoScenePanel } from "/cargo-scene-panel.js";
 import { resolveGameLocation } from "/game-location.js";
 import { createLocationPicker } from "/location-picker.js";
-import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
+import { bindPhoneSharing, pairedView, planStorageKey, sharePlan } from "/mobile-share.js";
 
 const $ = (id) => document.getElementById(id);
 const SYSTEMS = ["Stanton", "Pyro", "Nyx"];
-const CARGO_ROLES = ["pickup", "delivery"];
 const replayView = !pairedView && new URLSearchParams(location.search).get("queue") === "recent";
 const replayStorageKey = planStorageKey + "-recent";
 const state = {
   start: "everus", end: "", ship: "", placements: {}, missions: [],
   view: "all", selected: null, plan: null, followGame: true,
+  // Contracts the player removed while the game still lists them.
+  dismissedHauls: new Set(), dismissedContract: null,
 };
+const MAX_DISMISSED = 200;
 let catalog;
 let locations;
 let cargoLocations;
+let missionSync;
 let ships;
 let requestNumber = 0;
 let snapshot;
@@ -30,12 +34,10 @@ let gameLocationId = null;
 let editingMission;
 let telemetryPhase = "idle";
 let currentContract;
-let dismissedContract;
 let loggedHauls = [];
 let gameLogRequest;
 let loadPreview;
 let diagramRequest;
-const dismissedHauls = new Set();
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -71,6 +73,8 @@ function restore(saved) {
     state.ship = ships.has(saved.ship) ? saved.ship : "";
     if (saved.placements && typeof saved.placements === "object") state.placements = saved.placements;
     state.followGame = saved.followGame !== false;
+    if (Array.isArray(saved.dismissedHauls)) state.dismissedHauls = new Set(saved.dismissedHauls);
+    state.dismissedContract = saved.dismissedContract ?? null;
     state.missions = saved.missions.filter((mission) => mission && typeof mission.title === "string")
       .map(({ pickup, picked_up, delivery, delivered, ...mission }) => ({
         ...mission,
@@ -86,11 +90,13 @@ function restore(saved) {
 }
 
 function persist() {
-  const { start, end, ship, placements, missions, followGame } = state;
+  const { start, end, ship, placements, missions, followGame, dismissedContract } = state;
+  const dismissedHauls = [...state.dismissedHauls].slice(-MAX_DISMISSED);
   try {
     const storage = replayView ? sessionStorage : localStorage;
     storage.setItem(replayView ? replayStorageKey : planStorageKey,
-      JSON.stringify({ start, end, ship, placements, missions, followGame }));
+      JSON.stringify({ start, end, ship, placements, missions, followGame, dismissedHauls, dismissedContract }));
+    if (!pairedView && !replayView) sharePlan();
   } catch {
     // Keep the current plan in this tab.
   }
@@ -112,31 +118,6 @@ function fillSelect(select, placeholder, places = cargoLocations) {
 
 function name(id) {
   return locations.get(id)?.name ?? "";
-}
-
-function hasStops(mission) {
-  return Boolean(mission.pickups.length || mission.deliveries.length);
-}
-
-function cargoKey(role) {
-  return role === "pickup" ? "pickups" : "deliveries";
-}
-
-function parseCargoLocations(role, text, title) {
-  const parse = role === "pickup" ? parsePickupLocations : parseDeliveryLocations;
-  return parse(text ?? "", cargoLocations, { title });
-}
-
-function cargoAtLocation(role, location, text) {
-  return cargoClauses(text).flatMap((clause) => {
-    const matched = parseCargoLocations(role, clause);
-    const cargo = matched.length === 1 && matched[0] === location ? parseCargoDetails(clause) : null;
-    return cargo ? [cargo] : [];
-  });
-}
-
-function canRoute(mission) {
-  return hasStops(mission) && !mission.log?.needsReview;
 }
 
 function included(mission) {
@@ -449,7 +430,8 @@ function renderLoading(visits) {
         state.missions[lot.mission].title + (lot.delivery ? " → " + name(lot.delivery) : "")));
     }
     card.append(element("h3", bay.name), element("p", used + " / " + bay.capacity + " SCU aboard"), meter);
-    if (bay.max_container_scu) card.append(element("p", "Max container " + bay.max_container_scu + " SCU"));
+    const limit = containerLimit(bay);
+    if (limit) card.append(element("p", limit));
     if (loads.length) card.append(contents);
     const layout = button("View bay", () => {
       diagramRequest = { purpose: "aboard" };
@@ -584,6 +566,9 @@ function renderSelection() {
   const count = selectable.filter(included).length;
   $("mission-count").textContent = count + " selected";
   $("select-missions").disabled = count === selectable.length;
+  const removed = loggedHauls.filter(({ id }) => state.dismissedHauls.has(id)).length;
+  $("restore-hauls").hidden = !removed;
+  $("restore-hauls").textContent = "Restore removed (" + removed + ")";
   $("clear-missions").disabled = count === 0 && !state.missions.some((mission) => mission.included === true);
 }
 
@@ -607,7 +592,10 @@ function renderMissions() {
     } else if (mission.log?.objective) {
       detail.append(element("p", mission.log.objective));
     }
-    if (mission.log?.needsReview) {
+    if (mission.log?.ended) {
+      detail.append(element("p", mission.log.ended === "complete" ? "Contract completed in game." :
+        "This contract ended in game before it was completed. Remove it when you no longer need it."));
+    } else if (mission.log?.needsReview) {
       const missing = [
         [mission.log.unresolvedPickups ?? mission.log.unresolved, "pickup"],
         [mission.log.unresolvedDeliveries, "delivery"],
@@ -639,7 +627,7 @@ function renderMissions() {
     actions.append(button(mission.log?.needsReview ? "Review stops" : "Edit stops", () => editMission(mission)));
     const completedStop = mission.deliveries.findLast(({ completed }) => completed) ??
       mission.pickups.findLast(({ completed }) => completed);
-    if (completedStop) {
+    if (completedStop && !mission.log?.ended) {
       actions.append(button("Undo stop", () => {
         completedStop.completed = false;
         renderMissions();
@@ -648,8 +636,9 @@ function renderMissions() {
     }
     const remove = button("Remove", () => {
       if (mission === editingMission) resetMissionForm();
-      if (mission.telemetry?.key === currentContract) dismissedContract = currentContract;
-      if (mission.log?.id) dismissedHauls.add(mission.log.id);
+      const tracked = mission.telemetry?.key;
+      if (tracked && (currentContract === undefined || tracked === currentContract)) state.dismissedContract = tracked;
+      if (mission.log?.id && !mission.log.ended) state.dismissedHauls.add(mission.log.id);
       state.missions.splice(index, 1);
       renderMissions();
       replan();
@@ -698,85 +687,6 @@ function progressText({ total, completed }) {
   return total ? " (" + completed + "/" + total + " complete)" : "";
 }
 
-function cleanTitle(title) {
-  return normalizeLocation((title ?? "").replace(/\[[^\]]*\]/g, ""));
-}
-
-function matchingHauls(definition, title) {
-  const byDefinition = definition && loggedHauls.filter((haul) =>
-    haul.definition.toLowerCase() === definition.toLowerCase());
-  if (byDefinition?.length) return byDefinition;
-  return title ? loggedHauls.filter((haul) => haul.title && cleanTitle(haul.title) === cleanTitle(title)) : [];
-}
-
-function loggedStops(haul, mission, role) {
-  const known = new Map();
-  const missing = [];
-  const add = (location, completed, objective) => {
-    const data = known.get(location) ?? { location, completed: true, cargo: [] };
-    data.completed &&= completed;
-    const cargo = parseCargoDetails(objective);
-    if (cargo) data.cargo.push(cargo);
-    known.set(location, data);
-  };
-  for (const marker of haul[cargoKey(role)]) {
-    const parsed = parseCargoLocations(role, marker.objective);
-    const location = marker.location ?? (parsed.length === 1 ? parsed[0] : null);
-    if (location && locations.has(location)) add(location, marker.completed, marker.objective);
-    else missing.push(marker);
-  }
-  const observed = [...new Set([
-    ...parseCargoLocations(role, haul.objective, haul.title),
-    ...parseCargoLocations(role, mission.telemetry?.objective, mission.telemetry?.title),
-  ])].filter((id) => !known.has(id));
-  if (missing.length === 1 && observed.length === 1) {
-    const marker = missing.pop();
-    add(observed[0], marker.completed, marker.objective);
-  }
-  if (!haul[cargoKey(role)].length) {
-    for (const id of observed) add(id, false);
-  }
-  for (const stop of known.values()) {
-    if (stop.cargo.length) continue;
-    const line = cargoAtLocation(role, stop.location, mission.telemetry?.objective);
-    stop.cargo = line.length ? line : cargoAtLocation(role, stop.location, haul.objective);
-  }
-  return { stops: [...known.values()], missing: missing.length };
-}
-
-function applyLoggedHaul(mission, haul) {
-  const reviewed = mission.log?.reviewed === true || mission.followObjective === false;
-  const log = { id: haul.id, objective: haul.objective, reviewed, needsReview: false };
-  for (const role of CARGO_ROLES) {
-    const key = cargoKey(role);
-    const { stops, missing } = loggedStops(haul, mission, role);
-    const minimum = stops.length + missing;
-    const previous = mission[key];
-    const keepPrevious = reviewed || missing > 0 || !stops.length;
-    const combined = new Map(keepPrevious ? previous.map((stop) => [stop.location, stop]) : []);
-    for (const stop of stops) {
-      const prior = previous.find(({ location }) => location === stop.location);
-      if (reviewed && previous.length >= minimum && !prior) continue;
-      combined.set(stop.location, {
-        ...prior, ...stop,
-        completed: !!(stop.completed || prior?.completed),
-        cargo: prior?.cargoEdited || !stop.cargo.length ? prior?.cargo : stop.cargo,
-      });
-    }
-    mission[key] = [...combined.values()];
-    const unresolved = reviewed ? Math.max(0, minimum - mission[key].length) : missing;
-    if (role === "pickup") {
-      log.unresolvedPickups = unresolved;
-      log.minimumPickups = minimum;
-    } else {
-      log.unresolvedDeliveries = unresolved;
-      log.minimumDeliveries = minimum;
-    }
-    if (unresolved) log.needsReview = true;
-  }
-  mission.log = log;
-}
-
 function describeReplayQueue() {
   const total = state.missions.length;
   const routable = state.missions.filter(canRoute).length;
@@ -799,7 +709,7 @@ async function loadRecentMissions() {
     let availableStops = 128;
     state.missions = hauls.map((haul) => {
       const mission = { id: missionId(), title: haul.title || "Accepted contract", pickups: [], deliveries: [] };
-      applyLoggedHaul(mission, haul);
+      missionSync.applyLoggedHaul(mission, haul);
       for (const stop of [...mission.pickups, ...mission.deliveries]) {
         if (stop.cargo) stop.cargo = stop.cargo.map(({ commodity, amount, unit }) => ({ commodity, amount, unit }));
       }
@@ -818,6 +728,21 @@ async function loadRecentMissions() {
   }
 }
 
+function showLogStatus(message) {
+  const status = $("log-mission-status");
+  if (status.textContent !== message) status.textContent = message;
+  status.hidden = false;
+}
+
+function applyGameLog(log) {
+  if (missionSync.importHauls(state.missions, log, state.dismissedHauls)) {
+    renderMissions();
+    replan();
+  } else {
+    renderSelection();
+  }
+}
+
 async function syncGameLog(refresh = false) {
   if (gameLogRequest && !refresh) return;
   gameLogRequest?.abort();
@@ -829,40 +754,19 @@ async function syncGameLog(refresh = false) {
   gameLogRequest = request;
   try {
     const response = await fetch("/api/logged-hauls", { signal: request.signal });
+    if (response.status === 404) {
+      showLogStatus(pairedView ? "Game.log was not found on your computer, so hauls are not being imported." :
+        "Game.log was not found, so hauls are not being imported. Start Star Citizen once, or set its location under Game telemetry.");
+      return;
+    }
     if (!response.ok) return;
-    const hauls = await response.json();
+    const log = await response.json();
     if (request.signal.aborted) return;
-    loggedHauls = hauls;
-    const logStatus = $("log-mission-status");
-    const statusText = loggedHauls.length ?
+    loggedHauls = log.hauls;
+    showLogStatus(loggedHauls.length ?
       plural(loggedHauls.length, "hauling contract") + " found in Game.log. Import updates automatically." :
-      "Watching Game.log for hauling contracts.";
-    if (logStatus.textContent !== statusText) logStatus.textContent = statusText;
-    logStatus.hidden = false;
-    const queue = state.missions;
-    let changed = false;
-    for (const haul of loggedHauls) {
-      if (dismissedHauls.has(haul.id)) continue;
-      const trackedMatches = queue.filter((mission) => {
-        if (!mission.telemetry || mission.log) return false;
-        const matches = matchingHauls(mission.telemetry.definition, mission.telemetry.title ?? mission.title);
-        return matches.length === 1 && matches[0].id === haul.id;
-      });
-      let mission = queue.find((entry) => entry.log?.id === haul.id) ??
-        (trackedMatches.length === 1 ? trackedMatches[0] : null);
-      if (!mission) {
-        mission = { id: missionId(), title: haul.title || "Game haul", pickups: [], deliveries: [], included: false };
-        queue.push(mission);
-      }
-      const before = JSON.stringify(mission);
-      applyLoggedHaul(mission, haul);
-      changed ||= before !== JSON.stringify(mission);
-    }
-    if (changed) {
-      persist();
-      renderMissions();
-      replan();
-    }
+      "Watching Game.log for hauling contracts.");
+    applyGameLog(log);
   } catch {
     // Telemetry and manual planning remain available without the game log.
   } finally {
@@ -870,59 +774,34 @@ async function syncGameLog(refresh = false) {
   }
 }
 
+function restoreRemovedHauls() {
+  for (const { id } of loggedHauls) state.dismissedHauls.delete(id);
+  state.dismissedContract = null;
+  persist();
+  applyGameLog({ hauls: loggedHauls, ended: [] });
+}
+
+function dismissContract(key) {
+  if (state.dismissedContract === key) return;
+  state.dismissedContract = key;
+  persist();
+}
+
 function syncTrackedMission() {
   if (!snapshot.title && !snapshot.contract_id && !snapshot.objective) {
     currentContract = null;
-    dismissedContract = null;
+    dismissContract(null);
     return;
   }
   const key = JSON.stringify([snapshot.contract_id, snapshot.title, snapshot.giver, snapshot.ends_at]);
   currentContract = key;
-  if (key === dismissedContract) return;
-  dismissedContract = null;
-  const { objective, completed, total } = snapshot;
-  const metadata = { key, objective, completed, total, definition: snapshot.contract_id, title: snapshot.title };
-  const queue = state.missions;
-  const logMatches = matchingHauls(snapshot.contract_id, snapshot.title);
-  let mission = queue.find((item) => item.telemetry?.key === key) ??
-    (logMatches.length === 1 ? queue.find((item) => item.log?.id === logMatches[0].id && !item.telemetry) : null);
-  const previous = mission && JSON.stringify(mission);
-  if (!mission) {
-    mission = {
-      id: missionId(),
-      title: (snapshot.title || "Tracked game mission").slice(0, 100),
-      pickups: [],
-      deliveries: [],
-      included: false,
-      followObjective: true,
-    };
-    queue.push(mission);
-  }
-  mission.telemetry = metadata;
-  const haul = mission.log ? loggedHauls.find(({ id }) => id === mission.log.id) : logMatches.length === 1 ? logMatches[0] : null;
-  const oldStops = JSON.stringify([mission.pickups, mission.deliveries, canRoute(mission)]);
-  if (haul && !dismissedHauls.has(haul.id)) {
-    applyLoggedHaul(mission, haul);
-  } else if (!mission.log && mission.followObjective) {
-    for (const role of CARGO_ROLES) {
-      const stops = mission[cargoKey(role)];
-      const observed = parseCargoLocations(role, objective, snapshot.title);
-      for (const id of observed) {
-        let stop = stops.find(({ location }) => location === id);
-        if (!stop) {
-          stop = { location: id, completed: false };
-          stops.push(stop);
-        }
-        const cargo = cargoAtLocation(role, id, objective);
-        if (!stop.cargoEdited && cargo.length) stop.cargo = cargo;
-      }
-    }
-  }
-  if (previous === JSON.stringify(mission)) return;
-  const routeChanged = oldStops !== JSON.stringify([mission.pickups, mission.deliveries, canRoute(mission)]);
+  if (key === state.dismissedContract) return;
+  dismissContract(null);
+  const change = missionSync.trackContract(state.missions, key, snapshot, loggedHauls, state.dismissedHauls);
+  if (!change) return;
   persist();
   renderMissions();
-  if (!previous || (routeChanged && mission.included !== false)) replan();
+  if (change.replan) replan();
 }
 
 function renderSnapshot() {
@@ -1154,13 +1033,13 @@ function bind() {
     const text = $("contract-text").value;
     let found = false;
     for (const role of CARGO_ROLES) {
-      for (const id of parseCargoLocations(role, text, $("mission-title").value)) {
+      for (const id of missionSync.parseCargoLocations(role, text, $("mission-title").value)) {
         found = true;
         const fields = cargoFields(role);
         const picker = fields.find((field) => field.value === id) ??
           fields.find((field) => !field.value && !field.cargoField.value.trim()) ?? addCargoField(role);
         picker.value = id;
-        const cargo = cargoAtLocation(role, id, text);
+        const cargo = missionSync.cargoAtLocation(role, id, text);
         if (cargo.length && !picker.cargoField.value.trim()) picker.cargoField.value = cargo.map(describeCargo).join("\n");
       }
     }
@@ -1176,6 +1055,7 @@ function bind() {
     replan();
   }
   $("select-missions").addEventListener("click", () => selectMissions(true));
+  $("restore-hauls").addEventListener("click", restoreRemovedHauls);
   $("clear-missions").addEventListener("click", () => selectMissions(false));
   $("mission-form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -1288,7 +1168,10 @@ function bind() {
     dialog.close();
   });
   $("prefill-objective").addEventListener("click", () => {
-    dismissedContract = null;
+    if (!snapshot) return;
+    // Reviewing the tracked contract brings it back if it was removed.
+    state.dismissedContract = null;
+    for (const { id } of matchingHauls(loggedHauls, snapshot.contract_id, snapshot.title)) state.dismissedHauls.delete(id);
     syncTrackedMission();
     const mission = state.missions.find((item) => item.telemetry?.key === currentContract);
     if (!mission) return;
@@ -1305,9 +1188,15 @@ try {
   ships = new Map(shipData.ships.map((ship) => [ship.id, ship]));
   locations = new Map(catalog.locations.map((location) => [location.id, location]));
   cargoLocations = catalog.locations.filter(({ kind }) => kind !== "body");
+  missionSync = createMissionSync({ cargoLocations, newId: missionId });
   fillSelect($("start"), "", catalog.locations);
   fillSelect($("end-location"), "Finish at the last cargo stop");
-  for (const ship of ships.values()) $("cargo-ship").append(new Option(ship.name, ship.id));
+  for (const { manufacturer, options } of shipGroups(ships.values())) {
+    const group = document.createElement("optgroup");
+    group.label = manufacturer;
+    group.append(...options.map(({ id, label }) => new Option(label, id)));
+    $("cargo-ship").append(group);
+  }
   for (const role of CARGO_ROLES) {
     const picker = createLocationPicker($(role), cargoLocations, {
       label: role === "pickup" ? "Pickup location" : "Drop-off location",

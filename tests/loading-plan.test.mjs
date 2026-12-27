@@ -182,3 +182,20 @@ test("action layouts show estimated bay space occupied by other cargo", () => {
     spaces: plan.assignments.get(first.id),
   }]);
 });
+
+test("fits a big box alongside small ones collected first at the same stop", () => {
+  const freelancer = ships.find(({ id }) => id === "freelancer-max");
+  const box = (id, mission, size, count) => ({
+    id, mission, commodity: id, pickup: "mine", delivery: "city", amount: size * count, boxes: [{ size, count }],
+  });
+  const small = box("small", 0, 8, 2);
+  const large = box("large", 1, 32, 1);
+  const visits = [visit(1, "mine", action(0, "pickup", "mine"), action(1, "pickup", "mine")),
+    visit(2, "city", action(0, "delivery", "city"), action(1, "delivery", "city"))];
+  const plan = buildLoadingPlan(freelancer, [small, large], visits);
+  assert.deepEqual(plan.unassigned, []);
+  assert.equal(plan.peak, 48);
+  const first = loadingLayoutForAction(plan, visits[0].actions[0]);
+  assert.deepEqual(first.target.map(({ lot }) => lot.id), ["small", "small"]);
+  assert.deepEqual(first.context, [], "the second pickup is not aboard yet");
+});

@@ -84,6 +84,7 @@
                 <button type="button" id="cargo-scene-reset" class="button" title="Reset the 3D camera">Reset</button>
               </div>
             </div>
+            <p id="cargo-scene-hull" class="cargo-scene-help" hidden>Hull model not available yet; the cargo grids are shown alone.</p>
             <ul id="cargo-scene-resources" class="cargo-scene-resources" aria-label="Select cargo by resource" hidden></ul>
             <div class="cargo-scene-legend" aria-label="Cargo status by outline">
               <span data-kind="load">Load</span><span data-kind="unload">Unload</span><span data-kind="aboard">Aboard</span>
@@ -136,6 +137,7 @@
           <a id="open-recent-missions" class="button" href="/?queue=recent">Test recent missions</a>
           <a id="return-live-missions" class="button" href="/" hidden>Return to live queue</a>
           <button type="button" id="reload-recent-missions" class="button" hidden>Reload last 10</button>
+          <button type="button" id="restore-hauls" class="button" hidden>Restore removed</button>
           <button type="button" id="select-missions" class="button">Select all</button>
           <button type="button" id="clear-missions" class="button">Clear selection</button>
         </div>

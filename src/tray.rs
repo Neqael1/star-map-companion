@@ -37,6 +37,23 @@ pub async fn run(url: String) {
     pending().await
 }
 
+/// Open the companion for the player, or tell them where to find it.
+pub fn open_browser(url: &str) {
+    #[cfg(any(target_os = "linux", windows))]
+    desktop::open_browser(url);
+    #[cfg(not(any(target_os = "linux", windows)))]
+    println!("Open {url} in your browser.");
+}
+
+/// Show a startup error where there may be no console to print it to. Windows
+/// only; elsewhere the error returned from `main` is enough.
+pub fn show_error(message: &str) {
+    #[cfg(windows)]
+    desktop::show_error(message);
+    #[cfg(not(windows))]
+    let _ = message;
+}
+
 #[cfg(any(target_os = "linux", windows))]
 mod desktop {
     use std::{error::Error, io::Cursor};
@@ -48,6 +65,26 @@ mod desktop {
     pub fn open_browser(url: &str) {
         if let Err(error) = open::that_detached(url) {
             eprintln!("Could not open the browser: {error}. Open {url} manually.");
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn show_error(message: &str) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+        };
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let text = wide(message);
+        let caption = wide("Star Map Companion");
+        // SAFETY: both strings are NUL-terminated UTF-16 that outlives the
+        // call, and a null owner window is allowed.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+            );
         }
     }
 

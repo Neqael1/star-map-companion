@@ -111,8 +111,10 @@ function createGrid({ bay, grids, width, length, target, context, layer, purpose
 
   const board = document.createElement("div");
   board.className = "bay-grid-board";
-  board.style.gridTemplateColumns = `auto repeat(${width}, var(--bay-cell))`;
-  board.style.gridTemplateRows = `auto repeat(${length}, var(--bay-cell))`;
+  // Shrink wide boards to fit their container; below 16px the layer scrolls instead.
+  board.style.setProperty("--cell", `clamp(16px, calc((100cqw - 20px) / ${width}), var(--bay-cell))`);
+  board.style.gridTemplateColumns = `auto repeat(${width}, var(--cell))`;
+  board.style.gridTemplateRows = `auto repeat(${length}, var(--cell))`;
   board.setAttribute("role", "group");
   board.setAttribute("aria-label", `${width} columns by ${length} rows, top view`);
 

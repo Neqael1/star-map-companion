@@ -27,6 +27,13 @@ pub struct Marker {
     pub objective: Option<String>,
 }
 
+/// A contract the game has closed, with its `CompletionType` such as Complete, Abandon, or Fail.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EndedMission {
+    pub id: String,
+    pub outcome: String,
+}
+
 #[derive(Default)]
 struct MissionBuilder {
     definition: String,
@@ -42,12 +49,26 @@ struct MissionBuilder {
     delivery_objective_ids: Vec<String>,
 }
 
-pub fn read_hauling() -> Result<Vec<LoggedMission>, String> {
+/// Read the open hauling contracts, and every contract that has ended, from the Game.log tail.
+pub fn read_hauling() -> Result<(Vec<LoggedMission>, Vec<EndedMission>), String> {
     let contents = read_log_tail()?;
-    Ok(parse_lines_with(
-        String::from_utf8_lossy(&contents).lines(),
-        false,
+    let text = String::from_utf8_lossy(&contents);
+    Ok((
+        parse_lines_with(text.lines(), false),
+        ended_missions(text.lines()),
     ))
+}
+
+fn ended_missions<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<EndedMission> {
+    lines
+        .filter(|line| line.contains("<EndMission>"))
+        .filter_map(|line| {
+            Some(EndedMission {
+                id: field(line, "MissionId")?,
+                outcome: field(line, "CompletionType").unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
 /// Read the most recently accepted missions still represented in the retained Game.log tail.
@@ -106,9 +127,7 @@ pub(crate) fn default_log_path() -> Result<PathBuf, String> {
         let program_files = env::var_os("ProgramFiles").ok_or_else(|| {
             "Enter your Star Citizen installation path to find Game.log.".to_owned()
         })?;
-        return Ok(
-            PathBuf::from(program_files).join("Roberts Space Industries/StarCitizen/LIVE/Game.log")
-        );
+        Ok(PathBuf::from(program_files).join("Roberts Space Industries/StarCitizen/LIVE/Game.log"))
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -171,15 +190,7 @@ fn parse_lines_with<'a>(
                 }
             }
         }
-        let is_completion_event = line.contains("ObjectiveCompleted")
-            || line.contains("ObjectiveComplete")
-            || (line.contains("ObjectiveUpserted") && explicitly_completed(line));
-        if is_completion_event
-            && let Some(id) = field(line, "missionId").or_else(|| field(line, "MissionId"))
-            && let Some(objective_id) =
-                field(line, "objectiveId").or_else(|| field(line, "ObjectiveId"))
-            && !objective_id.is_empty()
-        {
+        if let Some((id, objective_id)) = completed_objective(line) {
             missions
                 .entry(id)
                 .or_default()
@@ -299,7 +310,11 @@ fn notification_title(line: &str, prefix: &str) -> Option<String> {
     let start = message.find(prefix)? + prefix.len();
     let message = message.get(start..)?;
     let end = message.find('"')?;
-    let title = message[..end].split("<EM4>").next()?.trim();
+    // Notifications end with a colon before the closing quote.
+    let title = message[..end]
+        .split("<EM4>")
+        .next()?
+        .trim_matches([':', ' ']);
     (!title.is_empty()).then(|| title.to_owned())
 }
 
@@ -324,16 +339,24 @@ fn position(value: &str) -> Option<[f64; 3]> {
     ])
 }
 
-fn explicitly_completed(line: &str) -> bool {
-    ["completed", "isCompleted", "isComplete"]
-        .iter()
-        .filter_map(|name| field(line, name))
-        .any(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+/// Read the mission and objective from a completion push message, which the game writes as
+/// `mission_id <id> - objective_id <id> - state MISSION_OBJECTIVE_STATE_COMPLETED`.
+fn completed_objective(line: &str) -> Option<(String, String)> {
+    if !line.contains("<ObjectiveUpserted>") && !line.contains("<ObjectiveComplete>") {
+        return None;
+    }
+    let value = |name: &str| {
+        let (_, rest) = line.split_once(name)?;
+        rest.split_whitespace().next().map(str::to_owned)
+    };
+    let mission = value(" mission_id ")?;
+    let objective = value(" objective_id ")?;
+    (value(" state ")? == "MISSION_OBJECTIVE_STATE_COMPLETED").then_some((mission, objective))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{last_accepted, parse_lines, parse_lines_with};
+    use super::{ended_missions, last_accepted, parse_lines, parse_lines_with};
 
     #[test]
     fn collects_multiple_unique_pickups_and_delivery_and_ignores_duplicate_marker() {
@@ -371,7 +394,7 @@ mod tests {
             r#"<SHUDEvent_OnNotification> Added notification "Contract Accepted: First Haul" [10] to queue. MissionId: [run-1], ObjectiveId: []"#,
             r#"<UpdateNotificationItem> Updated "Contract Accepted: First Haul""#,
             r#"<CLocalMissionPhaseMarker::CreateMarker> missionId [run-1], contract [HaulCargo], objectiveId [pickup_run-1_0], position [x: 1, y: 2, z: 3]"#,
-            r#"<ObjectiveCompleted> missionId [run-1], objectiveId [pickup_run-1_0]"#,
+            r#"<ObjectiveUpserted> Received ObjectiveUpserted push message for: mission_id run-1 - objective_id pickup_run-1_0 - state MISSION_OBJECTIVE_STATE_COMPLETED - created 0 - flags=ShowInLog|"#,
             r#"<EndMission> MissionId[run-1] CompletionType[Complete]"#,
             r#"<SHUDEvent_OnNotification> Added notification "Contract Accepted: Second Haul" [10] to queue. MissionId: [[run-2]], ObjectiveId: []"#,
         ];
@@ -435,10 +458,10 @@ mod tests {
     fn associates_named_objectives_and_completion_by_exact_mission_objective_id() {
         let lines = [
             r#"<SHUDEvent_OnNotification> Added notification "New Objective: Pick up cargo at A" [10] MissionId: [[run-1]], ObjectiveId: [[pickup_run-1_0]]"#,
-            r#"<SHUDEvent_OnNotification> Added notification "New Objective: Deliver cargo to B" [10] MissionId: [[run-1]], ObjectiveId: [[dropoff_run-1_0]]"#,
+            r#"<SHUDEvent_OnNotification> Added notification "New Objective: Deliver cargo to B: " [10] MissionId: [[run-1]], ObjectiveId: [[dropoff_run-1_0]]"#,
             r#"<CLocalMissionPhaseMarker::CreateMarker> missionId [run-1], contract [HaulCargo], objectiveId [pickup_run-1_0], position [x: 1, y: 2, z: 3]"#,
             r#"<CLocalMissionPhaseMarker::CreateMarker> missionId [run-1], contract [HaulCargo], objectiveId [dropoff_run-1_0], position [x: 4, y: 5, z: 6]"#,
-            r#"<ObjectiveCompleted> missionId [run-1], objectiveId [pickup_run-1_0]"#,
+            r#"<ObjectiveUpserted> Received ObjectiveUpserted push message for: mission_id run-1 - objective_id pickup_run-1_0 - state MISSION_OBJECTIVE_STATE_COMPLETED - created 0 - flags=ShowInLog|"#,
         ];
         let missions = parse_lines(lines.into_iter());
         assert_eq!(
@@ -452,5 +475,41 @@ mod tests {
         assert!(missions[0].pickups[0].completed);
         assert!(!missions[0].deliveries[0].completed);
         assert_eq!(missions[0].objective.as_deref(), Some("Deliver cargo to B"));
+    }
+
+    #[test]
+    fn only_completed_push_messages_complete_an_objective() {
+        let marker = r#"<CLocalMissionPhaseMarker::CreateMarker> Creating objective marker: missionId [run-1], generator name [RedWind_Hauling], contract [HaulCargo], contractDefinitionId[d-1], objectiveId [dropoff_run-1_0], position [x: 1, y: 2, z: 3]"#;
+        let completed = |event: &str, state: &str| {
+            let update = format!(
+                "<2026-12-23T09:47:02.462Z> [Notice] <{event}> Received {event} push message for: mission_id run-1 - objective_id dropoff_run-1_0 - state MISSION_OBJECTIVE_STATE_{state} - created 0 - flags=ShowInLog| [Team_GameServices][Missions]"
+            );
+            parse_lines([marker, update.as_str()].into_iter())[0].deliveries[0].completed
+        };
+        assert!(completed("ObjectiveUpserted", "COMPLETED"));
+        assert!(completed("ObjectiveComplete", "COMPLETED"));
+        assert!(!completed("ObjectiveUpserted", "INPROGRESS"));
+        assert!(!completed("ObjectiveUpserted", "FAILED"));
+        assert!(!completed("ObjectiveComplete", "WITHDRAWN"));
+    }
+
+    #[test]
+    fn reports_how_each_contract_ended() {
+        let lines = [
+            r#"<CLocalMissionPhaseMarker::CreateMarker> missionId [open], contract [HaulCargo], objectiveId [pickup_open_0], position [x: 1, y: 2, z: 3]"#,
+            r#"<EndMission> Ending mission for player. MissionId[done] Player[Pilot] PlayerId[1] CompletionType[Complete] Reason[Mission Ended]"#,
+            r#"<EndMission> Ending mission for player. MissionId[left] Player[Pilot] PlayerId[1] CompletionType[Abandon] Reason[Player left]"#,
+        ];
+        let ended: Vec<_> = ended_missions(lines.into_iter())
+            .into_iter()
+            .map(|mission| (mission.id, mission.outcome))
+            .collect();
+        assert_eq!(
+            ended,
+            [
+                ("done".into(), "Complete".into()),
+                ("left".into(), "Abandon".into())
+            ]
+        );
     }
 }

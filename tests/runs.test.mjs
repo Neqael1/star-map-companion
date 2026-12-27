@@ -4,7 +4,7 @@ import test from "node:test";
 import { cargoLots } from "../web/mission-cargo.js";
 import { buildLoadingPlan } from "../web/loading-plan.js";
 import {
-  activeRun, assignRuns, clearRuns, followContract, joinParts, routeLoads, runSummary, splitMission, verifyRuns,
+  activeRun, assignRuns, clearRuns, followContract, joinParts, routeLoads, runGroups, runSummary, splitMission, verifyRuns,
 } from "../web/runs.js";
 
 const { ships } = JSON.parse(readFileSync(new URL("../data/cargo-ships.json", import.meta.url), "utf8"));
@@ -249,4 +249,20 @@ test("random splits keep every box and each trip fits; joining gives the mission
     assert.equal(joinParts(parts, { r: mission }, "r").reason, null);
   }
   assert.ok(splitCount > 30, "only " + splitCount + " splits");
+});
+
+test("every mission is listed, ticked or not, whatever run it is in", () => {
+  const done = (mission) => ({ ...mission, pickups: [stop("mine", { completed: true })], deliveries: [stop("hub", { completed: true })] });
+  const missions = [haul({ id: "a", run: 1 }), haul({ id: "b", run: 2, included: false }), haul({ id: "c", run: 3 }), haul({ id: "new" })];
+  const groups = runGroups(missions);
+  assert.deepEqual(groups.map(({ run, indices }) => [run, indices]), [[1, [0, 3]], [2, [1]], [3, [2]]]);
+  assert.equal(groups[1].summary, null);
+  const finished = [...missions.slice(0, 3).map(done), haul({ id: "new" })];
+  assert.deepEqual(runGroups(finished).map(({ run, indices }) => [run, indices]), [[1, [0]], [2, [1]], [3, [2]], [null, [3]]]);
+});
+
+test("joining the trips of a paid contract remembers that it was recorded", () => {
+  const mission = haul({ id: "m1", pickups: [stop("mine", { cargo: [scu("Potassium", 300)] })], deliveries: [stop("hub", { cargo: [scu("Potassium", 300)] })] });
+  const { parts } = splitMission(mission, null, 192, ids());
+  assert.equal(joinParts(parts.map((part) => ({ ...part, paid: true })), { m1: mission }, "m1").missions[0].paid, true);
 });

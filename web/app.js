@@ -5,7 +5,7 @@ import { CARGO_ROLES, canRoute, cargoKey, createMissionSync, hasStops, matchingH
 import { cargoWaypoints } from "/cargo-route.js";
 import { cargoForStop, cargoLots } from "/mission-cargo.js";
 import { buildLoadingPlan, loadingForAction, loadingLayoutForAction, pinOptions } from "/loading-plan.js";
-import { activeRun, assignRuns, clearRuns, followContract, joinParts, routeLoads, runSummary, splitMission, verifyRuns } from "/runs.js";
+import { activeRun, assignRuns, clearRuns, followContract, joinParts, routeLoads, runGroups, splitMission, verifyRuns } from "/runs.js";
 import { earningId, formatAmount, parseAmount, recordCompleted, removeEntry, setAmount, summarize } from "/earnings.js";
 import { followShip } from "/flown-ship.js";
 import { createCrateEditor, describeBoxes } from "/crate-editor.js";
@@ -312,11 +312,15 @@ function included(mission) {
   return canRoute(mission) && mission.included !== false;
 }
 
-/** The missions to fly now: those ticked, and of the current run when they are split into runs. */
+/**
+ * The missions to fly now: those ticked, and of the current run when they are split into runs.
+ * A later mission joins once its cargo is aboard, since that takes space and can be delivered.
+ */
 function onRoute() {
   const run = activeRun(state.missions);
-  return state.missions.map((mission) =>
-    included(mission) && (run === null || mission.run == null || mission.run === run) ? mission : null);
+  const collected = (mission) => mission.pickups.some(({ completed }) => completed) && !stopsDone(mission);
+  return state.missions.map((mission) => included(mission) &&
+    (run === null || mission.run == null || mission.run === run || collected(mission)) ? mission : null);
 }
 
 /** What a route request says about missions: their stops, and the cargo moved at each when a ship is chosen. */
@@ -531,10 +535,14 @@ function recordContracts(ended) {
   for (const { id, outcome, at, earned } of ended) {
     if (outcome.toLowerCase() !== "complete") continue;
     const trips = state.missions.filter((mission) => mission.log?.id === id || mission.contract === id);
-    if (!trips.length) continue;
     const entry = state.earnings.find((entry) => entry.id === id);
-    const settled = !entry || entry.source === "entered" || earned == null || entry.amount === earned;
-    if (trips.some(({ paid }) => paid) && settled) continue;
+    const better = entry && entry.source !== "entered" && earned != null && entry.amount !== earned;
+    if (!trips.length) {
+      // The mission was removed before its pay was known.
+      if (better) state.earnings = recordCompleted(state.earnings, { title: entry.title, log: { id } }, { at: entry.at, earned });
+      continue;
+    }
+    if (trips.some(({ paid }) => paid) && !better) continue;
     state.earnings = recordCompleted(state.earnings, trips[0], { at: at ?? Date.now(), earned: earned ?? null });
     for (const mission of trips) mission.paid = true;
   }
@@ -634,22 +642,27 @@ function missionResources(mission) {
 const editBoxes = createCrateEditor({
   locationName: name,
   resources: missionResources,
-  recommend(mission, location, entry) {
+  recommend({ id }, location, entry) {
+    const index = state.missions.findIndex((mission) => mission.id === id);
+    if (index < 0) return "This mission was removed.";
+    const mission = state.missions[index];
     const ship = ships.get(state.ship);
     if (!ship) return "Choose your ship in Cargo to get a bay.";
     if (!included(mission)) return "Tick this mission to get a bay.";
     if (!state.plan || loadPreview?.ship !== ship.id) return "Waiting for the flight plan.";
     const destination = entry.delivery || (mission.deliveries.length === 1 ? mission.deliveries[0].location : null);
     const lot = loadPreview.lots.find((candidate) => candidate.boxes?.length &&
-      candidate.mission === state.missions.indexOf(mission) && candidate.pickup === location &&
+      candidate.mission === index && candidate.pickup === location &&
       candidate.commodity.toLocaleLowerCase() === entry.commodity.toLocaleLowerCase() && candidate.delivery === destination);
     const spaces = lot && loadPreview.loading.assignments.get(lot.id);
     if (spaces?.length) return spaces.map((space) => describeBay(ship, space)).join(", ");
     const failure = lot && loadPreview.loading.unassigned.find((problem) => problem.lot.id === lot.id);
     return failure?.reason ?? (failure ? "Needs " + failure.shortfall + " SCU more free space." : "No bay needed yet.");
   },
-  save(mission, location, boxes) {
-    const pickup = state.missions.includes(mission) && mission.pickups.find((stop) => stop.location === location);
+  save({ id }, location, boxes) {
+    // A change on another device replaces the mission objects, so find it again.
+    const mission = state.missions.find((mission) => mission.id === id);
+    const pickup = mission?.pickups.find((stop) => stop.location === location);
     if (!pickup) return false;
     pickup.boxes = boxes;
     persist();
@@ -915,9 +928,9 @@ function renderRoute() {
   const onward = nextNavigation(following);
   const isJump = navigation?.kind === "jump";
   const isApproach = navigation?.kind === "approach";
-  const runs = runSummary(state.missions);
-  const run = runs.findIndex(({ active }) => active);
-  $("route-title").textContent = runs.length > 1 && run >= 0 ? "Run " + (run + 1) + " of " + runs.length : "Flight plan";
+  const run = activeRun(state.missions);
+  const last = Math.max(0, ...state.missions.map(({ run }) => run ?? 0));
+  $("route-title").textContent = run && last > 1 ? "Run " + run + " of " + last : "Flight plan";
   renderRunBanner(loading);
   $("route-count").textContent = visits.length ? plural(visits.length, "stop") : "";
   $("route-cost").textContent = visits.length ? [
@@ -998,9 +1011,17 @@ function removeMission(mission) {
   const index = state.missions.indexOf(mission);
   if (index < 0) return;
   const { dismissedContract } = state;
-  const tracked = mission.telemetry?.key;
+  // Removing the last trip of a divided contract removes the contract.
+  const whole = mission.part?.of;
+  const original = whole && !state.missions.some((other) => other !== mission && other.part?.of === whole) ?
+    state.splits[whole] : null;
+  if (original) {
+    const { [whole]: dropped, ...splits } = state.splits;
+    state.splits = splits;
+  }
+  const tracked = (original ?? mission).telemetry?.key;
   if (tracked && (currentContract === undefined || tracked === currentContract)) state.dismissedContract = tracked;
-  const logged = mission.log?.id && !mission.log.ended ? mission.log.id : null;
+  const logged = !mission.log?.ended && (original ?? mission).log?.id || null;
   if (logged) state.dismissedHauls.add(logged);
   state.missions.splice(index, 1);
   renderMissions();
@@ -1010,7 +1031,10 @@ function removeMission(mission) {
     if (state.dismissedContract === tracked) state.dismissedContract = dismissedContract;
     // The game log may already have brought it back.
     const returned = state.missions.some((other) => other.id === mission.id || (logged && other.log?.id === logged));
-    if (!returned) state.missions.splice(Math.min(index, state.missions.length), 0, mission);
+    if (!returned) {
+      state.missions.splice(Math.min(index, state.missions.length), 0, mission);
+      if (original) state.splits = { ...state.splits, [whole]: original };
+    }
     renderMissions();
     replan();
   });
@@ -1018,14 +1042,13 @@ function removeMission(mission) {
 
 /** The missions under a heading for each run, or as one list when there are no runs. */
 function byRun(rows) {
-  const runs = runSummary(state.missions);
-  if (runs.length < 2) return rows;
-  const active = activeRun(state.missions);
-  return runs.flatMap(({ run, count, finished, scu, active: now }) => {
+  if (!state.missions.some(({ run }) => run > 1)) return rows;
+  return runGroups(state.missions).flatMap(({ run, indices, summary }) => {
     const title = element("li", "", "run-title");
-    const state_ = finished === count ? "Finished" : [now && "Flying now", plural(count, "mission"), scu && scu + " SCU"].filter(Boolean).join(", ");
-    title.append(element("h3", "Run " + run), element("span", state_));
-    return [title, ...rows.filter((row, index) => (state.missions[index].run ?? active) === run)];
+    const progress = !run ? "" : !summary ? "Nothing ticked" : summary.finished === summary.count ? "Finished" :
+      [summary.active && "Flying now", plural(summary.count, "mission"), summary.scu && summary.scu + " SCU"].filter(Boolean).join(", ");
+    title.append(element("h3", run ? "Run " + run : "Not in a run"), element("span", progress));
+    return [title, ...indices.map((index) => rows[index])];
   });
 }
 
@@ -1475,7 +1498,8 @@ function useFlownShip(vehicle) {
   if (replayView || !ships) return;
   const result = followShip({
     ships: [...ships.values()], vehicle, chosen: state.ship, boarded: state.boarded, enabled: state.autoShip,
-    cargoAboard: cargoLots(state.missions).lots.some(({ aboard }) => aboard),
+    cargoAboard: cargoLots(state.missions.map((mission) => mission.log?.ended ? null : mission)).lots
+      .some(({ aboard }) => aboard),
   });
   if (!result) return;
   state.boarded = result.boarded;
@@ -1492,6 +1516,7 @@ function useFlownShip(vehicle) {
 }
 
 let movingLot = null;
+let movingShip = null;
 
 function moveButton(lot, text) {
   const node = button(text, () => openMove(lot.id), "quiet");
@@ -1508,6 +1533,7 @@ function openMove(lotId) {
   const pins = state.pins[ship.id] ?? {};
   const spaces = loading.assignments.get(lot.id) ?? [];
   movingLot = lot.id;
+  movingShip = ship.id;
   const cargo = (lot.boxes?.length ? describeBoxes(lot.boxes) : lot.amount + " SCU") + " " + lot.commodity;
   $("move-subtitle").textContent = cargo + ", " + state.missions[lot.mission].title;
   $("move-legend").textContent = lot.aboard ? "Which bay is it in?" : "Which bay should it go in?";
@@ -1578,20 +1604,35 @@ function chosenPin(lot) {
   return { pin: [...bays.values()] };
 }
 
-/** Pin a lot to bays, or unpin it with null. Returns why that can't be done, if it can't. */
-function pinLot(lotId, pin) {
+/**
+ * Pin a lot to bays, or unpin it with null so that the planner chooses again. `places` puts all cargo
+ * aboard back where it was, to undo a move. Returns why it can't be done, if it can't.
+ */
+function pinLot(lotId, pin, places) {
+  if (!state.plan || !loadPreview) return "The route is being worked out. Try again in a moment.";
   const ship = state.ship;
   const before = state.pins[ship] ?? {};
+  const placed = state.placements[ship] ?? {};
+  const seen = new Map(stowed.get(ship));
   const troubles = ({ ignoredPins, unassigned }) => new Map([
     ...ignoredPins, ...unassigned.filter(({ pinned }) => pinned),
   ].map(({ lot, reason }) => [lot.id, reason]));
   const known = troubles(loadPreview.loading);
   const { [lotId]: removed, ...others } = before;
   state.pins = { ...state.pins, [ship]: pin ? { ...others, [lotId]: pin } : others };
+  if (places) state.placements[ship] = places;
+  else if (!pin) {
+    const { [lotId]: left, ...kept } = placed;
+    state.placements[ship] = kept;
+    stowed.get(ship)?.delete(lotId);
+    loadPreview = null;
+  }
   renderRoute();
   const found = [...troubles(loadPreview.loading)].find(([id]) => id === lotId || !known.has(id));
   if (pin && found) {
     state.pins = { ...state.pins, [ship]: before };
+    state.placements[ship] = placed;
+    stowed.set(ship, seen);
     renderRoute();
     return found[1] || "That cargo doesn't fit there.";
   }
@@ -1604,14 +1645,16 @@ function bindMoves() {
   const finish = (lotId, message, pin) => {
     const ship = state.ship;
     const before = state.pins[ship]?.[lotId] ?? null;
-    const problem = pinLot(lotId, pin);
+    const places = state.placements[ship] ?? {};
+    const problem = ship === movingShip ? pinLot(lotId, pin) :
+      "The ship changed, so these are no longer its bays. Close this and choose the cargo again.";
     if (problem) {
       $("move-feedback").textContent = problem;
       return;
     }
     dialog.close();
     toast(message, () => {
-      if (state.ship === ship && loadPreview?.ship === ship) pinLot(lotId, before);
+      if (state.ship === ship && loadPreview?.ship === ship) pinLot(lotId, before, places);
     });
   };
   $("close-move").addEventListener("click", () => dialog.close());
@@ -1629,7 +1672,8 @@ function bindMoves() {
       return;
     }
     const { pin, reason } = chosenPin(lot);
-    if (reason) $("move-feedback").textContent = reason;
+    if (movingShip !== state.ship) finish(lot.id, "", null);
+    else if (reason) $("move-feedback").textContent = reason;
     else finish(lot.id, lot.commodity + (lot.aboard ? " moved" : " will go") + " to " +
       nameList(pin.map(({ bay }) => ships.get(state.ship).bays.find(({ id }) => id === bay).name)), pin);
   });
@@ -1783,6 +1827,8 @@ function joinTrips(id) {
     return;
   }
   ({ missions: state.missions, splits: state.splits } = joined);
+  // One remaining run is simply the route.
+  if (new Set(state.missions.map(({ run }) => run).filter(Boolean)).size < 2) state.missions = clearRuns(state.missions);
   renderMissions();
   replan();
   toast(state.missions.find((mission) => mission.id === id).title + " is one mission again");
@@ -1868,7 +1914,8 @@ function renderEarnings() {
       amount.value = formatAmount(value);
       state.earnings = setAmount(state.earnings, entry.id, value);
       persist();
-      renderEarnings();
+      // Let the focus reach the next field first.
+      setTimeout(renderEarnings);
     });
     amount.addEventListener("blur", () => setTimeout(renderEarnings));
     row.append(detail, amount, iconButton("trash", "Remove " + entry.title + " from earnings", () => {

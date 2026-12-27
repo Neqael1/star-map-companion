@@ -80,7 +80,7 @@ The **Cargo** view shows the selected ship as a translucent 3D hologram around t
 
 ## Split missions into runs
 
-When the cargo on a route doesn't fit the ship, the flight plan offers **Split into runs**. It is also in the menu beside **Add mission**. A run is one load of the ship: collect everything, deliver it, and start the next run. The preview shows what goes in each run before anything changes. A contract that is too big for one load is divided into trips of whole boxes, and **Join trips** puts it back together.
+When the cargo on a route doesn't fit the ship, the flight plan offers **Split into runs**. It is also in the menu beside **Add mission**. A run is one load of the ship: collect everything, deliver it, and start the next run. The preview shows what goes in each run before anything changes. A contract that is too big for one load is divided into trips of whole boxes, and **Join trips** puts it back together. The game only reports progress for the whole contract, so mark the stops of each trip complete yourself; when the contract ends in game, all its trips close.
 
 The flight plan shows one run at a time and moves on when it is finished. **Fly everything in one run** in the same menu plans all missions as a single route again.
 

@@ -232,6 +232,7 @@ export function joinParts(missions, splits, id) {
     if (new Set(ended).size > 1) return refuse("Only some trips of this contract have ended.");
     joined.log = { ...joined.log, ended: ended[0], needsReview: false };
   }
+  if (parts.some(({ paid }) => paid)) joined.paid = true;
   joined.included = parts.some((part) => part.included !== false);
   if (parts.every((part) => part.run === parts[0].run) && parts[0].run) joined.run = parts[0].run;
   else delete joined.run;
@@ -287,6 +288,24 @@ export function runSummary(missions) {
     else row.scu += total(cargoLots([mission]).lots);
   }
   return [...rows.values()].sort((a, b) => a.run - b.run);
+}
+
+/**
+ * Every mission under the run it is listed with: [{run, indices, summary}], in order. Unlike
+ * runSummary, nothing is left out: `summary` is null for a run with nothing ticked, and `run` is
+ * null for missions added after all runs were finished.
+ */
+export function runGroups(missions) {
+  const active = activeRun(missions);
+  const summaries = new Map(runSummary(missions).map((summary) => [summary.run, summary]));
+  const groups = new Map();
+  for (const [index, mission] of missions.entries()) {
+    const run = mission.run ?? active;
+    if (!groups.has(run)) groups.set(run, []);
+    groups.get(run).push(index);
+  }
+  return [...groups].sort(([a], [b]) => (a ?? Infinity) - (b ?? Infinity))
+    .map(([run, indices]) => ({ run, indices, summary: summaries.get(run) ?? null }));
 }
 
 /**

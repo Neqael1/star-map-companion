@@ -92,3 +92,16 @@ test("packs 640 small crates into a full Railen without rejecting long synthesiz
   assert.equal(validatePlacements(railen, crates, packed.placements).valid, true);
   assert.ok(elapsedMs < 2_000, `packing and validation took ${elapsedMs.toFixed(0)}ms`);
 });
+
+test("applies the smallest and largest container a single grid accepts", () => {
+  const bays = [bay("bay-1", [
+    { ...grid(4, 4, 6), min_container_scu: 8, max_container_scu: 8 },
+    { ...grid(4, 2, 4), max_container_scu: 2 },
+  ])];
+  const packed = packCrates(bays, [crate("large", 16), crate("exact", 8), crate("small", 2)]);
+  assert.deepEqual(packed.placements.map(({ crateId, gridIndex }) => [crateId, gridIndex]), [["exact", 0], ["small", 1]]);
+  assert.deepEqual(packed.unplaced, [{ crateId: "large", reason: "no-fitting-grid" }]);
+
+  const misplaced = packed.placements.map((placement) => ({ ...placement, gridIndex: 0 }));
+  assert.equal(validatePlacements(bays, [crate("exact", 8), crate("small", 2)], misplaced).valid, false);
+});

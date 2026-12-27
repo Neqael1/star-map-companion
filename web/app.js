@@ -6,7 +6,7 @@ import { cargoWaypoints } from "/cargo-route.js";
 import { cargoForStop, cargoLots } from "/mission-cargo.js";
 import { buildLoadingPlan, loadingForAction, loadingLayoutForAction } from "/loading-plan.js";
 import { createCrateEditor, describeBoxes } from "/crate-editor.js";
-import { createCargoDiagram } from "/cargo-diagram.js";
+import { containerLimit, createCargoDiagram, shipGroups } from "/cargo-diagram.js";
 import { createCargoScenePanel } from "/cargo-scene-panel.js";
 import { resolveGameLocation } from "/game-location.js";
 import { createLocationPicker } from "/location-picker.js";
@@ -430,7 +430,8 @@ function renderLoading(visits) {
         state.missions[lot.mission].title + (lot.delivery ? " → " + name(lot.delivery) : "")));
     }
     card.append(element("h3", bay.name), element("p", used + " / " + bay.capacity + " SCU aboard"), meter);
-    if (bay.max_container_scu) card.append(element("p", "Max container " + bay.max_container_scu + " SCU"));
+    const limit = containerLimit(bay);
+    if (limit) card.append(element("p", limit));
     if (loads.length) card.append(contents);
     const layout = button("View bay", () => {
       diagramRequest = { purpose: "aboard" };
@@ -1190,7 +1191,12 @@ try {
   missionSync = createMissionSync({ cargoLocations, newId: missionId });
   fillSelect($("start"), "", catalog.locations);
   fillSelect($("end-location"), "Finish at the last cargo stop");
-  for (const ship of ships.values()) $("cargo-ship").append(new Option(ship.name, ship.id));
+  for (const { manufacturer, options } of shipGroups(ships.values())) {
+    const group = document.createElement("optgroup");
+    group.label = manufacturer;
+    group.append(...options.map(({ id, label }) => new Option(label, id)));
+    $("cargo-ship").append(group);
+  }
   for (const role of CARGO_ROLES) {
     const picker = createLocationPicker($(role), cargoLocations, {
       label: role === "pickup" ? "Pickup location" : "Drop-off location",

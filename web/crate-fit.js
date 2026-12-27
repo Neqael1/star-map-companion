@@ -28,6 +28,9 @@ function dimensions(grid) {
   return { width: grid.width, height: grid.height, length: grid.length, cells };
 }
 
+const limit = (value, fallback) => Number.isSafeInteger(value) ? value : fallback;
+const sizeAllowed = (crate, slot) => crate.scu >= slot.minContainerScu && crate.scu <= slot.maxContainerScu;
+
 function normalizedBays(shipOrBays) {
   const bays = Array.isArray(shipOrBays) ? shipOrBays : shipOrBays?.bays;
   if (!Array.isArray(bays)) return [];
@@ -37,7 +40,8 @@ function normalizedBays(shipOrBays) {
       const dims = dimensions(grid);
       if (!dims) return [];
       return [{ bayId: String(bay.id ?? bayOrder), bayOrder, gridIndex, grid, dims,
-        maxContainerScu: Number.isSafeInteger(bay.max_container_scu) ? bay.max_container_scu : Infinity }];
+        maxContainerScu: Math.min(limit(bay.max_container_scu, Infinity), limit(grid.max_container_scu, Infinity)),
+        minContainerScu: limit(grid.min_container_scu, 0) }];
     });
   }).slice(0, MAX_GRIDS);
 }
@@ -121,7 +125,7 @@ function occupy(occupancy, slot, placement) {
 
 function placementValid(crate, placement, slot) {
   const size = crateSize(crate);
-  if (!size || !slot || crate.scu > slot.maxContainerScu || typeof placement.rotated !== "boolean") return false;
+  if (!size || !slot || !sizeAllowed(crate, slot) || typeof placement.rotated !== "boolean") return false;
   if (!fitsAt(slot.dims, size, placement.position, placement.rotated)) return false;
   const expected = placementFor(crate, slot, placement.position, placement.rotated).dimensions;
   return placement.dimensions?.width === expected.width &&
@@ -176,7 +180,7 @@ export function packCrates(shipOrOrderedBays, crates, previousPlacements = []) {
     const size = crateSize(crate);
     let result = null;
     for (const slot of slots) {
-      if (crate.scu > slot.maxContainerScu) continue;
+      if (!sizeAllowed(crate, slot)) continue;
       const rotations = size.width === size.length ? [false] : [false, true];
       for (const rotated of rotations) {
         const width = rotated ? size.length : size.width;

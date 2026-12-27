@@ -157,13 +157,15 @@ export function createCargoScenePanel({ missionName, locationName }) {
   let signature = "";
 
   function updateBayFocus() {
-    const bay = frame.byBay.get(baySelect.value);
+    const selected = frame.byBay.get(baySelect.value);
+    // A single bay needs no selection to offer its stack levels.
+    const bay = selected ?? (frame.byBay.size === 1 ? [...frame.byBay.values()][0] : undefined);
     const levels = new Set(bay?.grids.flatMap(({ offset, height }) =>
       Array.from({ length: height }, (_, index) => (offset?.y ?? 0) + index)));
     $("cargo-scene-level-field").hidden = levels.size < 2;
     levelSelect.replaceChildren(new Option("All levels", ""), ...[...levels].sort((a, b) => a - b)
       .map((level) => new Option("Level " + (level + 1), level)));
-    controls.setFocusedGrids(bay ? frame.grids.filter((grid) => grid.bay === bay.id) : []);
+    controls.setFocusedGrids(selected ? frame.grids.filter((grid) => grid.bay === selected.id) : []);
   }
 
   function renderResources(boxes) {
@@ -236,7 +238,7 @@ export function createCargoScenePanel({ missionName, locationName }) {
     }
 
     const notes = [];
-    if (bayId && !boxes.length) notes.push(level === null ? "No positioned boxes in this bay." : "No positioned boxes at this level.");
+    if ((bayId || level !== null) && !boxes.length) notes.push(level === null ? "No positioned boxes in this bay." : "No positioned boxes at this level.");
     if (stage && !stage.load.length && !stage.unload.length && !stage.unpositioned.length) {
       notes.push("Enter box counts for this shipment to show its grid positions.");
     }
@@ -298,6 +300,8 @@ export function createCargoScenePanel({ missionName, locationName }) {
         signature = "";
         stageKey = "";
         baySelect.replaceChildren(new Option("Whole ship", ""), ...ship.bays.map(({ id, name }) => new Option(name, id)));
+        baySelect.parentElement.hidden = ship.bays.length < 2;
+        $("cargo-scene-hull").hidden = Boolean(ship.scene?.hologram);
         updateBayFocus();
         selectBox(null);
         controls.reset();

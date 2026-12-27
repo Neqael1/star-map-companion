@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { normalizeGridOffsets, placementsForLayer } from "../web/bay-grid-view.js";
+import { containerLimit, orientationNote, shipGroups } from "../web/cargo-diagram.js";
 
 const bay = { id: "front", name: "Front bay" };
 const lotBox = (crateId, { x, y, z }, dimensions, lot = {}) => ({
@@ -62,4 +63,35 @@ test("normalizes absolute physical offsets to each selected bay's local axes", (
     { x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }, { x: 2, y: 0, z: 4 },
   ]);
   assert.equal(Math.max(...bayFour.map(({ grid, offset }) => offset.z + grid.length)), 5);
+});
+
+test("groups ships by manufacturer with prefix-free labels in sorted order", () => {
+  const ship = (id, manufacturer, name, capacity) => ({ id, manufacturer, name, capacity });
+  assert.deepEqual(shipGroups([
+    ship("c2", "Crusader", "Crusader C2 Hercules", 696),
+    ship("cutlass", "Drake", "Drake Cutlass Black", 46),
+    ship("cat", "Drake", "Drake Caterpillar", 576),
+  ]), [
+    { manufacturer: "Crusader", options: [{ id: "c2", model: "C2 Hercules", label: "C2 Hercules · 696 SCU" }] },
+    { manufacturer: "Drake", options: [
+      { id: "cat", model: "Caterpillar", label: "Caterpillar · 576 SCU" },
+      { id: "cutlass", model: "Cutlass Black", label: "Cutlass Black · 46 SCU" },
+    ] },
+  ]);
+});
+
+test("describes a bay's container size limits", () => {
+  const limit = (max, ...mins) => containerLimit({ max_container_scu: max, grids: mins.map((min) => ({ min_container_scu: min })) });
+  assert.equal(limit(32, undefined), "Max container 32 SCU");
+  assert.equal(limit(32, 1, 2), "Max container 32 SCU");
+  assert.equal(limit(8, 8, 8), "8 SCU containers only");
+  assert.equal(limit(32, 4, 8), "Containers 4–32 SCU");
+  assert.equal(limit(32, 4, undefined), "Max container 32 SCU");
+  assert.equal(limit(undefined, undefined), "");
+});
+
+test("only claims a nose direction for ships with a hull model", () => {
+  assert.match(orientationNote({ id: "caterpillar", scene: { hologram: [] } }), /nose toward engines/);
+  assert.match(orientationNote({ id: "railen", scene: { hologram: [] } }), /facing the nose/);
+  assert.equal(orientationNote({ id: "cutlass-black", scene: {} }), "Top view.");
 });

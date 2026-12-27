@@ -186,6 +186,15 @@ export function buildLoadingPlan(ship, lots, visits, previous = {}) {
     };
   }
 
+  // Fit everything collected in one go with the biggest boxes first, so small ones don't block their
+  // space. The bays are then emptied again for the caller to fill in mission order.
+  function assignPickups(batch, visit) {
+    const largestBox = ({ boxes }) => Math.max(0, ...(boxes ?? []).map(({ size }) => size));
+    const ordered = [...batch].sort((a, b) => largestBox(b) - largestBox(a));
+    for (const lot of ordered) load(lot, visit);
+    for (const lot of ordered) unload(lot);
+  }
+
   const dropOrder = (lot) => deliveredAt.get(actionKey(lot.mission, "delivery", lot.delivery)) ?? Infinity;
   const aboard = lots.filter((lot) => lot.aboard).sort((a, b) => dropOrder(a) - dropOrder(b) || b.amount - a.amount);
   const boxesFirst = [...aboard].sort((a, b) => Number(Boolean(b.boxes?.length)) - Number(Boolean(a.boxes?.length)));
@@ -196,13 +205,19 @@ export function buildLoadingPlan(ship, lots, visits, previous = {}) {
   let peak = volume();
 
   for (const visit of visits) {
-    for (const action of visit.actions) {
+    for (const [position, action] of visit.actions.entries()) {
+      if (action.action === "pickup" && visit.actions[position - 1]?.action !== "pickup") {
+        const rest = visit.actions.slice(position);
+        const next = rest.findIndex((later) => later.action !== "pickup");
+        assignPickups((next < 0 ? rest : rest.slice(0, next)).flatMap((pickup) =>
+          pickupLots.get(actionKey(pickup.mission, "pickup", pickup.location)) ?? []), visit.number);
+      }
       const key = actionKey(action.mission, action.action, action.location);
       const batches = (action.action === "pickup" ? pickupLots : deliveryLots).get(key) ?? [];
       const rows = [];
       for (const lot of batches) {
         if (action.action === "pickup") {
-          load(lot, visit.number);
+          if (assignments.has(lot.id)) reserve(lot, assignments.get(lot.id));
           peak = Math.max(peak, volume());
         }
         rows.push({ lot, spaces: assignments.get(lot.id) ?? [], drop: deliveredAt.get(

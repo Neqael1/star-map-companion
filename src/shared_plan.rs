@@ -75,7 +75,8 @@ impl SharedPlan {
         Self::load(crate::settings::folder().map(|folder| folder.join(name)))
     }
 
-    fn load(path: Option<PathBuf>) -> Self {
+    /// Without a `path`, the plan lasts as long as the companion.
+    pub fn load(path: Option<PathBuf>) -> Self {
         let (stored, unreadable) = match path.as_deref().map(fs::read) {
             Some(Ok(bytes)) => match serde_json::from_slice(&bytes) {
                 Ok(stored) => (Some(stored), false),

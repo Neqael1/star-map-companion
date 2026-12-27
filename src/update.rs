@@ -10,7 +10,6 @@ use std::{
     fmt::Display,
     fs::{self, File},
     io::{self, Read, Write},
-    net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -22,27 +21,22 @@ use axum::{
     http::{StatusCode, Uri, header},
     routing::{get, post},
 };
-use http_body_util::{BodyExt, Empty};
+use http_body_util::Empty;
 use hyper::{
     Request, Response,
     body::{Bytes, Incoming},
-    client::conn::http1,
 };
-use hyper_util::rt::TokioIo;
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
     sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard},
     time::timeout,
 };
-use tokio_rustls::{
-    TlsConnector,
-    rustls::{self, ClientConfig, RootCertStore, pki_types::ServerName},
-};
 
-use crate::settings;
+use crate::{
+    https::{self, BodyError},
+    settings,
+};
 
 const REPOSITORY: &str = "Neqael1/star-map-companion";
 /// `--version` prints this and the version. An older companion compares the
@@ -59,9 +53,6 @@ const FIRST_CHECK: Duration = Duration::from_secs(20);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// After a check that could not reach GitHub, for example before Wi-Fi is up.
 const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// For a TLS handshake, response headers, or the next piece of a download.
-const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(45);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Generous, because antivirus software may scan the new program first.
@@ -238,53 +229,6 @@ fn from_github(url: &Uri) -> bool {
             || host.ends_with(".githubusercontent.com"))
 }
 
-trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
-
-async fn connect(url: &Uri) -> Result<Box<dyn Stream>, Failure> {
-    let host = url.host().unwrap_or_default();
-    let secure = url.scheme_str() == Some("https");
-    let port = url.port_u16().unwrap_or(if secure { 443 } else { 80 });
-    let mut addresses: Vec<SocketAddr> =
-        timeout(STALL_TIMEOUT, tokio::net::lookup_host((host, port)))
-            .await
-            .map_err(unreachable)?
-            .map_err(unreachable)?
-            .collect();
-    // Home networks with broken IPv6 are more common than ones without IPv4.
-    addresses.sort_by_key(SocketAddr::is_ipv6);
-    let mut stream = None;
-    for address in addresses {
-        if let Ok(Ok(connected)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await {
-            stream = Some(connected);
-            break;
-        }
-    }
-    let stream = stream.ok_or_else(|| unreachable("no address answered"))?;
-    if !secure {
-        return Ok(Box::new(stream));
-    }
-    let roots = RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    // Deprecated only for lacking post-quantum key exchange, which protects
-    // secrets. Everything sent and received here is public.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(unreachable)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let name = ServerName::try_from(host.to_owned()).map_err(unreachable)?;
-    let connecting = TlsConnector::from(Arc::new(config)).connect(name, stream);
-    let stream = timeout(STALL_TIMEOUT, connecting)
-        .await
-        .map_err(unreachable)?
-        .map_err(unreachable)?;
-    Ok(Box::new(stream))
-}
-
 /// Request `url`, following redirects that stay on GitHub.
 async fn fetch(url: &Uri, accept: &str) -> Result<Response<Incoming>, Failure> {
     let mut url = url.clone();
@@ -294,24 +238,11 @@ async fn fetch(url: &Uri, accept: &str) -> Result<Response<Incoming>, Failure> {
                 "The update was sent to an address that isn't GitHub's, so it was stopped.".into(),
             ));
         }
-        let stream = connect(&url).await?;
-        let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(unreachable)?;
-        tokio::spawn(connection);
-        let host = url.authority().map_or("", |authority| authority.as_str());
-        let path = url.path_and_query().map_or("/", |path| path.as_str());
-        let request = Request::get(path)
-            .header(header::HOST, host)
-            .header(header::USER_AGENT, "star-map-companion")
+        let request = Request::builder()
             .header(header::ACCEPT, accept)
-            .header(header::CONNECTION, "close")
             .body(Empty::<Bytes>::new())
             .map_err(unreachable)?;
-        let response = timeout(STALL_TIMEOUT, sender.send_request(request))
-            .await
-            .map_err(unreachable)?
-            .map_err(unreachable)?;
+        let response = https::send(&url, request).await.map_err(unreachable)?;
         let status = response.status();
         if status == StatusCode::OK {
             return Ok(response);
@@ -341,25 +272,15 @@ async fn read_body(
     limit: u64,
     mut take: impl FnMut(&[u8]) -> Result<(), Failure>,
 ) -> Result<u64, Failure> {
-    let mut body = response.into_body();
-    let mut received = 0;
-    while let Some(frame) = timeout(STALL_TIMEOUT, body.frame())
+    https::read_body(response, limit, &mut take)
         .await
-        .map_err(unreachable)?
-    {
-        let frame = frame.map_err(unreachable)?;
-        let Some(piece) = frame.data_ref() else {
-            continue;
-        };
-        received += piece.len() as u64;
-        if received > limit {
-            return Err(Failure::Refused(
+        .map_err(|error| match error {
+            BodyError::Broken => unreachable("the answer broke off"),
+            BodyError::TooLarge => Failure::Refused(
                 "The download is larger than GitHub said it would be, so it was discarded.".into(),
-            ));
-        }
-        take(piece)?;
-    }
-    Ok(received)
+            ),
+            BodyError::Refused(failure) => failure,
+        })
 }
 
 async fn find_release(url: &Uri) -> Result<Option<Release>, Failure> {
@@ -1680,6 +1601,7 @@ mod tests {
     mod installing {
         use super::*;
         use axum::{body::Body, http::Request, response::IntoResponse};
+        use http_body_util::BodyExt;
         use std::{
             os::unix::fs::{PermissionsExt, symlink},
             sync::atomic::{AtomicUsize, Ordering},

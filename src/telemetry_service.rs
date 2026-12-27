@@ -2,19 +2,20 @@
 //! receive the public status and can disconnect without stopping the poller.
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, PoisonError, mpsc as blocking},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
 use tokio::{
     sync::{mpsc, oneshot, watch},
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until},
 };
 
 use crate::{
     game_log::EndedMission,
     telemetry::{self, Snapshot},
+    vault::{self, Operation, Vault},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -190,9 +191,16 @@ pub struct TelemetryService {
 
 impl TelemetryService {
     pub fn new() -> Self {
-        Self::start(Vault::new(keyring_operation), |passphrase| async move {
-            telemetry::read_snapshot(&passphrase).await
-        })
+        Self::start(
+            Vault::new(vault::keyring("game-telemetry")),
+            |passphrase| async move { telemetry::read_snapshot(&passphrase).await },
+        )
+    }
+
+    /// Connected to neither the keyring nor the game.
+    #[cfg(test)]
+    pub fn disconnected() -> Self {
+        Self::start(Vault::new(|_| Ok(None)), |_| std::future::pending())
     }
 
     fn start<F>(vault: Vault, read: impl Fn(Arc<str>) -> F + Send + Sync + 'static) -> Self
@@ -483,76 +491,10 @@ impl Worker {
     }
 }
 
-// The OS APIs are blocking and can wait for a keychain unlock. Serialize them
-// off the runtime so delayed writes cannot overtake a later pause or forget.
-enum Operation {
-    Load,
-    Save(String),
-    Delete,
-}
-type Stored = Result<Option<String>, ()>;
-struct Vault(blocking::SyncSender<(Operation, oneshot::Sender<Stored>)>);
-
-impl Vault {
-    fn new(mut operate: impl FnMut(Operation) -> Stored + Send + 'static) -> Self {
-        let (tx, rx) = blocking::sync_channel::<(Operation, oneshot::Sender<Stored>)>(8);
-        let _ = std::thread::Builder::new()
-            .name("telemetry-credentials".into())
-            .spawn(move || {
-                for (operation, reply) in rx {
-                    let writing = matches!(operation, Operation::Save(_));
-                    if writing && reply.is_closed() {
-                        continue;
-                    }
-                    // An unlock prompt can outlive our timeout. If a delayed
-                    // save succeeded after we reported session-only use, undo
-                    // it before processing any subsequent credential changes.
-                    if let Err(Ok(_)) = reply.send(operate(operation))
-                        && writing
-                    {
-                        let _ = operate(Operation::Delete);
-                    }
-                }
-            });
-        Self(tx)
-    }
-
-    async fn run(&self, operation: Operation) -> Stored {
-        let (reply, rx) = oneshot::channel();
-        self.0.try_send((operation, reply)).map_err(|_| ())?;
-        timeout(Duration::from_secs(4), rx)
-            .await
-            .map_err(|_| ())?
-            .map_err(|_| ())?
-    }
-}
-
-fn keyring_operation(operation: Operation) -> Stored {
-    // Other targets would otherwise silently select keyring's mock backend.
-    if !cfg!(any(
-        target_os = "windows",
-        target_os = "macos",
-        target_os = "linux"
-    )) {
-        return Err(());
-    }
-    let entry = keyring::Entry::new("Star Map Companion", "game-telemetry").map_err(|_| ())?;
-    let result = match operation {
-        Operation::Load => entry.get_password().map(Some),
-        Operation::Save(value) => return entry.set_password(&value).map(|()| None).map_err(|_| ()),
-        Operation::Delete => entry.delete_credential().map(|()| None),
-    };
-    match result {
-        Ok(value) => Ok(value),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(_) => Err(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::pause;
+    use tokio::time::{pause, timeout};
 
     const DONE: i64 = 1_000_000;
 

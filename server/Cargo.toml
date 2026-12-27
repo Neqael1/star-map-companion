@@ -1,0 +1,39 @@
+[package]
+name = "star-map-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+# Its own workspace, so the companion's build never includes the server.
+[workspace]
+
+[features]
+# Lets a test build sign in through a stand-in for Discord on this computer:
+# TEST_DISCORD_URL must then be an http://127.0.0.1 address. Never enable it in
+# a release, because the server sends its Discord secret there.
+test-discord = []
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["json", "query"] }
+getrandom = "0.4.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+ring = "0.17"
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "tokio"] }
+tokio = { version = "1", features = ["io-util", "test-util"] }
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = true
+strip = true

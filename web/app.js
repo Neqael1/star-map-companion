@@ -15,6 +15,7 @@ import { resolveGameLocation } from "/game-location.js";
 import { createLocationPicker } from "/location-picker.js";
 import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
 import { createPlanSync } from "/plan-sync.js";
+import { bindCommunity } from "/community.js";
 
 const $ = (id) => document.getElementById(id);
 const SYSTEMS = ["Stanton", "Pyro", "Nyx"];
@@ -2074,6 +2075,7 @@ function bind() {
   bindMoves();
   bindRuns();
   bindUpdates();
+  bindCommunity({ hidden: pairedView || replayView });
   $("choose-ship").addEventListener("click", () => {
     $("cargo-ship").focus();
     try {

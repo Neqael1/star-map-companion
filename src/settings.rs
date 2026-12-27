@@ -17,9 +17,29 @@ static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 struct Settings {
     game_log: Option<PathBuf>,
     auto_update: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    community: Option<Community>,
     /// Kept as found, so going back a version does not lose newer settings.
     #[serde(flatten)]
     other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The community server the player used last. Its key is never kept here.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Community {
+    pub address: String,
+    pub name: String,
+    /// Only while the system keyring holds a sign-in, so that nobody else is
+    /// asked to unlock it.
+    pub account: Option<Account>,
+}
+
+/// An account as the community server describes it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+    pub role: String,
 }
 
 impl Default for Settings {
@@ -27,6 +47,7 @@ impl Default for Settings {
         Self {
             game_log: None,
             auto_update: true,
+            community: None,
             other: serde_json::Map::new(),
         }
     }
@@ -99,6 +120,23 @@ pub fn set_auto_update(file: &Path, automatic: bool) -> Result<(), String> {
         .map_err(|_| "Could not access the update setting.")?;
     let mut settings = load_from(file)?;
     settings.auto_update = automatic;
+    save_to(file, &settings)
+}
+
+pub fn community(file: &Path) -> Option<Community> {
+    load_from(file).ok()?.community
+}
+
+/// Like the update setting, this never replaces a file that can't be read.
+pub fn set_community(file: &Path, community: Option<Community>) -> Result<(), String> {
+    let _lock = SETTINGS_LOCK
+        .lock()
+        .map_err(|_| "Could not access the community setting.")?;
+    let mut settings = load_from(file)?;
+    if settings.community == community {
+        return Ok(());
+    }
+    settings.community = community;
     save_to(file, &settings)
 }
 
@@ -291,11 +329,31 @@ mod tests {
     }
 
     #[test]
+    fn the_community_is_remembered_beside_the_other_settings() {
+        let file = file("community");
+        fs::write(&file, r#"{"auto_update": false, "future": 1}"#).unwrap();
+        assert_eq!(community(&file), None);
+        let remembered = Community {
+            address: "https://community.example".into(),
+            name: "Example".into(),
+            account: None,
+        };
+        set_community(&file, Some(remembered.clone())).unwrap();
+        assert_eq!(community(&file), Some(remembered));
+        assert!(!auto_update(&file));
+        set_community(&file, None).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("community") && text.contains("future"));
+    }
+
+    #[test]
     fn an_unreadable_file_neither_updates_nor_is_overwritten() {
         let file = file("broken");
         fs::write(&file, "{").unwrap();
         assert!(!auto_update(&file));
         assert!(set_auto_update(&file, true).is_err());
+        assert_eq!(community(&file), None);
+        assert!(set_community(&file, None).is_err());
         assert!(!load_or_replace(&file).auto_update, "replacing it");
         assert_eq!(fs::read_to_string(&file).unwrap(), "{");
     }

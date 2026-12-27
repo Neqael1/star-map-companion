@@ -1,0 +1,50 @@
+name: Community server image
+
+# Pushing the tag server-v<version> publishes the image. It must never make a GitHub release:
+# companions take the latest release for an update of the app.
+on:
+  push:
+    tags: ["server-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/neqael1/star-map-server
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Compare the tag with Cargo.toml and compose.yaml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' server/Cargo.toml | head -n 1)
+          test "$GITHUB_REF_NAME" = "server-v$version"
+          grep -q "image: $IMAGE:$version\$" server/compose.yaml
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Test
+        working-directory: server
+        run: |
+          cargo test --locked
+          cargo test --locked --features test-discord
+      - name: Build and start the image
+        run: |
+          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$VERSION" -t "$IMAGE:$VERSION" server
+          bash scripts/test-server-image.sh "$IMAGE:$VERSION"
+      - name: Publish the image
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$IMAGE:$VERSION" > /dev/null 2>&1; then
+            echo "$VERSION is already published. Use a new version number."
+            exit 1
+          fi
+          docker push "$IMAGE:$VERSION"

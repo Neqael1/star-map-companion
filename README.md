@@ -11,9 +11,15 @@ Download the archive for your operating system from [GitHub Releases](https://gi
 
 The app opens in your default browser and keeps running in the system tray when the browser closes. Use **Open Companion** in the tray to reopen it or **Quit** to stop it. Launching the app again while it is running also reopens the page. The desktop page is available at <http://127.0.0.1:4173>. Set `STAR_MAP_PORT` before launching to use a different port. Run with `--no-tray` for a server-only session.
 
+### Updates
+
+The app asks GitHub for a newer release shortly after it starts and every few hours after that. A new version is downloaded in the background, checked against the SHA-256 that GitHub publishes for it, and used the next time the app starts. It never restarts by itself. Restarting keeps your plan, but phones have to pair again. When one is ready, the update button at the top offers **Restart now**. Turn off **Install updates automatically** there to be told about updates without installing them. The version you had before is kept beside the app with `.previous` in its name.
+
+If the app can't write to its own folder, it links to the release page instead. Set `STAR_MAP_NO_UPDATE=1` to turn update checks off. To go back a version, turn automatic updates off first. Versions up to 0.5.0 can't update themselves, so install the next one by hand.
+
 ## Find your way around
 
-The **flight plan** shows your next stop and the whole route. In a wide window it stays open on the left, beside one of three views: **Map**, **Cargo**, and **Missions**. In a narrower window it is a tab of its own, and on a phone the tabs are along the bottom. In the flight plan and on box outlines, green means loading and orange means unloading.
+The **flight plan** shows your next stop and the whole route. In a wide window it stays open on the left, beside one of four views: **Map**, **Cargo**, **Missions**, and **Earnings**. In a narrower window it is a tab of its own, and on a phone the tabs are along the bottom. In the flight plan and on box outlines, green means loading and orange means unloading.
 
 ## Plan a route
 
@@ -33,7 +39,7 @@ Choose a **Finish** in the flight plan to end at a specific station or outpost a
 
 ## Use a phone or tablet
 
-On the computer running the companion, choose **Phone** and **Start phone sharing**. Scan the code from a phone or tablet on the same trusted local network. The QR code pairs that browser with the companion. Its first visit copies your latest plan from the computer, and later edits are saved in that browser. Paired devices receive telemetry from the game computer. **Stop sharing** closes mobile access. If the address shown is for the wrong network, set `STAR_MAP_LAN_IP` to the computer's private IPv4 address before starting the companion.
+On the computer running the companion, choose **Phone** and **Start phone sharing**. Scan the code from a phone or tablet on the same trusted local network. The QR code pairs that browser with the companion. Every paired device shows the same live plan as the computer: complete a stop, add a mission, or move cargo on one and the others follow within a moment. Changes made while a device is out of reach are kept and combined with the rest when it reconnects. What you are looking at, such as the open view or the selected bay, stays separate on each device. Paired devices also receive telemetry from the game computer. **Stop sharing** closes mobile access. If the address shown is for the wrong network, set `STAR_MAP_LAN_IP` to the computer's private IPv4 address before starting the companion.
 
 ## Connect game telemetry
 
@@ -56,17 +62,31 @@ The flight plan lists the mission, commodity, and quantity for each pickup or de
 
 ## Plan cargo loading
 
-Select your ship in **Cargo**. Follow each pickup's suggested bay assignments in the flight plan. Each assignment includes the commodity, SCU, and delivery stop, and the delivery shows which bays to unload. The bay list shows assigned cargo currently aboard and what the next stop changes. The plan frees space after each delivery and flags cargo whose destination, amount, or capacity needs review. Mark a pickup complete to keep its bay assignments as the route updates.
+Select your ship in **Cargo**, or leave **Use the ship I'm flying** on and let the game connection choose it when you take the controls. If cargo is recorded aboard another ship, the app asks before switching. A ship you choose yourself stays chosen until you fly a different one.
+
+With a ship selected, the route never collects more than it can carry when an order that manages this can be found. Follow each pickup's suggested bay assignments in the flight plan. Each assignment includes the commodity, SCU, and delivery stop, and the delivery shows which bays to unload. The bay list shows assigned cargo currently aboard and what the next stop changes. The plan frees space after each delivery and flags cargo whose destination, amount, or capacity needs review. Mark a pickup complete to keep its bay assignments as the route updates.
 
 Choose from 102 flyable ships and ground vehicles with a cargo grid. Assignments use the known SCU volumes of selected missions and respect each grid's size and container limits. Check actual container sizes, grid fit, and other cargo aboard before loading.
 
 Grid data comes from [sc-cargo.space](https://github.com/sccargospace/sc-cargo.space) (MIT), checked against Star Citizen 4.10.3 game data. `scripts/import-cargo-ships.mjs` rebuilds `data/cargo-ships.json` and lists every correction and every ship left out: concepts, the Galaxy's modules, and the F7C Hornet Mk I. Every ship has a hull model and named bays, with each grid at its real mount point. The Hull series is shown with its cargo arms extended, the Constellation Mk V Centaurus with its cargo deck lowered, and the Retaliator, MPUV-T, and one of the two Aurora Mk II entries with their cargo modules fitted. `scripts/import-ship-model.py` builds these from an installed copy of the game (5.0) and writes a simplified GLB with a `cargogrid_*` node per grid. Box limits come from the game files too. Where those leave a grid at the 1 SCU placeholder, the limit comes from sc-cargo.space.
+
+If you put cargo somewhere else, choose **Move** beside it in the bay list, or **Change bay** in the flight plan. Pick the bay, or enter how much is in each when it is spread out. The rest of the plan is arranged around it. **Let the planner choose** goes back to the suggestion. The game doesn't report which bay cargo is in, so the app relies on what you tell it.
 
 Use **Enter boxes** beside a pickup when the log lacks its quantities or you want a grid-fit check. The resource field suggests commodities found in the mission. Enter counts for the box sizes you have, and choose the delivery if the mission has several. The planner tries to keep the boxes in one bay, then tries several bays using whole boxes. It checks each grid's dimensions and the bay's size limit with boxes kept upright. Cargo entered as SCU alone uses a volume estimate. [Standard container dimensions](https://versetoolkit.com/cargo/)
 
 Open **Box layout** on a pickup or delivery to highlight that job's boxes. Choose a bay and stack level, then select a box to see its resource, mission, delivery, and numbered grid position. Other cargo with known box positions stays visible for reference. The grid button beside each bay in **Cargo** shows the assigned cargo already aboard. Enter box counts to see exact grid cells for an estimated SCU load.
 
 The **Cargo** view shows the selected ship as a translucent 3D hologram around the cargo grids. Choose a bay in the list for a close-up, and **Level** to look inside a stack. Choose the bay again to see the whole ship. Drag to rotate and scroll to zoom. Shift+drag or right-drag moves the view, as does dragging with the move button on. On touchscreens, drag with two fingers to pan and pinch to zoom. Fill colors identify commodities, and outlines show cargo status. The label button toggles the labels above the crates and remembers your choice in this browser. Select a crate or resource below the view to highlight a box and see its bay, mission, delivery, and grid coordinates. The view previews the next actionable stop and marks it as reached when **Follow my location in game** matches it. Pickups at the same stop have a combined view, as do same-stop deliveries. Stops that mix pickups and deliveries have ordered previews so freed cells can be reused. Ship hulls are simplified from the game's own models, which belong to Cloud Imperium Games.
+
+## Split missions into runs
+
+When the cargo on a route doesn't fit the ship, the flight plan offers **Split into runs**. It is also in the menu beside **Add mission**. A run is one load of the ship: collect everything, deliver it, and start the next run. The preview shows what goes in each run before anything changes. A contract that is too big for one load is divided into trips of whole boxes, and **Join trips** puts it back together.
+
+The flight plan shows one run at a time and moves on when it is finished. **Fly everything in one run** in the same menu plans all missions as a single route again.
+
+## Earnings
+
+**Earnings** lists the missions you complete with totals for this session, today, and everything listed. The game's log doesn't say what a contract paid, so the amount comes from the change in your aUEC balance while the game connection is on. When two contracts finish together or you spend money at the same moment, the amount is left for you to enter. You can correct any amount, or enter the reward when you add a mission. An hourly rate appears once a session covers enough time.
 
 ## Game log imports
 
@@ -92,7 +112,7 @@ The Alpha 5.0 audit compared the UEX city, station, and outpost lists across all
 
 The versioned Star Citizen Wiki data supplies some mission location pools and positions. Its 4.10.3 snapshot predates the installed 5.0 build. The game's English localization file confirms names and aliases. The accepted contract and its markers are the source for destinations allocated at runtime, including procedural settlements on Nyx I. [Wiki game data versions](https://api.star-citizen.wiki/api/game-versions) · [Alpha 5.0 patch notes](https://robertsspaceindustries.com/en/comm-link/Patch-Notes/21486-Star-Citizen-Alpha-50)
 
-The browser saves the active mission queue and starting location locally.
+The plan is saved on the computer running the companion, beside its settings, and each browser keeps a copy.
 
 ## Build from source
 

@@ -17,14 +17,15 @@ jobs:
     # Match the release build, which targets Ubuntu 22.04.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - name: Verify cargo and interface logic
         run: node --test tests/*.test.mjs
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
       - name: Check formatting
         run: cargo fmt --check
@@ -36,9 +37,10 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
       - name: Lint
         run: cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
@@ -48,8 +50,10 @@ jobs:
   windows-launch:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - name: Build Windows package
         shell: pwsh
         run: ./scripts/package-windows.ps1 -OutputDir package
@@ -58,7 +62,7 @@ jobs:
         run: |
           Expand-Archive package/*.zip -DestinationPath unpacked
           ./scripts/test-windows-launch.ps1 -Exe (Get-ChildItem unpacked -Recurse -Filter star-map-companion.exe).FullName
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: star-map-companion-windows-x64-test
           path: package/*.zip

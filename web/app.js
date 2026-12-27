@@ -4,13 +4,17 @@ import { cargoClauses, parseCargoDetails } from "/mission-objective.js";
 import { CARGO_ROLES, canRoute, cargoKey, createMissionSync, hasStops, matchingHauls } from "/mission-sync.js";
 import { cargoWaypoints } from "/cargo-route.js";
 import { cargoForStop, cargoLots } from "/mission-cargo.js";
-import { buildLoadingPlan, loadingForAction, loadingLayoutForAction } from "/loading-plan.js";
+import { buildLoadingPlan, loadingForAction, loadingLayoutForAction, pinOptions } from "/loading-plan.js";
+import { activeRun, assignRuns, clearRuns, followContract, joinParts, routeLoads, runSummary, splitMission, verifyRuns } from "/runs.js";
+import { earningId, formatAmount, parseAmount, recordCompleted, removeEntry, setAmount, summarize } from "/earnings.js";
+import { followShip } from "/flown-ship.js";
 import { createCrateEditor, describeBoxes } from "/crate-editor.js";
 import { containerLimit, createCargoDiagram, shipGroups } from "/cargo-diagram.js";
 import { createCargoScenePanel, nameList } from "/cargo-scene-panel.js";
 import { resolveGameLocation } from "/game-location.js";
 import { createLocationPicker } from "/location-picker.js";
-import { bindPhoneSharing, pairedView, planStorageKey, sharePlan } from "/mobile-share.js";
+import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
+import { createPlanSync } from "/plan-sync.js";
 
 const $ = (id) => document.getElementById(id);
 const SYSTEMS = ["Stanton", "Pyro", "Nyx"];
@@ -21,6 +25,13 @@ const state = {
   view: "all", selected: null, plan: null, followGame: true,
   // Contracts the player removed while the game still lists them.
   dismissedHauls: new Set(), dismissedContract: null,
+  // Bays the player chose for their cargo, by ship and lot.
+  pins: {},
+  // Whether to use the ship being flown, and the last one that was applied.
+  autoShip: true, boarded: null,
+  earnings: [],
+  // Contracts divided over several trips, as they were before, by mission id.
+  splits: {},
 };
 const MAX_DISMISSED = 200;
 let catalog;
@@ -32,6 +43,7 @@ let requestNumber = 0;
 let snapshot;
 let gameLocationId = null;
 let editingMission;
+let planSync = null;
 let missionEntriesAtOpen;
 let discardWarned = false;
 let telemetryPhase = "idle";
@@ -83,7 +95,7 @@ function iconButton(id, label, handler) {
 }
 
 const CONTROLS = "button, input, summary";
-const LISTS = ["stops", "mission-list", "loading-bays"];
+const LISTS = ["stops", "mission-list", "loading-bays", "earnings-list"];
 let heldFocus = null;
 
 const controlName = (node) => node.dataset.control ?? node.getAttribute("aria-label") ?? node.textContent;
@@ -123,7 +135,7 @@ document.addEventListener("pointerdown", ({ target }) => {
 // A dialog returns the focus to the button that opened it, which may have been drawn again since.
 document.addEventListener("close", returnFocus, true);
 
-const VIEWS = ["plan", "map", "cargo", "missions"];
+const VIEWS = ["plan", "map", "cargo", "missions", "earnings"];
 const wideLayout = matchMedia("(min-width: 1200px)");
 
 /** Show the view named in the address. The flight plan is always open beside the others on wide screens. */
@@ -161,11 +173,12 @@ function undoLast() {
   undo?.();
 }
 
-/** Confirm an action briefly, with a way to take it back where there is one. */
-function toast(message, undo) {
+/** Confirm an action briefly, with a way to take it back, or another next step, where there is one. */
+function toast(message, undo, label = "Undo") {
   toastUndo = undo ?? null;
   $("toast-text").textContent = message;
   $("toast-action").hidden = !undo;
+  $("toast-action").textContent = label;
   $("toast").hidden = false;
   startToastTimer();
 }
@@ -176,7 +189,7 @@ function startToastTimer() {
   toastTimer = setTimeout(() => {
     if ($("toast").matches(":hover, :focus-within")) startToastTimer();
     else hideToast();
-  }, toastUndo ? 9000 : 4000);
+  }, toastUndo ? $("toast-action").textContent === "Undo" ? 9000 : 20000 : 4000);
 }
 
 function missionId() {
@@ -201,6 +214,11 @@ function restore(saved) {
     state.followGame = saved.followGame !== false;
     if (Array.isArray(saved.dismissedHauls)) state.dismissedHauls = new Set(saved.dismissedHauls);
     state.dismissedContract = saved.dismissedContract ?? null;
+    state.pins = saved.pins && typeof saved.pins === "object" ? saved.pins : {};
+    state.splits = saved.splits && typeof saved.splits === "object" ? saved.splits : {};
+    state.earnings = Array.isArray(saved.earnings) ? saved.earnings : [];
+    state.autoShip = saved.autoShip !== false;
+    state.boarded = saved.boarded ?? null;
     state.missions = saved.missions.filter((mission) => mission && typeof mission.title === "string")
       .map(({ pickup, picked_up, delivery, delivered, ...mission }) => ({
         ...mission,
@@ -215,17 +233,61 @@ function restore(saved) {
   }
 }
 
+/** Everything about the plan that is saved and shared between devices. */
+function planData() {
+  const { start, end, ship, placements, missions, followGame, dismissedContract, pins, autoShip, boarded, earnings, splits } = state;
+  return {
+    start, end, ship, placements, missions, followGame, dismissedContract, pins, autoShip, boarded, earnings, splits,
+    dismissedHauls: [...state.dismissedHauls].slice(-MAX_DISMISSED),
+  };
+}
+
 function persist() {
-  const { start, end, ship, placements, missions, followGame, dismissedContract } = state;
-  const dismissedHauls = [...state.dismissedHauls].slice(-MAX_DISMISSED);
   try {
     const storage = replayView ? sessionStorage : localStorage;
     storage.setItem(replayView ? replayStorageKey : planStorageKey,
-      JSON.stringify({ start, end, ship, placements, missions, followGame, dismissedHauls, dismissedContract }));
-    if (!pairedView && !replayView) sharePlan();
+      JSON.stringify(planData()));
   } catch {
     // Keep the current plan in this tab.
   }
+  planSync?.push();
+}
+
+/** Show a plan that changed on another device, without disturbing what is being looked at here. */
+function showPlan(plan) {
+  const editing = editingMission?.id;
+  restore(plan);
+  $("start").value = state.start;
+  $("end-location").value = state.end;
+  $("cargo-ship").value = state.ship;
+  $("auto-ship").checked = state.autoShip;
+  if (editing) {
+    editingMission = state.missions.find(({ id }) => id === editing) ?? null;
+    if (!editingMission) {
+      $("mission-dialog").close();
+      toast("This mission was removed on another device.");
+    }
+  }
+  renderMissions();
+  renderLocationFollow();
+  replan();
+}
+
+function renderSync({ phase, message }) {
+  const quiet = phase === "live" || phase === "connecting";
+  $("sync-status").hidden = quiet;
+  $("sync-status").textContent = quiet ? "" : message;
+}
+
+/** Share one plan with every open device. */
+async function startPlanSync() {
+  planSync = createPlanSync({ paired: pairedView, read: planData, apply: showPlan, onStatus: renderSync });
+  document.addEventListener("visibilitychange", () => document.hidden ? planSync.hide() : planSync.show());
+  window.addEventListener("pagehide", () => planSync.hide());
+  window.addEventListener("pageshow", () => planSync.show());
+  window.addEventListener("online", () => planSync.show());
+  if (document.hidden) planSync.hide();
+  await planSync.start();
 }
 
 function fillSelect(select, placeholder, places = cargoLocations) {
@@ -248,6 +310,23 @@ function name(id) {
 
 function included(mission) {
   return canRoute(mission) && mission.included !== false;
+}
+
+/** The missions to fly now: those ticked, and of the current run when they are split into runs. */
+function onRoute() {
+  const run = activeRun(state.missions);
+  return state.missions.map((mission) =>
+    included(mission) && (run === null || mission.run == null || mission.run === run) ? mission : null);
+}
+
+/** What a route request says about missions: their stops, and the cargo moved at each when a ship is chosen. */
+function routeRequest(missions, extra = {}) {
+  const ship = ships.get(state.ship);
+  const loads = routeLoads(missions, cargoLots(missions).lots);
+  return {
+    start: state.start, end_location: state.end || null, ...(ship && { capacity: ship.capacity }),
+    missions: loads.filter(Boolean), ...extra,
+  };
 }
 
 const draw = createMap($("star-map"), (id) => {
@@ -306,14 +385,11 @@ async function replan() {
     renderRoute();
   }, 300);
   try {
-    const selected = state.missions.flatMap((mission, index) => included(mission) ? [{ mission, index }] : []);
-    const stopsForRoute = (stops) => stops.map(({ location, completed }) => ({ location, completed }));
-    const missions = selected.map(({ mission }) => ({
-      pickups: stopsForRoute(mission.pickups), deliveries: stopsForRoute(mission.deliveries),
-    }));
-    const plan = await post("/api/plan", { start: state.start, end_location: state.end || null, missions });
+    const flying = onRoute();
+    const selected = flying.flatMap((mission, index) => mission ? [index] : []);
+    const plan = await post("/api/plan", routeRequest(flying));
     if (request !== requestNumber) return;
-    for (const stop of plan.stops) stop.mission = selected[stop.mission].index;
+    for (const stop of plan.stops) stop.mission = selected[stop.mission];
     plan.visits = groupVisits(plan.stops, plan.end);
     state.plan = plan;
     planProblem = "";
@@ -399,7 +475,8 @@ function finishCargo(visit, actions = visit.actions) {
     setStart(visit.location);
     return;
   }
-  const { start } = state;
+  const { start, earnings } = state;
+  const run = activeRun(state.missions);
   const finished = [];
   for (const action of actions) {
     const mission = state.missions[action.mission];
@@ -408,16 +485,60 @@ function finishCargo(visit, actions = visit.actions) {
     mission[key].find((stop) => stop.location === action.location).completed = true;
     finished.push({ id: mission.id, key, location: action.location });
   }
+  const paid = recordFinished([...new Set(finished.map(({ id }) => id))]);
   renderMissions();
   setStart(state.followGame && gameLocationId ? gameLocationId : visit.location);
-  toast(name(visit.location) + (finished.length === visit.actions.length ? " complete" : " updated"), () => {
+  const next = activeRun(state.missions);
+  toast(next !== run && next !== null ? "Run " + run + " complete. Run " + next + " is next" :
+    name(visit.location) + (finished.length === visit.actions.length ? " complete" : " updated"), () => {
     for (const { id, key, location } of finished) {
       const stop = state.missions.find((mission) => mission.id === id)?.[key].find((stop) => stop.location === location);
       if (stop) stop.completed = false;
     }
+    for (const id of paid) {
+      const mission = state.missions.find((mission) => mission.id === id);
+      if (!mission) continue;
+      delete mission.paid;
+      if (!earnings.some((entry) => entry.id === earningId(mission))) state.earnings = removeEntry(state.earnings, earningId(mission));
+    }
     renderMissions();
     setStart(state.followGame && gameLocationId ? gameLocationId : start);
   });
+}
+
+function stopsDone({ pickups, deliveries }) {
+  return [...pickups, ...deliveries].every(({ completed }) => completed);
+}
+
+/** Record missions the player just finished by hand. Contracts from the game wait for the game to close them. */
+function recordFinished(ids) {
+  const recorded = [];
+  for (const id of ids) {
+    const mission = state.missions.find((mission) => mission.id === id);
+    if (!mission || mission.paid || mission.log || mission.contract || !stopsDone(mission)) continue;
+    const trips = state.missions.filter(({ part }) => part && part.of === mission.part?.of);
+    if (!trips.every(stopsDone)) continue;
+    mission.paid = true;
+    state.earnings = recordCompleted(state.earnings, mission, { at: Date.now(), earned: null });
+    recorded.push(id);
+  }
+  return recorded;
+}
+
+/** Record contracts the game closed. The pay can show up in the balance a little later than the contract. */
+function recordContracts(ended) {
+  const before = state.earnings;
+  for (const { id, outcome, at, earned } of ended) {
+    if (outcome.toLowerCase() !== "complete") continue;
+    const trips = state.missions.filter((mission) => mission.log?.id === id || mission.contract === id);
+    if (!trips.length) continue;
+    const entry = state.earnings.find((entry) => entry.id === id);
+    const settled = !entry || entry.source === "entered" || earned == null || entry.amount === earned;
+    if (trips.some(({ paid }) => paid) && settled) continue;
+    state.earnings = recordCompleted(state.earnings, trips[0], { at: at ?? Date.now(), earned: earned ?? null });
+    for (const mission of trips) mission.paid = true;
+  }
+  return state.earnings !== before;
 }
 
 function describeCargo({ commodity, amount, unit }) {
@@ -576,7 +697,7 @@ function renderLoading(visits) {
     }
     return null;
   }
-  const { lots, unresolved } = cargoLots(state.missions.map((mission) => included(mission) ? mission : null));
+  const { lots, unresolved } = cargoLots(onRoute());
   const stored = state.placements[ship.id] ?? {};
   const prior = loadPreview?.ship === ship.id ? loadPreview.loading.assignments : null;
   const aboard = lots.filter((lot) => lot.aboard);
@@ -586,7 +707,8 @@ function renderLoading(visits) {
     const spaces = stored[id] ?? prior?.get(id) ?? seen.get(id);
     return spaces ? [[id, spaces]] : [];
   }));
-  const loading = buildLoadingPlan(ship, lots, visits, previous);
+  const pins = state.pins[ship.id] ?? {};
+  const loading = buildLoadingPlan(ship, lots, visits, previous, pins);
   loadPreview = { ship: ship.id, lots, loading };
   cargoScene.update(ship, loading, visits, sceneLocation, lots);
   const placements = Object.fromEntries(aboard.flatMap(({ id }) => {
@@ -644,6 +766,7 @@ function renderLoading(visits) {
         const quantity = boxes?.length ? describeBoxes(boxSizes(boxes)) : amount + " SCU";
         const item = element("li", quantity + " " + lot.commodity);
         item.append(element("span", state.missions[lot.mission].title + (lot.delivery ? ", to " + name(lot.delivery) : "")));
+        if (ship.bays.length > 1) item.append(moveButton(lot, "Move"));
         contents.append(item);
       }
       row.append(contents);
@@ -657,6 +780,8 @@ function renderLoading(visits) {
     ...loading.unassigned.map(({ lot, visit, shortfall, reason }) => element("li",
       state.missions[lot.mission].title + (visit ? ", stop " + visit : ", aboard") + ", " + lot.amount + " SCU " + lot.commodity +
       ": " + (reason || "needs " + shortfall + " SCU more free space."))),
+    ...loading.ignoredPins.map(({ lot, reason }) => element("li",
+      state.missions[lot.mission].title + ", " + lot.amount + " SCU " + lot.commodity + ": " + reason)),
   );
   return loading;
 }
@@ -723,6 +848,9 @@ function renderTask(visit, action, loading, canFinish) {
     const pickup = mission.pickups.find(({ location }) => location === action.location);
     controls.append(boxesButton(mission, pickup));
   }
+  if (ship?.bays.length > 1) {
+    for (const { lot } of lots) controls.append(moveButton(lot, lots.length > 1 ? "Change bay of " + lot.commodity : "Change bay"));
+  }
   if (controls.childElementCount) body.append(controls);
   task.append(body);
   return task;
@@ -787,6 +915,10 @@ function renderRoute() {
   const onward = nextNavigation(following);
   const isJump = navigation?.kind === "jump";
   const isApproach = navigation?.kind === "approach";
+  const runs = runSummary(state.missions);
+  const run = runs.findIndex(({ active }) => active);
+  $("route-title").textContent = runs.length > 1 && run >= 0 ? "Run " + (run + 1) + " of " + runs.length : "Flight plan";
+  renderRunBanner(loading);
   $("route-count").textContent = visits.length ? plural(visits.length, "stop") : "";
   $("route-cost").textContent = visits.length ? [
     state.plan.total_jumps && plural(state.plan.total_jumps, "jump"),
@@ -834,7 +966,11 @@ function renderSelection() {
   const removed = loggedHauls.filter(({ id }) => state.dismissedHauls.has(id)).length;
   $("restore-hauls").hidden = !removed;
   $("restore-hauls").textContent = "Restore " + plural(removed, "removed mission");
-  $("mission-menu-button").hidden = !removed && $("open-recent-missions").hidden;
+  const split = state.missions.some(({ run }) => run != null);
+  $("menu-runs").hidden = !ships.has(state.ship) || count < (state.missions.some(({ part }) => part) ? 1 : 2);
+  $("menu-runs").textContent = split ? "Split into runs again" : "Split into runs";
+  $("clear-runs").hidden = !split;
+  $("mission-menu-button").hidden = [...$("mission-menu").children].every(({ hidden }) => hidden);
 }
 
 /** What still needs the player's attention on a mission, if anything. */
@@ -880,6 +1016,19 @@ function removeMission(mission) {
   });
 }
 
+/** The missions under a heading for each run, or as one list when there are no runs. */
+function byRun(rows) {
+  const runs = runSummary(state.missions);
+  if (runs.length < 2) return rows;
+  const active = activeRun(state.missions);
+  return runs.flatMap(({ run, count, finished, scu, active: now }) => {
+    const title = element("li", "", "run-title");
+    const state_ = finished === count ? "Finished" : [now && "Flying now", plural(count, "mission"), scu && scu + " SCU"].filter(Boolean).join(", ");
+    title.append(element("h3", "Run " + run), element("span", state_));
+    return [title, ...rows.filter((row, index) => (state.missions[index].run ?? active) === run)];
+  });
+}
+
 function renderMissions() {
   const entries = state.missions.map((mission) => {
     const row = element("li", "", "mission");
@@ -907,6 +1056,7 @@ function renderMissions() {
     const objective = mission.telemetry?.objective ? mission.telemetry.objective + progressText(mission.telemetry) :
       mission.log?.objective;
     if (objective) detail.append(element("p", objective, "note"));
+    if (mission.reward) detail.append(element("p", formatAmount(mission.reward) + " aUEC" + (mission.part ? " for the whole contract" : ""), "note"));
     const note = missionNote(mission);
     if (note) detail.append(element("p", note, mission.log?.ended ? "note" : "warning"));
     const legs = element("ul", "", "legs");
@@ -934,6 +1084,9 @@ function renderMissions() {
         replan();
       }, "quiet"));
     }
+    if (mission.part && state.splits[mission.part.of] && !mission.log?.ended) {
+      actions.append(button("Join trips", () => joinTrips(mission.part.of), "quiet"));
+    }
     const edit = button(mission.log?.needsReview ? "Review stops" : "Edit stops", () => editMission(mission));
     edit.dataset.control = "edit";
     actions.append(edit,
@@ -941,7 +1094,8 @@ function renderMissions() {
     row.append(target, detail, actions);
     return row;
   });
-  updateList("mission-list", entries);
+  updateList("mission-list", byRun(entries));
+  renderEarnings();
   renderSelection();
 }
 
@@ -1028,11 +1182,25 @@ function showLogStatus(message, missing = false) {
   $("log-banner").hidden = false;
 }
 
+/** Contracts not to import again: those the player removed, and those divided into trips. */
+function skippedHauls() {
+  return new Set([...state.dismissedHauls, ...Object.values(state.splits).map(({ log }) => log?.id).filter(Boolean)]);
+}
+
 function applyGameLog(log) {
-  if (missionSync.importHauls(state.missions, log, state.dismissedHauls)) {
+  const imported = missionSync.importHauls(state.missions, log, skippedHauls());
+  for (const { id } of log.ended) state.dismissedHauls.delete(id);
+  const trips = followContract(state.missions, log.ended);
+  if (trips.changed) state.missions = trips.missions;
+  const paid = recordContracts(log.ended);
+  if (imported || trips.changed) {
     renderMissions();
     replan();
   } else {
+    if (paid) {
+      persist();
+      renderEarnings();
+    }
     renderSelection();
   }
 }
@@ -1091,7 +1259,8 @@ function syncTrackedMission() {
   currentContract = key;
   if (key === state.dismissedContract) return;
   dismissContract(null);
-  const change = missionSync.trackContract(state.missions, key, snapshot, loggedHauls, state.dismissedHauls);
+  if (Object.values(state.splits).some(({ telemetry }) => telemetry?.key === key)) return;
+  const change = missionSync.trackContract(state.missions, key, snapshot, loggedHauls, skippedHauls());
   if (!change) return;
   persist();
   renderMissions();
@@ -1116,6 +1285,7 @@ const live = createLiveTelemetry({
     gameLocationId = resolveGameLocation(frame.location, catalog.locations);
     if (!followGameLocation() && previousId !== gameLocationId && state.plan) renderRoute();
     syncTrackedMission();
+    useFlownShip(frame.vehicle);
     renderSnapshot();
     renderLocationFollow();
   },
@@ -1258,7 +1428,7 @@ function cargoFields(role) {
 
 /** Everything entered in the mission form, to tell whether closing it would lose something. */
 function missionEntries() {
-  return JSON.stringify([$("mission-title").value, $("contract-text").value,
+  return JSON.stringify([$("mission-title").value, $("mission-reward").value, $("contract-text").value,
     ...CARGO_ROLES.map((role) => cargoFields(role).map(({ root, cargoField }) => [root.querySelector("input").value, cargoField.value]))]);
 }
 
@@ -1271,6 +1441,7 @@ function openMissionDialog() {
 function editMission(mission) {
   editingMission = mission;
   $("mission-title").value = mission.title;
+  $("mission-reward").value = formatAmount(mission.reward ?? null);
   for (const role of CARGO_ROLES) {
     const key = cargoKey(role);
     const stops = mission[key];
@@ -1292,10 +1463,526 @@ function editMission(mission) {
   openMissionDialog();
 }
 
+/** Plan with another ship. The space it has decides which order of stops works. */
+function setShip(id) {
+  state.ship = $("cargo-ship").value = id;
+  renderSelection();
+  replan();
+}
+
+/** Follow the player into the ship they fly, asking first when cargo is recorded aboard another one. */
+function useFlownShip(vehicle) {
+  if (replayView || !ships) return;
+  const result = followShip({
+    ships: [...ships.values()], vehicle, chosen: state.ship, boarded: state.boarded, enabled: state.autoShip,
+    cargoAboard: cargoLots(state.missions).lots.some(({ aboard }) => aboard),
+  });
+  if (!result) return;
+  state.boarded = result.boarded;
+  const { ship, action } = result;
+  if (action === "ask") {
+    persist();
+    toast("You're flying the " + ship.name + ", but your cargo is aboard the " + (ships.get(state.ship)?.name ?? "other ship") + ".",
+      () => setShip(ship.id), "Use the " + ship.name);
+  } else if (action === "switch") {
+    const before = state.ship;
+    setShip(ship.id);
+    toast("Now planning for the " + ship.name, before && (() => setShip(before)));
+  } else persist();
+}
+
+let movingLot = null;
+
+function moveButton(lot, text) {
+  const node = button(text, () => openMove(lot.id), "quiet");
+  node.dataset.control = "move-" + lot.id;
+  node.setAttribute("aria-label", text + ", " + lot.amount + " SCU " + lot.commodity);
+  return node;
+}
+
+function openMove(lotId) {
+  const ship = ships.get(state.ship);
+  const lot = loadPreview?.lots.find(({ id }) => id === lotId);
+  if (!ship || !lot || loadPreview.ship !== ship.id) return;
+  const { loading } = loadPreview;
+  const pins = state.pins[ship.id] ?? {};
+  const spaces = loading.assignments.get(lot.id) ?? [];
+  movingLot = lot.id;
+  const cargo = (lot.boxes?.length ? describeBoxes(lot.boxes) : lot.amount + " SCU") + " " + lot.commodity;
+  $("move-subtitle").textContent = cargo + ", " + state.missions[lot.mission].title;
+  $("move-legend").textContent = lot.aboard ? "Which bay is it in?" : "Which bay should it go in?";
+  $("move-feedback").textContent = "";
+  $("move-auto").hidden = !pins[lot.id];
+  const options = new Map(pinOptions(ship, lot, loading, pins).map((option) => [option.bay, option]));
+  $("move-bays").replaceChildren($("move-legend"), ...ship.bays.map((bay) => {
+    const { fits, reason } = options.get(bay.id);
+    const choice = element("input");
+    choice.type = "radio";
+    choice.name = "move-bay";
+    choice.value = bay.id;
+    choice.disabled = !fits;
+    choice.checked = fits && spaces.length === 1 && spaces[0].bay === bay.id;
+    const label = element("label");
+    label.append(choice, element("span", bay.name), element("span", fits ? bay.capacity + " SCU" : reason));
+    return label;
+  }));
+  const sizes = lot.boxes?.length ? lot.boxes : [{ size: null, count: lot.amount }];
+  $("move-split").open = spaces.length > 1;
+  $("move-split").hidden = sizes.reduce((sum, { count }) => sum + count, 0) < 2;
+  $("move-amounts").replaceChildren(...ship.bays.map((bay) => {
+    const group = element("fieldset");
+    group.append(element("legend", bay.name));
+    const here = spaces.filter((space) => space.bay === bay.id);
+    for (const { size, count } of sizes) {
+      const input = element("input");
+      input.type = "number";
+      input.min = 0;
+      input.max = count;
+      input.inputMode = "numeric";
+      input.dataset.bay = bay.id;
+      if (size) input.dataset.size = size;
+      input.value = here.reduce((sum, space) => sum + (size ?
+        boxSizes(space.placements ?? []).find((box) => box.size === size)?.count ?? 0 : space.amount), 0);
+      const label = element("label", size ? size + " SCU boxes, of " + count : "SCU, of " + count);
+      label.append(input);
+      group.append(label);
+    }
+    return group;
+  }));
+  $("move-dialog").showModal();
+}
+
+/** The bays entered in the open dialog, or a reason they can't be used. */
+function chosenPin(lot) {
+  if (!$("move-split").open) {
+    const bay = document.querySelector("#move-bays input:checked")?.value;
+    if (!bay) return { reason: "Choose a bay." };
+    return { pin: [lot.boxes?.length ?
+      { bay, counts: Object.fromEntries(lot.boxes.map(({ size, count }) => [size, count])) } : { bay, amount: lot.amount }] };
+  }
+  const bays = new Map();
+  const totals = new Map();
+  for (const { value, dataset: { bay, size } } of document.querySelectorAll("#move-amounts input")) {
+    const count = Number(value || 0);
+    if (!Number.isInteger(count) || count < 0) return { reason: "Use whole numbers." };
+    totals.set(size, (totals.get(size) ?? 0) + count);
+    if (count) bays.set(bay, size ? { bay, counts: { ...bays.get(bay)?.counts, [size]: count } } : { bay, amount: count });
+  }
+  for (const [size, total] of totals) {
+    const wanted = size ? lot.boxes.find((box) => box.size === Number(size)).count : lot.amount;
+    if (total !== wanted) {
+      return { reason: size ? "Place all " + wanted + " of the " + size + " SCU boxes. You've placed " + total + "." :
+        "Place all " + wanted + " SCU. You've placed " + total + "." };
+    }
+  }
+  return { pin: [...bays.values()] };
+}
+
+/** Pin a lot to bays, or unpin it with null. Returns why that can't be done, if it can't. */
+function pinLot(lotId, pin) {
+  const ship = state.ship;
+  const before = state.pins[ship] ?? {};
+  const troubles = ({ ignoredPins, unassigned }) => new Map([
+    ...ignoredPins, ...unassigned.filter(({ pinned }) => pinned),
+  ].map(({ lot, reason }) => [lot.id, reason]));
+  const known = troubles(loadPreview.loading);
+  const { [lotId]: removed, ...others } = before;
+  state.pins = { ...state.pins, [ship]: pin ? { ...others, [lotId]: pin } : others };
+  renderRoute();
+  const found = [...troubles(loadPreview.loading)].find(([id]) => id === lotId || !known.has(id));
+  if (pin && found) {
+    state.pins = { ...state.pins, [ship]: before };
+    renderRoute();
+    return found[1] || "That cargo doesn't fit there.";
+  }
+  persist();
+  return null;
+}
+
+function bindMoves() {
+  const dialog = $("move-dialog");
+  const finish = (lotId, message, pin) => {
+    const ship = state.ship;
+    const before = state.pins[ship]?.[lotId] ?? null;
+    const problem = pinLot(lotId, pin);
+    if (problem) {
+      $("move-feedback").textContent = problem;
+      return;
+    }
+    dialog.close();
+    toast(message, () => {
+      if (state.ship === ship && loadPreview?.ship === ship) pinLot(lotId, before);
+    });
+  };
+  $("close-move").addEventListener("click", () => dialog.close());
+  $("move-bays").addEventListener("change", () => {
+    $("move-split").open = false;
+    $("move-feedback").textContent = "";
+  });
+  $("move-auto").addEventListener("click", () => finish(movingLot, "The planner chooses the bay again", null));
+  $("move-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const lot = loadPreview?.lots.find(({ id }) => id === movingLot);
+    if (!lot || loadPreview.ship !== state.ship || !state.plan) {
+      $("move-feedback").textContent = lot ? "The route is being worked out. Try again in a moment." :
+        "This cargo is no longer on the route.";
+      return;
+    }
+    const { pin, reason } = chosenPin(lot);
+    if (reason) $("move-feedback").textContent = reason;
+    else finish(lot.id, lot.commodity + (lot.aboard ? " moved" : " will go") + " to " +
+      nameList(pin.map(({ bay }) => ships.get(state.ship).bays.find(({ id }) => id === bay).name)), pin);
+  });
+}
+
+let proposedRuns = null;
+let runsRequest = 0;
+
+/** Plan some of the missions alone and pack them in the ship, to see whether they fit in one run. */
+async function checkRun(missions, indices, ship) {
+  const chosen = missions.map((mission, index) => indices.includes(index) ? mission : null);
+  const sent = indices.toSorted((a, b) => a - b);
+  const plan = await post("/api/plan", routeRequest(chosen));
+  const stops = plan.stops.map((stop) => ({ ...stop, mission: sent[stop.mission] }));
+  const loading = buildLoadingPlan(ship, cargoLots(chosen).lots, groupVisits(stops, plan.end));
+  return {
+    fits: plan.cargo?.fits !== false && !loading.unassigned.length,
+    failed: [...new Set(loading.unassigned.map(({ lot }) => lot.mission))],
+  };
+}
+
+/** Work out runs that each fit the ship, dividing contracts that are too big for one trip. */
+async function proposeRuns(ship) {
+  let missions = state.missions.map((mission) => ({ ...mission }));
+  let splits = { ...state.splits };
+  const problems = [];
+  // Start from whole contracts, since the trips may have been made for another ship.
+  for (const id of Object.keys(splits)) {
+    const joined = joinParts(missions, splits, id);
+    if (!joined.reason) ({ missions, splits } = joined);
+  }
+  const flyable = (mission) => included(mission) && !stopsDone(mission);
+  const divide = (indices) => {
+    let divided = false;
+    missions = missions.flatMap((mission, index) => {
+      if (!indices.includes(index)) return [mission];
+      const { parts, reason } = splitMission(mission, null, ship, missionId);
+      if (!parts) {
+        problems.push({ id: mission.id, text: mission.title + ": " + reason });
+        return [mission];
+      }
+      splits[mission.id] = state.missions.find(({ id }) => id === mission.id) ?? mission;
+      divided = true;
+      return parts;
+    });
+    return divided;
+  };
+  for (;;) {
+    const failed = new Set(problems.map(({ id }) => id));
+    const indices = missions.flatMap((mission, index) => flyable(mission) && !failed.has(mission.id) ? [index] : []);
+    if (!indices.length) return { missions, splits, problems, runs: [] };
+    const result = await post("/api/runs", routeRequest(missions.map((mission, index) => indices.includes(index) ? mission : null)));
+    const tooLarge = result.too_large.map((index) => indices[index]);
+    if (tooLarge.length) {
+      divide(tooLarge);
+      continue;
+    }
+    const aboard = new Set(cargoLots(missions).lots.filter((lot) => lot.aboard).map(({ mission }) => mission));
+    const checked = await verifyRuns({
+      runs: result.runs.map((run) => run.map((index) => indices[index])),
+      fixed: indices.filter((index) => aboard.has(index)),
+      check: (run) => checkRun(missions, run, ship),
+    });
+    if (checked.tooLarge.length) {
+      divide(checked.tooLarge);
+      continue;
+    }
+    for (const index of checked.unverified) {
+      problems.push({ id: missions[index].id, text: missions[index].title + ": the cargo aboard doesn't fit this ship's bays." });
+    }
+    return { missions, splits, problems, runs: checked.runs };
+  }
+}
+
+const runsBasis = () => JSON.stringify([state.missions, state.splits, state.ship]);
+
+async function openRuns() {
+  const ship = ships.get(state.ship);
+  if (!ship) return;
+  const request = ++runsRequest;
+  const basis = runsBasis();
+  proposedRuns = null;
+  $("apply-runs").hidden = true;
+  $("runs-list").replaceChildren();
+  $("runs-problems").replaceChildren();
+  $("runs-feedback").textContent = "";
+  $("runs-subtitle").textContent = "Working out what fits the " + ship.name + "…";
+  if (!$("runs-dialog").open) $("runs-dialog").showModal();
+  try {
+    const proposal = await proposeRuns(ship);
+    if (request !== runsRequest || !$("runs-dialog").open) return;
+    const { missions, runs, problems } = proposal;
+    const useful = runs.length > 1;
+    if (useful) proposedRuns = { ...proposal, basis };
+    $("apply-runs").hidden = !useful;
+    $("cancel-runs").textContent = useful ? "Cancel" : "Close";
+    $("runs-subtitle").textContent = useful ?
+      "Each run is one load of the " + ship.name + ". Finish one and the next becomes your flight plan." :
+      problems.length ? "These missions couldn't be split." : "Everything fits aboard at once, so there is nothing to split.";
+    $("runs-list").replaceChildren(...(useful ? runs : []).map((run, index) => {
+      const row = element("li");
+      const chosen = missions.map((mission, index) => run.includes(index) ? mission : null);
+      const total = cargoLots(chosen).lots.reduce((sum, { amount }) => sum + amount, 0);
+      const list = element("ul");
+      list.append(...run.map((index) => element("li", missions[index].title)));
+      row.append(element("h3", "Run " + (index + 1)),
+        element("p", plural(run.length, "mission") + (total ? ", " + total + " of " + ship.capacity + " SCU" : "")), list);
+      return row;
+    }));
+    $("runs-problems").replaceChildren(...problems.map(({ text }) => element("li", text)));
+  } catch (error) {
+    if (request !== runsRequest) return;
+    $("runs-subtitle").textContent = "";
+    $("runs-feedback").textContent = error.message;
+  }
+}
+
+function applyRuns() {
+  if (!proposedRuns) return;
+  if (proposedRuns.basis !== runsBasis()) {
+    void openRuns().then(() => {
+      if (proposedRuns) $("runs-feedback").textContent = "Your missions changed, so these runs are new.";
+    });
+    return;
+  }
+  const before = new Map(state.missions.map(({ id, run }) => [id, run]));
+  const known = new Set(Object.keys(state.splits));
+  const rejoined = [...known].some((id) => !proposedRuns.splits[id] || !state.missions.some((mission) =>
+    mission.part?.of === id && proposedRuns.missions.some((other) => other.id === mission.id)));
+  state.missions = assignRuns(proposedRuns.missions, proposedRuns.runs);
+  state.splits = proposedRuns.splits;
+  $("runs-dialog").close();
+  renderMissions();
+  replan();
+  toast("Split into " + plural(proposedRuns.runs.length, "run"), rejoined ? null : () => {
+    for (const id of Object.keys(state.splits).filter((id) => !known.has(id))) {
+      const joined = joinParts(state.missions, state.splits, id);
+      if (!joined.reason) ({ missions: state.missions, splits: state.splits } = joined);
+    }
+    state.missions = clearRuns(state.missions).map((mission) =>
+      before.get(mission.id) ? { ...mission, run: before.get(mission.id) } : mission);
+    renderMissions();
+    replan();
+  });
+}
+
+function joinTrips(id) {
+  const joined = joinParts(state.missions, state.splits, id);
+  if (joined.reason) {
+    toast(joined.reason);
+    return;
+  }
+  ({ missions: state.missions, splits: state.splits } = joined);
+  renderMissions();
+  replan();
+  toast(state.missions.find((mission) => mission.id === id).title + " is one mission again");
+}
+
+function bindRuns() {
+  for (const id of ["open-runs", "menu-runs"]) $(id).addEventListener("click", () => {
+    if ($("mission-menu").matches(":popover-open")) $("mission-menu").hidePopover();
+    void openRuns();
+  });
+  for (const id of ["close-runs", "cancel-runs"]) $(id).addEventListener("click", () => $("runs-dialog").close());
+  $("runs-dialog").addEventListener("close", () => { runsRequest += 1; });
+  $("apply-runs").addEventListener("click", applyRuns);
+  $("clear-runs").addEventListener("click", () => {
+    $("mission-menu").hidePopover();
+    const before = new Map(state.missions.map(({ id, run }) => [id, run]));
+    state.missions = clearRuns(state.missions);
+    renderMissions();
+    replan();
+    toast("Everything is on one route", () => {
+      state.missions = state.missions.map((mission) => before.get(mission.id) ? { ...mission, run: before.get(mission.id) } : mission);
+      renderMissions();
+      replan();
+    });
+  });
+}
+
+/** Offer to split the route when its cargo can't be carried as planned. */
+function renderRunBanner(loading) {
+  const ship = ships.get(state.ship);
+  if (ship && !loading) return;
+  const waiting = loading?.unassigned.filter(({ pinned }) => !pinned) ?? [];
+  const tight = Boolean(ship) && (state.plan?.cargo?.fits === false || waiting.length > 0);
+  $("run-banner").hidden = !tight;
+  if (!tight) {
+    $("run-message").textContent = "";
+    return;
+  }
+  const loads = new Map();
+  for (const { mission, amount } of loadPreview.lots) loads.set(mission, (loads.get(mission) ?? 0) + amount);
+  const big = [...loads].find(([, amount]) => amount > ship.capacity);
+  const message = big ? state.missions[big[0]].title + " is " + big[1] + " SCU, more than the " + ship.name + " can carry in one trip." :
+    "The cargo on this route doesn't all fit the " + ship.name + ".";
+  if ($("run-message").textContent !== message) $("run-message").textContent = message;
+}
+
+function renderEarnings() {
+  const { session, today, all, missing, perHour } = summarize(state.earnings, { now: Date.now() });
+  const any = state.earnings.length > 0;
+  $("earnings-empty").hidden = any;
+  $("earnings-note").textContent = "The game's log doesn't say what a contract paid. The amount is read from your aUEC balance " +
+    "when the game connection is on, and you can enter or correct it here." +
+    (missing ? " " + plural(missing, "mission") + (missing === 1 ? " has" : " have") + " no amount yet." : "");
+  const totals = [["This session", session.total], ["Today", today.total], ["Everything listed", all.total],
+    ...(perHour ? [["Per hour, this session", perHour]] : [])];
+  $("earnings-totals").replaceChildren(...(any ? totals : []).map(([label, amount]) => {
+    const group = element("div");
+    group.append(element("dt", label), element("dd", formatAmount(amount) + " aUEC"));
+    return group;
+  }));
+  // Leave the rows alone while an amount is being typed.
+  if ($("earnings-list").contains(document.activeElement) && document.activeElement.matches("input")) return;
+  updateList("earnings-list", state.earnings.map((entry) => {
+    const row = element("li");
+    row.dataset.key = entry.id;
+    const detail = element("div");
+    const when = new Date(entry.at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+    detail.append(element("strong", entry.title), element("p", when + (entry.amount === null ? ", amount unknown" : ""), "note"));
+    const amount = element("input");
+    amount.value = formatAmount(entry.amount);
+    amount.placeholder = "Amount";
+    amount.inputMode = "decimal";
+    amount.maxLength = 20;
+    amount.setAttribute("aria-label", "What " + entry.title + " paid, in aUEC");
+    amount.addEventListener("change", () => {
+      const value = parseAmount(amount.value);
+      if (value === null && amount.value.trim()) {
+        amount.setAttribute("aria-invalid", "true");
+        toast("Enter an amount such as 125,000 or 125k.");
+        return;
+      }
+      amount.removeAttribute("aria-invalid");
+      amount.value = formatAmount(value);
+      state.earnings = setAmount(state.earnings, entry.id, value);
+      persist();
+      renderEarnings();
+    });
+    amount.addEventListener("blur", () => setTimeout(renderEarnings));
+    row.append(detail, amount, iconButton("trash", "Remove " + entry.title + " from earnings", () => {
+      state.earnings = removeEntry(state.earnings, entry.id);
+      persist();
+      renderEarnings();
+      toast(entry.title + " removed from earnings", () => {
+        state.earnings = [entry, ...removeEntry(state.earnings, entry.id)].sort((a, b) => b.at - a.at);
+        persist();
+        renderEarnings();
+      });
+    }));
+    return row;
+  }));
+}
+
+let runningVersion = null;
+let updateTimer;
+
+function renderUpdate(status) {
+  const { version, state: phase, latest, url, message, automatic, can_install: canInstall } = status;
+  runningVersion ??= version;
+  if (version !== runningVersion) {
+    // The app restarted as another version, so this page is out of date. Wait for an open form.
+    if (!document.querySelector("dialog[open]:not(#update-dialog)")) location.reload();
+    return;
+  }
+  const ready = phase === "installed";
+  const available = phase === "available" || phase === "failed" && Boolean(latest) && latest !== version;
+  $("update-label").textContent = ready ? "Restart to update" : available ? "Update available" : "";
+  $("open-update").classList.toggle("quiet", !ready && !available);
+  $("open-update").setAttribute("aria-label", $("update-label").textContent || "App updates");
+  $("update-status").dataset.phase = phase;
+  $("update-status").textContent = message ?? {
+    off: "You have version " + version + ". Update checks are turned off.",
+    current: "You have the latest version, " + version + ".",
+    available: "Version " + latest + " is available. You have " + version + ".",
+    downloading: "Downloading version " + latest + "…",
+    installed: "Version " + latest + " is ready. It starts the next time you open the app.",
+    failed: "The update couldn't be installed. You still have version " + version + ".",
+  }[phase];
+  $("restart-update").hidden = $("restart-note").hidden = !ready;
+  $("install-update").hidden = !available || !canInstall;
+  $("check-update").hidden = ready || phase === "downloading" || phase === "off";
+  $("update-link").hidden = !url;
+  if (url) $("update-link").href = url;
+  $("auto-update").checked = automatic;
+  $("auto-update").disabled = phase === "off" || !canInstall;
+}
+
+async function updateRequest(path = "", options) {
+  clearTimeout(updateTimer);
+  let delay = 10 * 60_000;
+  try {
+    const response = await fetch("/api/update" + path, { cache: "no-store", ...options });
+    const result = await response.json().catch(() => null);
+    if (!response.ok || !result) throw new Error(result?.error ?? "The companion could not check for updates.");
+    renderUpdate(result);
+    if ($("update-dialog").open || result.state === "downloading") delay = 2000;
+  } catch (error) {
+    if ($("update-dialog").open) $("update-status").textContent = error.message;
+  }
+  updateTimer = setTimeout(updateRequest, delay);
+}
+
+/** Restart into the new version, then load its page once it answers. */
+async function restartForUpdate() {
+  $("restart-update").disabled = true;
+  try {
+    await post("/api/update/restart", {});
+    $("update-status").textContent = "Restarting…";
+    clearTimeout(updateTimer);
+    for (let attempt = 0; attempt < 60; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const status = await fetch("/api/update", { cache: "no-store" }).then((response) => response.json()).catch(() => null);
+      if (status?.version && status.version !== runningVersion) {
+        location.reload();
+        return;
+      }
+    }
+    $("update-status").textContent = "The app hasn't come back yet. Open Star Map Companion again to finish the update.";
+  } catch (error) {
+    $("update-status").textContent = error.message;
+  }
+  $("restart-update").disabled = false;
+}
+
+function bindUpdates() {
+  $("open-update").hidden = pairedView || replayView;
+  if (pairedView || replayView) return;
+  const dialog = $("update-dialog");
+  $("open-update").addEventListener("click", () => {
+    dialog.showModal();
+    void updateRequest();
+  });
+  $("close-update").addEventListener("click", () => dialog.close());
+  $("check-update").addEventListener("click", () => {
+    $("update-status").textContent = "Checking…";
+    void updateRequest("/check", { method: "POST" });
+  });
+  $("install-update").addEventListener("click", () => void updateRequest("/install", { method: "POST" }));
+  $("restart-update").addEventListener("click", () => void restartForUpdate());
+  $("auto-update").addEventListener("change", () => void updateRequest("", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ automatic: $("auto-update").checked }),
+  }));
+  void updateRequest();
+}
+
 function bind() {
   $("toast-action").addEventListener("click", undoLast);
   document.addEventListener("keydown", (event) => {
-    if (!toastUndo || event.key.toLowerCase() !== "z" || !(event.ctrlKey || event.metaKey) || event.shiftKey) return;
+    if (!toastUndo || $("toast-action").textContent !== "Undo" || event.key.toLowerCase() !== "z" || !(event.ctrlKey || event.metaKey) || event.shiftKey) return;
     if (event.target.closest("dialog, textarea, input:not([type=checkbox])")) return;
     event.preventDefault();
     undoLast();
@@ -1330,11 +2017,16 @@ function bind() {
     state.end = $("end-location").value;
     replan();
   });
-  $("cargo-ship").addEventListener("change", () => {
-    state.ship = $("cargo-ship").value;
+  $("cargo-ship").addEventListener("change", () => setShip($("cargo-ship").value));
+  $("auto-ship").addEventListener("change", () => {
+    state.autoShip = $("auto-ship").checked;
+    state.boarded = null;
     persist();
-    renderRoute();
+    useFlownShip(snapshot?.vehicle);
   });
+  bindMoves();
+  bindRuns();
+  bindUpdates();
   $("choose-ship").addEventListener("click", () => {
     $("cargo-ship").focus();
     try {
@@ -1409,6 +2101,11 @@ function bind() {
   $("mission-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const title = $("mission-title").value.trim();
+    const reward = parseAmount($("mission-reward").value);
+    if (reward === null && $("mission-reward").value.trim()) {
+      $("mission-feedback").textContent = "Enter the reward as an amount such as 125,000 or 125k.";
+      return;
+    }
     let pickups;
     let deliveries;
     try {
@@ -1446,13 +2143,13 @@ function bind() {
       return;
     }
     if (editingMission) {
-      Object.assign(editingMission, { title, pickups, deliveries, followObjective: false });
+      Object.assign(editingMission, { title, pickups, deliveries, followObjective: false, reward: reward ?? undefined });
       if (editingMission.log) {
         editingMission.log.reviewed = true;
         editingMission.log.needsReview = false;
       }
     } else {
-      state.missions.push({ id: missionId(), title, pickups, deliveries });
+      state.missions.push({ id: missionId(), title, pickups, deliveries, reward: reward ?? undefined });
     }
     toast(title + (editingMission ? " saved" : " added"));
     missionDialog.close();
@@ -1559,13 +2256,12 @@ try {
     attachCargoEditor(picker, role);
   }
   const stored = savedPlan(replayView);
-  const initialPlan = pairedView && !stored ? await fetch("/api/mobile-plan")
-    .then((response) => response.ok ? response.json() : null).catch(() => null) : null;
-  restore(stored ?? (replayView ? { start: state.start, ...savedPlan(), missions: [], placements: {}, followGame: false } : initialPlan));
+  restore(stored ?? (replayView ? { start: state.start, ...savedPlan(), missions: [], placements: {}, followGame: false } : null));
   showView();
   $("start").value = state.start;
   $("end-location").value = state.end;
   $("cargo-ship").value = state.ship;
+  $("auto-ship").checked = state.autoShip;
   bind();
   renderMissions();
   renderLocationFollow();
@@ -1575,6 +2271,8 @@ try {
     replan();
     if (replayView) describeReplayQueue();
     else {
+      // Learn what other devices did before reacting to the game.
+      await startPlanSync();
       live.resume();
       void syncGameLog();
       setInterval(syncGameLog, 6000);

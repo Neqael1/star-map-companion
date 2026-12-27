@@ -32,6 +32,8 @@
     <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="19" cy="12" r="1.3" fill="currentColor"/></symbol>
     <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M4 9.3h16M4 14.7h16M9.3 4v16M14.7 4v16"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M8 10l4 4 4-4"/></symbol>
+    <symbol id="i-earnings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v10M15 9.2c-.6-.8-1.7-1.2-3-1.2-1.7 0-2.9.8-2.9 2s1.2 1.7 2.9 2 3 .8 3 2.1-1.3 2-3 2c-1.4 0-2.5-.5-3.1-1.4"/></symbol>
+    <symbol id="i-update" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
   </svg>
 
@@ -45,8 +47,10 @@
       <a href="#map" data-nav="map"><svg class="icon" aria-hidden="true"><use href="#i-map"/></svg><span>Map</span></a>
       <a href="#cargo" data-nav="cargo"><svg class="icon" aria-hidden="true"><use href="#i-cargo"/></svg><span>Cargo</span></a>
       <a href="#missions" data-nav="missions"><svg class="icon" aria-hidden="true"><use href="#i-missions"/></svg><span>Missions</span><span id="mission-badge" class="badge" hidden></span></a>
+      <a href="#earnings" data-nav="earnings"><svg class="icon" aria-hidden="true"><use href="#i-earnings"/></svg><span>Earnings</span></a>
     </nav>
     <div class="app-actions">
+      <button type="button" id="open-update" class="button quiet" aria-label="App updates" title="App updates"><svg class="icon" aria-hidden="true"><use href="#i-update"/></svg><span id="update-label"></span></button>
       <button type="button" id="open-telemetry" class="button quiet connection" data-phase="idle"><i aria-hidden="true"></i><span id="connection-label">Connect game</span></button>
       <button type="button" id="open-mobile" class="button quiet" aria-label="Open on phone"><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg><span>Phone</span></button>
     </div>
@@ -74,6 +78,10 @@
         <p><span id="route-count"></span><span id="route-cost"></span></p>
       </div>
 
+      <div id="run-banner" class="run-banner" hidden>
+        <p id="run-message" role="status"></p>
+        <button type="button" id="open-runs" class="button">Split into runs</button>
+      </div>
       <div class="timeline">
         <div class="terminal">
           <label for="start">Start</label>
@@ -121,6 +129,7 @@
       <div class="ship-head">
         <label for="cargo-ship">Ship</label>
         <select id="cargo-ship"><option value="">Choose a ship</option></select>
+        <label class="switch"><input type="checkbox" role="switch" id="auto-ship" checked>Use the ship I'm flying</label>
         <div id="ship-load" class="ship-load" hidden>
           <progress id="ship-load-bar"></progress>
           <p id="loading-status" role="status"></p>
@@ -186,6 +195,8 @@
           <button type="button" id="new-mission" class="button primary"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add mission</button>
           <button type="button" id="mission-menu-button" class="icon-button" popovertarget="mission-menu" aria-label="More mission options" title="More"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
           <div id="mission-menu" class="menu" popover>
+            <button type="button" id="menu-runs" hidden>Split into runs</button>
+            <button type="button" id="clear-runs" hidden>Fly everything in one run</button>
             <button type="button" id="restore-hauls" hidden>Restore removed missions</button>
             <a id="open-recent-missions" href="/?queue=recent#missions">Try the planner with recent missions</a>
           </div>
@@ -207,8 +218,23 @@
         </div>
       </div>
     </section>
+
+    <section class="view missions-view" id="earnings-view" data-panel="earnings" aria-labelledby="earnings-title">
+      <div class="page">
+        <div class="page-head"><h2 id="earnings-title">Earnings</h2></div>
+        <p id="earnings-note" class="note"></p>
+        <dl id="earnings-totals" class="totals"></dl>
+        <ul id="earnings-list" class="earnings"></ul>
+        <div id="earnings-empty" class="empty" hidden>
+          <h3>Nothing earned yet</h3>
+          <p>Complete a mission and what it paid appears here.</p>
+        </div>
+      </div>
+    </section>
   </main>
 
+
+  <p id="sync-status" class="sync-status" role="status" hidden></p>
 
   <dialog id="mission-dialog" aria-labelledby="mission-dialog-title">
     <form id="mission-form">
@@ -225,6 +251,7 @@
           <button type="button" id="apply-contract-text" class="button">Fill in the stops</button>
         </details>
         <label class="field">Mission name<input id="mission-title" maxlength="100" placeholder="Medical supplies" autocomplete="off" required></label>
+        <label class="field">Reward in aUEC, if you know it<input id="mission-reward" inputmode="decimal" maxlength="16" placeholder="125,000" autocomplete="off"></label>
         <fieldset class="leg pickup-fields">
           <legend>Pick up from</legend>
           <div class="leg-row"><div class="field"><div id="pickup"></div></div></div>
@@ -286,13 +313,66 @@
     </div>
   </dialog>
 
+  <dialog id="move-dialog" aria-labelledby="move-title">
+    <form id="move-form">
+      <div class="dialog-head">
+        <div><h2 id="move-title">Move cargo</h2><p id="move-subtitle"></p></div>
+        <button type="button" id="close-move" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </div>
+      <div class="dialog-body">
+        <fieldset id="move-bays" class="bay-choices"><legend id="move-legend">Which bay is it in?</legend></fieldset>
+        <details id="move-split">
+          <summary>It's spread over several bays</summary>
+          <div id="move-amounts" class="bay-amounts"></div>
+        </details>
+      </div>
+      <div class="dialog-foot">
+        <p id="move-feedback" role="status"></p>
+        <button type="button" id="move-auto" class="button quiet" hidden>Let the planner choose</button>
+        <button type="submit" class="button primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="runs-dialog" aria-labelledby="runs-title">
+    <div class="dialog-head">
+      <div><h2 id="runs-title">Split into runs</h2><p id="runs-subtitle"></p></div>
+      <button type="button" id="close-runs" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="dialog-body"><ol id="runs-list" class="runs"></ol><ul id="runs-problems" class="runs-problems"></ul></div>
+    <div class="dialog-foot">
+      <p id="runs-feedback" role="status"></p>
+      <button type="button" id="cancel-runs" class="button quiet">Cancel</button>
+      <button type="button" id="apply-runs" class="button primary">Use these runs</button>
+    </div>
+  </dialog>
+
+  <dialog id="update-dialog" aria-labelledby="update-title">
+    <div class="dialog-head">
+      <h2 id="update-title">App updates</h2>
+      <button type="button" id="close-update" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="dialog-body">
+      <p id="update-status" class="connection-state" role="status"></p>
+      <div class="telemetry-controls">
+        <button type="button" id="restart-update" class="button primary" hidden>Restart now</button>
+        <button type="button" id="install-update" class="button primary" hidden>Install it</button>
+        <a id="update-link" class="button" target="_blank" rel="noopener" hidden>What's new</a>
+        <button type="button" id="check-update" class="button">Check now</button>
+      </div>
+      <p id="restart-note" class="note" hidden>Your plan is kept. Phones need to scan the code again, and a game passphrase you chose not to remember has to be entered again.</p>
+      <label class="switch"><input type="checkbox" role="switch" id="auto-update">Install updates automatically</label>
+      <p class="note">New versions are downloaded in the background and used the next time the app starts. It never restarts by itself.</p>
+    </div>
+  </dialog>
+
   <dialog id="mobile-dialog" aria-labelledby="mobile-title">
     <div class="dialog-head">
       <h2 id="mobile-title">Open on your phone</h2>
       <button type="button" id="close-mobile" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
     <div id="mobile-share-controls" class="dialog-body">
-      <p>Works with a phone or tablet on the same Wi-Fi as this computer.</p>
+      <p>Works with a phone or tablet on the same Wi-Fi as this computer. Both show the same live plan, so a change on one appears on the other.</p>
       <div id="mobile-share-preview" class="mobile-share-preview" hidden>
         <div id="mobile-share-qr" class="mobile-share-qr" aria-label="QR code to open the companion on your phone"></div>
         <label class="field">Or open this link<input id="mobile-share-url" type="url" readonly></label>

@@ -1,7 +1,8 @@
 //! One background poller owns the credential and game connection. Browsers only
 //! receive the public status and can disconnect without stopping the poller.
 use std::{
-    sync::{Arc, mpsc as blocking},
+    collections::VecDeque,
+    sync::{Arc, Mutex, PoisonError, mpsc as blocking},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -11,7 +12,10 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-use crate::telemetry::{self, Snapshot};
+use crate::{
+    game_log::EndedMission,
+    telemetry::{self, Snapshot},
+};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_RETRY: Duration = Duration::from_secs(30);
@@ -62,6 +66,112 @@ impl TelemetryStatus {
     }
 }
 
+/// The game doesn't say what a contract paid, so its pay is read from the balance.
+/// The money can arrive a little before or after the log says the contract ended.
+const PAID_BEFORE_MS: i64 = 5_000;
+const PAID_AFTER_MS: i64 = 15_000;
+/// Two contracts closer than this could each have caused the same change.
+const CONTRACT_SPACING_MS: i64 = PAID_BEFORE_MS + PAID_AFTER_MS;
+/// Answer only once no later contract or log line can change the answer.
+const SETTLED_MS: i64 = CONTRACT_SPACING_MS + 5_000;
+/// One missed poll leaves a longer gap than this between two readings.
+const MAX_READING_GAP_MS: i64 = 5_000;
+const MAX_BALANCES: usize = 500;
+
+/// A balance and the times it was first and last seen without a change between.
+#[derive(Clone, Copy)]
+struct Balance {
+    amount: i64,
+    from: i64,
+    to: i64,
+    /// Polling went on without a gap since the balance before this one.
+    joined: bool,
+}
+
+/// How the player's balance changed since the companion started, kept in memory only.
+#[derive(Clone, Default)]
+pub struct BalanceHistory {
+    balances: VecDeque<Balance>,
+    interrupted: bool,
+}
+
+impl BalanceHistory {
+    /// Note that the balance can have changed unseen since the last reading.
+    fn interrupt(&mut self) {
+        self.interrupted = true;
+    }
+
+    fn record(&mut self, amount: Option<i64>, now: i64) {
+        let Some(amount) = amount else {
+            return self.interrupt();
+        };
+        if self.balances.back().is_some_and(|last| last.to > now) {
+            // The clock was set back, so the earlier times mean nothing now.
+            self.balances.clear();
+        }
+        let interrupted = std::mem::take(&mut self.interrupted);
+        let last = self.balances.back_mut();
+        let joined = !interrupted
+            && last
+                .as_ref()
+                .is_some_and(|last| now - last.to <= MAX_READING_GAP_MS);
+        match last {
+            Some(last) if joined && last.amount == amount => last.to = now,
+            _ => {
+                self.balances.push_back(Balance {
+                    amount,
+                    from: now,
+                    to: now,
+                    joined,
+                });
+                if self.balances.len() > MAX_BALANCES {
+                    self.balances.pop_front();
+                }
+            }
+        }
+    }
+
+    /// The increase around `at`, if it is the only change and nothing went unseen.
+    fn increase_around(&self, at: i64) -> Option<i64> {
+        let (start, end) = (at - PAID_BEFORE_MS, at + PAID_AFTER_MS);
+        if self.balances.front()?.from > start || self.balances.back()?.to < at + SETTLED_MS {
+            return None;
+        }
+        let mut increase = None;
+        for (before, after) in self.balances.iter().zip(self.balances.iter().skip(1)) {
+            // The change happened at some moment between these two readings.
+            if after.from < start || before.to > end {
+                continue;
+            }
+            if !after.joined || increase.is_some() {
+                return None;
+            }
+            increase = Some(after.amount - before.amount);
+        }
+        increase.filter(|amount| *amount > 0)
+    }
+
+    /// Fill in what each completed contract paid, where only that contract can explain it.
+    pub fn credit(&self, ended: &mut [EndedMission]) {
+        let times: Vec<_> = ended
+            .iter()
+            .map(|mission| (mission.id.clone(), mission.at))
+            .collect();
+        for mission in ended.iter_mut() {
+            let Some(at) = mission.at.filter(|_| mission.outcome == "Complete") else {
+                continue;
+            };
+            let alone = times.iter().all(|(id, other)| {
+                *id == mission.id
+                    || other.is_none_or(|other| (other - at).abs() > CONTRACT_SPACING_MS)
+            });
+            if alone {
+                mission.earned = self.increase_around(at);
+            }
+        }
+    }
+}
+
 enum Change {
     Configure(String, bool, bool),
     Pause,
@@ -75,6 +185,7 @@ type Command = (Change, oneshot::Sender<Result<TelemetryStatus, String>>);
 pub struct TelemetryService {
     commands: mpsc::Sender<Command>,
     status: watch::Receiver<TelemetryStatus>,
+    balances: Arc<Mutex<BalanceHistory>>,
 }
 
 impl TelemetryService {
@@ -94,8 +205,10 @@ impl TelemetryService {
             message: "Checking for a saved telemetry passphrase…".into(),
             ..Default::default()
         });
+        let balances = Arc::new(Mutex::new(BalanceHistory::default()));
+        let history = balances.clone();
         tokio::spawn(async move {
-            let mut worker = Worker::restore(vault).await;
+            let mut worker = Worker::restore(vault, history).await;
             publish.send_replace(worker.status.clone());
             let mut next_poll = Instant::now();
             let mut delay = POLL_INTERVAL;
@@ -125,7 +238,19 @@ impl TelemetryService {
                 }
             }
         });
-        Self { commands, status }
+        Self {
+            commands,
+            status,
+            balances,
+        }
+    }
+
+    /// The balances seen so far. They are not part of the status, which devices poll.
+    pub fn balances(&self) -> BalanceHistory {
+        self.balances
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub async fn status(&self) -> TelemetryStatus {
@@ -190,12 +315,14 @@ struct Worker {
     vault: Vault,
     passphrase: Option<Arc<str>>,
     status: TelemetryStatus,
+    balances: Arc<Mutex<BalanceHistory>>,
 }
 
 impl Worker {
-    async fn restore(vault: Vault) -> Self {
+    async fn restore(vault: Vault, balances: Arc<Mutex<BalanceHistory>>) -> Self {
         let mut worker = Self {
             vault,
+            balances,
             passphrase: None,
             status: TelemetryStatus {
                 phase: "idle",
@@ -227,7 +354,12 @@ impl Worker {
         worker
     }
 
+    fn update_balances(&self, update: impl FnOnce(&mut BalanceHistory)) {
+        update(&mut self.balances.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
     async fn apply(&mut self, change: Change) -> Result<(), String> {
+        self.update_balances(BalanceHistory::interrupt);
         match change {
             Change::Configure(phrase, remember, enabled) => {
                 self.passphrase = Some(phrase.into());
@@ -251,6 +383,7 @@ impl Worker {
             }
             Change::Forget => {
                 self.passphrase = None;
+                self.update_balances(|balances| *balances = BalanceHistory::default());
                 self.status.configured = false;
                 self.status.connection(false);
                 self.remove_saved().await;
@@ -309,16 +442,19 @@ impl Worker {
     }
 
     async fn record(&mut self, result: Result<Snapshot, String>) -> bool {
+        if result.is_err() {
+            self.update_balances(BalanceHistory::interrupt);
+        }
         match result {
             Ok(snapshot) => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                self.update_balances(|balances| balances.record(snapshot.balance, now as i64));
                 self.status.snapshot = Some(snapshot);
                 self.status.received = Some(Instant::now());
-                self.status.updated_at = Some(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64,
-                );
+                self.status.updated_at = Some(now);
                 self.status
                     .set_phase("connected", "Live telemetry connected.");
                 false
@@ -416,8 +552,167 @@ fn keyring_operation(operation: Operation) -> Stored {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use tokio::time::pause;
+
+    const DONE: i64 = 1_000_000;
+
+    /// A reading every 3 seconds around DONE, with the balance at each time in seconds.
+    fn polled(balance: impl Fn(i64) -> Option<i64>) -> BalanceHistory {
+        let mut history = BalanceHistory::default();
+        for second in (-30..=60).step_by(3) {
+            history.record(balance(second), DONE + second * 1000);
+        }
+        history
+    }
+
+    fn ended(id: &str, outcome: &str, second: i64) -> EndedMission {
+        EndedMission {
+            id: id.into(),
+            outcome: outcome.into(),
+            at: Some(DONE + second * 1000),
+            earned: None,
+        }
+    }
+
+    fn earned<const N: usize>(
+        history: &BalanceHistory,
+        mut missions: [EndedMission; N],
+    ) -> [Option<i64>; N] {
+        history.credit(&mut missions);
+        missions.map(|mission| mission.earned)
+    }
+
+    /// 500 at first, and `amounts` more from each given second on.
+    fn paid(amounts: &[(i64, i64)]) -> BalanceHistory {
+        polled(|second| {
+            let received = amounts.iter().filter(|(from, _)| second >= *from);
+            Some(500 + received.map(|(_, amount)| amount).sum::<i64>())
+        })
+    }
+
+    #[test]
+    fn a_single_increase_beside_a_single_completion_is_its_pay() {
+        for second in [-3, 0, 3, 12] {
+            let history = paid(&[(second, 48_000)]);
+            assert_eq!(
+                earned(&history, [ended("a", "Complete", 0)]),
+                [Some(48_000)]
+            );
+        }
+        // Changes well before or after it belong to something else.
+        let history = paid(&[(-15, -900), (3, 48_000), (24, 70)]);
+        assert_eq!(
+            earned(
+                &history,
+                [ended("old", "Complete", -500), ended("a", "Complete", 0)]
+            ),
+            [None, Some(48_000)]
+        );
+    }
+
+    #[test]
+    fn a_completion_that_something_else_could_explain_is_not_credited() {
+        let complete = || ended("a", "Complete", 0);
+        for amounts in [
+            &[][..],
+            &[(3, -200)],
+            &[(3, 48_000), (9, 100)],
+            &[(3, 48_000), (9, -48_000)],
+            &[(-3, -100), (3, 48_000)],
+            &[(30, 48_000)],
+        ] {
+            assert_eq!(earned(&paid(amounts), [complete()]), [None], "{amounts:?}");
+        }
+        let history = paid(&[(3, 48_000)]);
+        for second in [-20, -8, 0, 5, 20] {
+            for outcome in ["Complete", "Abandon", "Fail"] {
+                let [earned, _] = earned(&history, [complete(), ended("b", outcome, second)]);
+                assert_eq!(earned, None, "{outcome} at {second}");
+            }
+        }
+        for outcome in ["Fail", "Abandon", ""] {
+            assert_eq!(earned(&history, [ended("a", outcome, 0)]), [None]);
+        }
+        let mut undated = complete();
+        undated.at = None;
+        assert_eq!(earned(&history, [undated]), [None]);
+        // The same contract logged twice is still one contract.
+        assert_eq!(
+            earned(&history, [complete(), complete()]),
+            [Some(48_000), Some(48_000)]
+        );
+    }
+
+    #[test]
+    fn a_gap_in_polling_leaves_the_pay_unknown() {
+        let after = |second| if second >= 3 { 48_500 } else { 500 };
+        let read = |lost: &dyn Fn(i64) -> bool| {
+            earned(
+                &polled(|second| (!lost(second)).then(|| after(second))),
+                [ended("a", "Complete", 0)],
+            )
+        };
+        assert_eq!(read(&|_| false), [Some(48_000)]);
+        for missed in [-3, 0, 3, 6, 15] {
+            assert_eq!(read(&|second| second == missed), [None], "{missed}");
+        }
+        // Started or stopped polling too close to the completion.
+        assert_eq!(read(&|second| second < 0), [None]);
+        assert_eq!(read(&|second| second > 21), [None]);
+        // A gap elsewhere doesn't matter.
+        assert_eq!(read(&|second| second < -9 || second == 30), [Some(48_000)]);
+
+        let mut slow = BalanceHistory::default();
+        for second in (-30..=60).step_by(6) {
+            slow.record(Some(after(second)), DONE + second * 1000);
+        }
+        assert_eq!(earned(&slow, [ended("a", "Complete", 0)]), [None]);
+    }
+
+    #[test]
+    fn pay_is_reported_once_it_can_no_longer_become_ambiguous() {
+        let mut history = BalanceHistory::default();
+        for second in (-30..=60).step_by(3) {
+            let amount = if second >= 3 { 48_500 } else { 500 };
+            history.record(Some(amount), DONE + second * 1000);
+            let expected = (second * 1000 >= SETTLED_MS).then_some(48_000);
+            assert_eq!(
+                earned(&history, [ended("a", "Complete", 0)]),
+                [expected],
+                "{second}"
+            );
+        }
+    }
+
+    #[test]
+    fn balance_history_is_bounded_and_survives_a_clock_change() {
+        let mut history = BalanceHistory::default();
+        for reading in 0..2_000 {
+            history.record(Some(reading), reading * 3_000);
+        }
+        assert_eq!(history.balances.len(), MAX_BALANCES);
+        for _ in 0..2_000 {
+            history.record(Some(2_000), 6_000_000);
+        }
+        assert_eq!(history.balances.len(), MAX_BALANCES);
+        history.record(Some(1), 0);
+        assert_eq!(history.balances.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn polls_feed_the_history_until_the_connection_is_forgotten() {
+        let service = TelemetryService::start(Memory::default().vault(), |_| async {
+            Ok(Snapshot {
+                balance: Some(500),
+                ..Snapshot::default()
+            })
+        });
+        service.configure("a".into(), false, true).await.unwrap();
+        phase(&service, "connected").await;
+        assert_eq!(service.balances().balances[0].amount, 500);
+        service.forget().await;
+        assert!(service.balances().balances.is_empty());
+    }
 
     #[derive(Clone, Default)]
     struct Memory(Arc<Mutex<Option<String>>>);

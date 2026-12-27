@@ -2,7 +2,8 @@ use std::future::pending;
 
 /// Resolve only when the player chooses Quit. A missing desktop or failed
 /// status notifier must not shut down a working browser or phone session.
-pub async fn run(url: String) {
+/// After an update restart the player's page is already open, so `open_page` is false.
+pub async fn run(url: String, open_page: bool) {
     #[cfg(target_os = "linux")]
     if !["WAYLAND_DISPLAY", "DISPLAY"]
         .iter()
@@ -19,7 +20,9 @@ pub async fn run(url: String) {
         let thread = std::thread::Builder::new()
             .name("companion-tray".into())
             .spawn(move || {
-                desktop::open_browser(&url);
+                if open_page {
+                    desktop::open_browser(&url);
+                }
                 match desktop::run(url) {
                     Ok(()) => _ = quit.send(()),
                     Err(error) => eprintln!("System tray unavailable: {error}"),
@@ -33,8 +36,15 @@ pub async fn run(url: String) {
     }
 
     #[cfg(not(any(target_os = "linux", windows)))]
-    let _ = url;
+    let _ = (url, open_page);
     pending().await
+}
+
+/// Take the icon down before the program is replaced. Windows would keep
+/// showing a dead one, and on Linux the new process reuses its D-Bus name.
+pub fn close() {
+    #[cfg(any(target_os = "linux", windows))]
+    desktop::close();
 }
 
 /// Open the companion for the player, or tell them where to find it.
@@ -56,11 +66,29 @@ pub fn show_error(message: &str) {
 
 #[cfg(any(target_os = "linux", windows))]
 mod desktop {
-    use std::{error::Error, io::Cursor};
+    use std::{
+        error::Error,
+        io::Cursor,
+        sync::{Mutex, PoisonError, mpsc},
+        time::Duration,
+    };
     use tray_icon::{
         Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
         menu::{Menu, MenuEvent, MenuItem},
     };
+
+    /// How to end the icon's loop from another thread, and a channel that
+    /// disconnects once the icon is gone.
+    type Closer = (Box<dyn Fn() + Send>, mpsc::Receiver<()>);
+    static CLOSER: Mutex<Option<Closer>> = Mutex::new(None);
+
+    pub fn close() {
+        let closer = CLOSER.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((end, gone)) = closer {
+            end();
+            let _ = gone.recv_timeout(Duration::from_secs(1));
+        }
+    }
 
     pub fn open_browser(url: &str) {
         if let Err(error) = open::that_detached(url) {
@@ -118,6 +146,8 @@ mod desktop {
                 open_browser(&click_url);
             }
         }));
+        // Declared before the icon, so it is dropped after it.
+        let (_showing, gone) = mpsc::channel::<()>();
         let _tray = TrayIconBuilder::new()
             .with_id(env!("CARGO_PKG_NAME"))
             .with_tooltip("Star Map Companion")
@@ -133,10 +163,36 @@ mod desktop {
             }
             event.id() == quit.id()
         };
+        let closer = |end| {
+            *CLOSER.lock().unwrap_or_else(PoisonError::into_inner) = Some((end, gone));
+        };
         #[cfg(target_os = "linux")]
-        while !handle(MenuEvent::receiver().recv()?) {}
+        {
+            let (events, inbox) = mpsc::channel();
+            let end = events.clone();
+            closer(Box::new(move || _ = end.send(None)));
+            MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
+                _ = events.send(Some(event));
+            })));
+            while let Some(event) = inbox.recv()? {
+                if handle(event) {
+                    break;
+                }
+            }
+        }
         #[cfg(windows)]
-        pump_messages(handle)?;
+        {
+            use windows_sys::Win32::{
+                System::Threading::GetCurrentThreadId,
+                UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT},
+            };
+            // SAFETY: neither call takes a pointer.
+            let thread = unsafe { GetCurrentThreadId() };
+            closer(Box::new(move || {
+                unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
+            }));
+            pump_messages(handle)?;
+        }
         Ok(())
     }
 

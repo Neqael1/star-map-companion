@@ -20,7 +20,7 @@ test("the scripts only look up elements the page has", () => {
 
 test("a view's address doesn't match an element, which would make the browser scroll to it", () => {
   const views = [...html.matchAll(/data-nav="([^"]+)"/g)].map(([, view]) => view);
-  assert.equal(views.length, 4);
+  assert.equal(views.length, 5);
   assert.deepEqual(views.filter((view) => ids.includes(view)), []);
 });
 
@@ -28,4 +28,15 @@ test("the map's system buttons don't share an attribute with the page's current 
   assert.match(app, /document\.body\.dataset\.view = /);
   assert.equal([...html.matchAll(/data-system="/g)].length, 4);
   assert.doesNotMatch(html + app, /querySelectorAll\("\[data-view\]"\)|<button[^>]*data-view=/);
+});
+
+test("every script the page loads is served by the app", async () => {
+  const { readdirSync } = await import("node:fs");
+  const web = new URL("../web/", import.meta.url);
+  const server = readFileSync(new URL("../src/main.rs", import.meta.url), "utf8");
+  for (const file of readdirSync(web).filter((name) => name.endsWith(".js"))) {
+    for (const [, path] of readFileSync(new URL(file, web), "utf8").matchAll(/from "\/([\w-]+\.js)"/g)) {
+      assert.ok(server.includes(`include_str!("../web/${path}")`), path + ", loaded by " + file + ", has a route");
+    }
+  }
 });

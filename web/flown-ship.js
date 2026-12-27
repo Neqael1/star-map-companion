@@ -1,0 +1,33 @@
+// The game writes the same ship with and without a "_GS" part, depending on where the name comes from.
+const plain = (gameClass) => (gameClass ?? "").toLowerCase().split("_").filter((part) => part && part !== "gs").join("_");
+const plainName = (name) => (name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+
+/**
+ * The cargo ship a telemetry vehicle stands for, or null for one without a cargo grid.
+ * Entries that share a hull, such as one ship with different modules, can't be told apart
+ * by the game's name, so the one already chosen is kept.
+ */
+export function flownShip(ships, vehicle, chosen) {
+  if (!vehicle) return null;
+  const wanted = plain(vehicle.class_name);
+  let matches = wanted ? ships.filter((ship) => plain(ship.game_class) === wanted) : [];
+  if (!matches.length) {
+    const name = plainName(vehicle.name);
+    matches = name ? ships.filter((ship) => plainName(ship.name) === name) : [];
+  }
+  return matches.find(({ id }) => id === chosen) ?? matches[0] ?? null;
+}
+
+/**
+ * Decide what the vehicle being flown should do to the plan. Returns null when nothing changes, or
+ * `{ boarded, ship, action }`: "switch" to the ship, "ask" because cargo is recorded aboard another one,
+ * or no action. `boarded` belongs in the plan: it makes this act once per boarding, on every device and
+ * after a reload, so a ship chosen by hand stays chosen until the player flies a different one.
+ */
+export function followShip({ ships, vehicle, chosen, boarded, enabled, cargoAboard }) {
+  const key = vehicle && (plain(vehicle.class_name) || plainName(vehicle.name));
+  if (!key || !enabled || key === boarded) return null;
+  const ship = flownShip(ships, vehicle, chosen);
+  if (!ship || ship.id === chosen) return { boarded: key, ship, action: null };
+  return { boarded: key, ship, action: cargoAboard ? "ask" : "switch" };
+}

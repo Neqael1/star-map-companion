@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { buildLoadingPlan, loadingForAction, loadingLayoutForAction } from "../web/loading-plan.js";
+import { validatePlacements } from "../web/crate-fit.js";
+import { buildLoadingPlan, loadingForAction, loadingLayoutForAction, pinOptions } from "../web/loading-plan.js";
 
 const ship = {
   id: "test-hauler",
@@ -198,4 +199,190 @@ test("fits a big box alongside small ones collected first at the same stop", () 
   const first = loadingLayoutForAction(plan, visits[0].actions[0]);
   assert.deepEqual(first.target.map(({ lot }) => lot.id), ["small", "small"]);
   assert.deepEqual(first.context, [], "the second pickup is not aboard yet");
+});
+
+const oneDrop = [visit(1, "pickup", action(0, "pickup", "pickup"), action(1, "pickup", "pickup")),
+  visit(2, "drop", action(0, "delivery", "drop"), action(1, "delivery", "drop"))];
+const boxed = (id, mission, size, count, pickup = "pickup", delivery = "drop", aboard = false) =>
+  ({ ...lot(id, mission, id, size * count, pickup, delivery, aboard), boxes: [{ size, count }] });
+const shipById = (id) => ships.find((entry) => entry.id === id);
+const bayOf = (plan, id) => plan.assignments.get(id)?.map((space) => space.bay);
+
+test("a pinned lot goes where the player says and the rest flow around it", () => {
+  const ore = lot("ore", 0, "Ore", 6, "pickup", "drop");
+  const gas = lot("gas", 1, "Gas", 8, "pickup", "drop");
+  assert.deepEqual(bayOf(buildLoadingPlan(ship, [ore, gas], oneDrop), "ore"), ["aft"]);
+  const plan = buildLoadingPlan(ship, [ore, gas], oneDrop, {}, { ore: [{ bay: "forward", amount: 6 }] });
+  assert.deepEqual(plan.assignments.get("ore"), [{ bay: "forward", amount: 6 }]);
+  assert.deepEqual(bayOf(plan, "gas"), ["aft"]);
+  assert.deepEqual(plan.ignoredPins, []);
+  assert.deepEqual(plan.unassigned, []);
+});
+
+test("cargo aboard moves out of a bay the player needs and otherwise stays put", () => {
+  const ore = lot("ore", 0, "Ore", 6, "pickup", "drop", true);
+  const gas = lot("gas", 1, "Gas", 6, "pickup", "drop", true);
+  const previous = { ore: [{ bay: "forward", amount: 6 }], gas: [{ bay: "aft", amount: 6 }] };
+  const plan = buildLoadingPlan(ship, [ore, gas], oneDrop, previous, { gas: [{ bay: "forward", amount: 6 }] });
+  assert.deepEqual(bayOf(plan, "gas"), ["forward"]);
+  assert.deepEqual(bayOf(plan, "ore"), ["aft"]);
+});
+
+test("unpinned cargo keeps clear of space a later pickup is pinned to, only while it must", () => {
+  const early = lot("early", 0, "Ore", 8, "a", "b");
+  const late = lot("late", 1, "Gas", 8, "c", "d");
+  const pins = { late: [{ bay: "aft", amount: 8 }] };
+  const overlap = [visit(1, "a", action(0, "pickup", "a")), visit(2, "c", action(1, "pickup", "c")),
+    visit(3, "b", action(0, "delivery", "b")), visit(4, "d", action(1, "delivery", "d"))];
+  assert.deepEqual(bayOf(buildLoadingPlan(ship, [early, late], overlap, {}, pins), "early"), ["forward"]);
+  const apart = [visit(1, "a", action(0, "pickup", "a")), visit(2, "b", action(0, "delivery", "b")),
+    visit(3, "c", action(1, "pickup", "c")), visit(4, "d", action(1, "delivery", "d"))];
+  assert.deepEqual(bayOf(buildLoadingPlan(ship, [early, late], apart, {}, pins), "early"), ["aft"]);
+});
+
+test("a planned lot pinned to a full bay is reported, not moved", () => {
+  const first = lot("first", 0, "Ore", 6, "pickup", "drop", true);
+  const second = lot("second", 1, "Gas", 6, "pickup", "drop");
+  const pins = { first: [{ bay: "forward", amount: 6 }], second: [{ bay: "forward", amount: 6 }] };
+  const plan = buildLoadingPlan(ship, [first, second], oneDrop, {}, pins);
+  assert.equal(plan.assignments.has("second"), false);
+  assert.equal(plan.unassigned.length, 1);
+  assert.equal(plan.unassigned[0].pinned, true);
+  assert.match(plan.unassigned[0].reason, /no room left in Forward bay/);
+});
+
+test("pins that don't match their lot or the bay are ignored with a reason", () => {
+  const ore = lot("ore", 0, "Ore", 9, "pickup", "drop");
+  const box = boxed("box", 1, 8, 2);
+  for (const [pins, expected] of [
+    [{ ore: [{ bay: "aft", amount: 9 }] }, /only holds 8/],
+    [{ ore: [{ bay: "aft", amount: 3 }] }, /covers 3 SCU/],
+    [{ ore: [{ bay: "nose", amount: 9 }] }, /doesn't have that bay/],
+    [{ ore: "aft" }, /can't be read/],
+    [{ box: [{ bay: "forward", counts: { 8: 1 } }] }, /don't match/],
+    [{ box: [{ bay: "forward", amount: 16 }] }, /box counts/],
+  ]) {
+    const plan = buildLoadingPlan(ship, [ore, box], oneDrop, {}, pins);
+    assert.equal(plan.ignoredPins.length, 1, JSON.stringify(pins));
+    assert.match(plan.ignoredPins[0].reason, expected);
+    assert.deepEqual(plan.assignments, buildLoadingPlan(ship, [ore, box], oneDrop).assignments);
+  }
+});
+
+test("pinned boxes are positioned in the named bays and survive replanning", () => {
+  const cat = shipById("caterpillar");
+  const cargo = boxed("boxes", 0, 16, 4);
+  const pins = { boxes: [{ bay: cat.bays[2].id, counts: { 16: 3 } }, { bay: cat.bays[0].id, counts: { 16: 1 } }] };
+  const plan = buildLoadingPlan(cat, [cargo], oneDrop, {}, pins);
+  const spaces = plan.assignments.get("boxes");
+  assert.deepEqual(spaces.map(({ bay, amount }) => [bay, amount]), [[cat.bays[2].id, 48], [cat.bays[0].id, 16]]);
+  assert.equal(spaces.flatMap(({ placements }) => placements).length, 4);
+  const again = buildLoadingPlan(cat, [{ ...cargo, aboard: true }], oneDrop.slice(1), { boxes: spaces }, pins);
+  assert.deepEqual(again.assignments.get("boxes"), spaces);
+});
+
+test("pinOptions says which bays can take the whole lot given the other pins", () => {
+  const ore = lot("ore", 0, "Ore", 6, "pickup", "drop");
+  const gas = lot("gas", 1, "Gas", 9, "pickup", "drop");
+  const pins = { gas: [{ bay: "forward", amount: 9 }] };
+  const plan = buildLoadingPlan(ship, [ore, gas], oneDrop, {}, pins);
+  assert.deepEqual(pinOptions(ship, ore, plan, pins).map(({ bay, fits }) => [bay, fits]),
+    [["forward", false], ["aft", true]]);
+  const big = pinOptions(ship, gas, plan, pins);
+  assert.deepEqual(big.map(({ fits }) => fits), [true, false]);
+  assert.match(big[1].reason, /only holds 8/);
+  assert.deepEqual(pinOptions(ship, ore, null).map(({ fits }) => fits), [true, true]);
+});
+
+let seed = 11;
+const random = (limit) => (seed = (seed * 48271) % 2147483647) % limit;
+
+function randomCase(shipId) {
+  const space = shipById(shipId);
+  const lots = [];
+  const visits = [];
+  const count = 1 + random(5);
+  for (let mission = 0; mission < count; mission++) {
+    const aboard = random(3) === 0;
+    lots.push(random(3) ? boxed("lot" + mission, mission, [1, 2, 4, 8, 16][random(5)], 1 + random(6), "p" + mission, "d" + mission, aboard) :
+      lot("lot" + mission, mission, "Ore", 1 + random(40), "p" + mission, "d" + mission, aboard));
+  }
+  const pending = lots.map((entry) => ({ entry, collected: entry.aboard }));
+  while (pending.length) {
+    const next = pending[random(pending.length)];
+    const type = next.collected ? "delivery" : "pickup";
+    const location = next.collected ? next.entry.delivery : next.entry.pickup;
+    // Sometimes the next action happens at the same stop, as when several lots are collected together.
+    const step = action(next.entry.mission, type, location);
+    if (visits.length && random(2)) visits.at(-1).actions.push(step);
+    else visits.push(visit(visits.length + 1, location, step));
+    if (next.collected) pending.splice(pending.indexOf(next), 1);
+    else next.collected = true;
+  }
+  return { space, lots, visits };
+}
+
+const shipIds = ["caterpillar", "cutlass-black", "c2-herc", "freelancer-max", "avenger-titan", "hull-a", "moth"];
+
+test("empty pins change nothing", () => {
+  for (let round = 0; round < 100; round++) {
+    const { space, lots, visits } = randomCase(shipIds[random(shipIds.length)]);
+    const plain = buildLoadingPlan(space, lots, visits);
+    const empty = buildLoadingPlan(space, lots, visits, {}, Object.fromEntries(lots.map(({ id }) => [id, []])));
+    assert.deepEqual(empty, plain);
+  }
+});
+
+test("random pins never overfill or overlap, and pinned lots stay in their bays", () => {
+  for (let round = 0; round < 400; round++) {
+    const { space, lots, visits } = randomCase(shipIds[random(shipIds.length)]);
+    const pins = {};
+    for (const entry of lots.filter(() => random(2))) {
+      const bay = space.bays[random(space.bays.length)];
+      const other = space.bays[random(space.bays.length)];
+      const whole = entry.boxes ? entry.boxes[0].count : entry.amount;
+      const moved = other.id === bay.id ? 0 : random(whole);
+      const part = (id, share) => entry.boxes ? { bay: id, counts: { [entry.boxes[0].size]: share } } :
+        { bay: id, amount: share };
+      pins[entry.id] = [part(bay.id, whole - moved), ...(moved ? [part(other.id, moved)] : [])];
+    }
+    const earlier = Object.fromEntries(buildLoadingPlan(space, lots, visits).assignments);
+    const previous = random(2) ? earlier : {};
+    const plan = buildLoadingPlan(space, lots, visits, previous, pins);
+    const ignored = new Set(plan.ignoredPins.map(({ lot }) => lot.id));
+    for (const entry of lots) {
+      const spaces = plan.assignments.get(entry.id);
+      if (pins[entry.id] && !ignored.has(entry.id) && spaces) {
+        assert.deepEqual(bayOf(plan, entry.id), pins[entry.id].map(({ bay }) => bay));
+      }
+      if (spaces) assert.equal(spaces.reduce((sum, item) => sum + item.amount, 0), entry.amount);
+    }
+    const carried = new Map(lots.filter((entry) => entry.aboard).map((entry) => [entry.id, plan.assignments.get(entry.id)]));
+    const check = () => {
+      for (const bay of space.bays) {
+        const here = [...carried.values()].flatMap((spaces) => spaces ?? []).filter((item) => item.bay === bay.id);
+        assert.ok(here.reduce((sum, item) => sum + item.amount, 0) <= bay.capacity, space.id + " overfilled");
+        const boxes = here.flatMap((item) => item.placements ?? []);
+        const crates = boxes.map((item) => ({ id: item.crateId,
+          scu: item.dimensions.width * item.dimensions.height * item.dimensions.length }));
+        assert.ok(validatePlacements(space, crates, boxes).valid, space.id + " boxes overlap");
+      }
+    };
+    check();
+    for (const step of visits.flatMap(({ actions }) => actions)) {
+      const entry = lots[step.mission];
+      if (step.action === "pickup") carried.set(entry.id, plan.assignments.get(entry.id));
+      else carried.delete(entry.id);
+      check();
+    }
+    for (const entry of lots) {
+      for (const option of pinOptions(space, entry, plan, pins)) {
+        if (!option.fits) continue;
+        const whole = entry.boxes ? { bay: option.bay, counts: { [entry.boxes[0].size]: entry.boxes[0].count } } :
+          { bay: option.bay, amount: entry.amount };
+        const next = buildLoadingPlan(space, lots, visits, previous, { ...pins, [entry.id]: [whole] });
+        assert.deepEqual(bayOf(next, entry.id), [option.bay], "pinOptions promised a bay");
+      }
+    }
+  }
 });

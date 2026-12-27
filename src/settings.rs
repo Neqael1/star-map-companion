@@ -8,11 +8,28 @@ use std::{
 };
 
 const CHANNELS: [&str; 4] = ["LIVE", "PTU", "EPTU", "TECH-PREVIEW"];
+const NO_FOLDER: &str = "Could not find the user settings folder.";
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Default, Deserialize, Serialize)]
+/// Every field has a default, so a file from any earlier version stays readable.
+#[derive(Deserialize, Serialize)]
+#[serde(default)]
 struct Settings {
     game_log: Option<PathBuf>,
+    auto_update: bool,
+    /// Kept as found, so going back a version does not lose newer settings.
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            game_log: None,
+            auto_update: true,
+            other: serde_json::Map::new(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -53,9 +70,36 @@ pub fn set_game_install(path: Option<&str>) -> Result<GameInstallStatus, GameIns
     let _lock = SETTINGS_LOCK.lock().map_err(|_| {
         GameInstallError::Storage("Could not access the installation setting.".into())
     })?;
-    let settings = Settings { game_log };
-    save(&settings).map_err(GameInstallError::Storage)?;
+    let path = settings_path().ok_or_else(|| GameInstallError::Storage(NO_FOLDER.into()))?;
+    // Choosing an installation is also how a player replaces an unreadable file.
+    let mut settings = load_or_replace(&path);
+    settings.game_log = game_log;
+    save_to(&path, &settings).map_err(GameInstallError::Storage)?;
     Ok(install_status(settings.game_log))
+}
+
+/// The settings to change. An unreadable file is replaced, but it may have held
+/// a "no" to automatic updates, so that stays the answer until the player asks.
+fn load_or_replace(path: &Path) -> Settings {
+    load_from(path).unwrap_or_else(|_| Settings {
+        auto_update: false,
+        ..Settings::default()
+    })
+}
+
+/// Whether new versions may be installed without asking. An unreadable file
+/// may hold a "no", so it counts as one.
+pub fn auto_update(file: &Path) -> bool {
+    load_from(file).is_ok_and(|settings| settings.auto_update)
+}
+
+pub fn set_auto_update(file: &Path, automatic: bool) -> Result<(), String> {
+    let _lock = SETTINGS_LOCK
+        .lock()
+        .map_err(|_| "Could not access the update setting.")?;
+    let mut settings = load_from(file)?;
+    settings.auto_update = automatic;
+    save_to(file, &settings)
 }
 
 pub fn game_log_path() -> Result<PathBuf, String> {
@@ -151,7 +195,12 @@ fn resolve_game_log(input: &str) -> Result<PathBuf, String> {
     })
 }
 
-fn settings_path() -> Option<PathBuf> {
+/// The folder for everything the companion keeps between sessions.
+pub fn folder() -> Option<PathBuf> {
+    settings_path()?.parent().map(Path::to_path_buf)
+}
+
+pub fn settings_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let base = env::var_os("APPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]
@@ -166,9 +215,10 @@ fn settings_path() -> Option<PathBuf> {
 }
 
 fn load() -> Result<Settings, String> {
-    let Some(path) = settings_path() else {
-        return Ok(Settings::default());
-    };
+    settings_path().map_or_else(|| Ok(Settings::default()), |path| load_from(&path))
+}
+
+fn load_from(path: &Path) -> Result<Settings, String> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
             "Could not read the installation setting. Use automatic detection to reset it.".into()
@@ -178,12 +228,9 @@ fn load() -> Result<Settings, String> {
     }
 }
 
-fn save(settings: &Settings) -> Result<(), String> {
-    const SAVE_ERROR: &str = "Could not save the installation setting.";
-    let path = settings_path().ok_or("Could not find the user settings folder.")?;
-    let folder = path
-        .parent()
-        .ok_or("Could not find the user settings folder.")?;
+fn save_to(path: &Path, settings: &Settings) -> Result<(), String> {
+    const SAVE_ERROR: &str = "Could not save the setting.";
+    let folder = path.parent().ok_or(NO_FOLDER)?;
     fs::create_dir_all(folder).map_err(|_| SAVE_ERROR)?;
     let bytes = serde_json::to_vec_pretty(settings).map_err(|_| SAVE_ERROR)?;
 
@@ -196,9 +243,60 @@ fn save(settings: &Settings) -> Result<(), String> {
         .map_err(|_| SAVE_ERROR)?;
     let written = file.write_all(&bytes).and_then(|_| file.sync_all());
     drop(file);
-    if written.and_then(|_| fs::rename(&temporary, &path)).is_err() {
+    if written.and_then(|_| fs::rename(&temporary, path)).is_err() {
         let _ = fs::remove_file(temporary);
         return Err(SAVE_ERROR.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str) -> PathBuf {
+        let folder =
+            env::temp_dir().join(format!("companion-settings-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder.join("settings.json")
+    }
+
+    #[test]
+    fn a_file_from_an_older_version_updates_by_default() {
+        let file = file("older");
+        assert!(auto_update(&file), "no file yet");
+        fs::write(&file, r#"{"game_log": "/games/Game.log"}"#).unwrap();
+        assert!(auto_update(&file));
+        assert_eq!(
+            load_from(&file).unwrap().game_log,
+            Some(PathBuf::from("/games/Game.log"))
+        );
+    }
+
+    #[test]
+    fn each_setting_survives_changing_the_other() {
+        let file = file("both");
+        fs::write(&file, r#"{"game_log": "/games/Game.log", "future": [1]}"#).unwrap();
+        set_auto_update(&file, false).unwrap();
+        let mut settings = load_from(&file).unwrap();
+        assert_eq!(settings.game_log, Some(PathBuf::from("/games/Game.log")));
+        settings.game_log = None;
+        save_to(&file, &settings).unwrap();
+        assert!(!auto_update(&file));
+        assert_eq!(
+            load_from(&file).unwrap().other["future"],
+            serde_json::json!([1])
+        );
+    }
+
+    #[test]
+    fn an_unreadable_file_neither_updates_nor_is_overwritten() {
+        let file = file("broken");
+        fs::write(&file, "{").unwrap();
+        assert!(!auto_update(&file));
+        assert!(set_auto_update(&file, true).is_err());
+        assert!(!load_or_replace(&file).auto_update, "replacing it");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{");
+    }
 }

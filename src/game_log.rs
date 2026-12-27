@@ -32,6 +32,10 @@ pub struct Marker {
 pub struct EndedMission {
     pub id: String,
     pub outcome: String,
+    /// When it ended, in Unix milliseconds.
+    pub at: Option<i64>,
+    /// What it paid, where the balance leaves no doubt. The log itself never says.
+    pub earned: Option<i64>,
 }
 
 #[derive(Default)]
@@ -66,9 +70,46 @@ fn ended_missions<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<EndedMission>
             Some(EndedMission {
                 id: field(line, "MissionId")?,
                 outcome: field(line, "CompletionType").unwrap_or_default(),
+                at: line_time(line),
+                earned: None,
             })
         })
         .collect()
+}
+
+/// Read the UTC time that starts a log line, such as `<2026-12-23T09:47:02.462Z>`,
+/// as Unix milliseconds.
+fn line_time(line: &str) -> Option<i64> {
+    let (time, _) = line.trim_start().strip_prefix('<')?.split_once("Z>")?;
+    let (date, clock) = time.split_once('T')?;
+    let (clock, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
+    let [year, month, day] = numbers(date.split('-'))?;
+    let [hour, minute, second] = numbers(clock.split(':'))?;
+    // A leap second is written as :60.
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+        || !fraction.bytes().all(|digit| digit.is_ascii_digit())
+    {
+        return None;
+    }
+    let millis: i64 = format!("{fraction:0<3}").get(..3)?.parse().ok()?;
+    // Count the years from March, so that a leap day is the last day of its year.
+    let years = if month > 2 { year } else { year - 1 };
+    let leap_days = years / 4 - years / 100 + years / 400;
+    let days = years * 365 + leap_days + ((month + 9) % 12 * 306 + 5) / 10 + day - 1;
+    const DAYS_TO_1970: i64 = 719_468;
+    Some((((days - DAYS_TO_1970) * 24 + hour) * 60 + minute) * 60_000 + second * 1000 + millis)
+}
+
+fn numbers<'a>(parts: impl Iterator<Item = &'a str>) -> Option<[i64; 3]> {
+    let parts = parts
+        .map(|part| part.parse().ok().filter(|number| *number >= 0))
+        .collect::<Option<Vec<i64>>>()?;
+    parts.try_into().ok()
 }
 
 /// Read the most recently accepted missions still represented in the retained Game.log tail.
@@ -356,7 +397,7 @@ fn completed_objective(line: &str) -> Option<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ended_missions, last_accepted, parse_lines, parse_lines_with};
+    use super::{ended_missions, last_accepted, line_time, parse_lines, parse_lines_with};
 
     #[test]
     fn collects_multiple_unique_pickups_and_delivery_and_ignores_duplicate_marker() {
@@ -497,19 +538,37 @@ mod tests {
     fn reports_how_each_contract_ended() {
         let lines = [
             r#"<CLocalMissionPhaseMarker::CreateMarker> missionId [open], contract [HaulCargo], objectiveId [pickup_open_0], position [x: 1, y: 2, z: 3]"#,
-            r#"<EndMission> Ending mission for player. MissionId[done] Player[Pilot] PlayerId[1] CompletionType[Complete] Reason[Mission Ended]"#,
+            r#"<2026-12-23T09:47:02.462Z> [Notice] <EndMission> Ending mission for player. MissionId[done] Player[Pilot] PlayerId[1] CompletionType[Complete] Reason[Mission Ended]"#,
             r#"<EndMission> Ending mission for player. MissionId[left] Player[Pilot] PlayerId[1] CompletionType[Abandon] Reason[Player left]"#,
         ];
         let ended: Vec<_> = ended_missions(lines.into_iter())
             .into_iter()
-            .map(|mission| (mission.id, mission.outcome))
+            .map(|mission| (mission.id, mission.outcome, mission.at))
             .collect();
         assert_eq!(
             ended,
             [
-                ("done".into(), "Complete".into()),
-                ("left".into(), "Abandon".into())
+                ("done".into(), "Complete".into(), Some(1_798_019_222_462)),
+                ("left".into(), "Abandon".into(), None)
             ]
         );
+    }
+
+    #[test]
+    fn reads_the_time_of_a_line_in_utc() {
+        for (time, expected) in [
+            ("1970-01-01T00:00:00.000Z", Some(0)),
+            ("2024-02-29T12:00:00.5Z", Some(1_709_208_000_500)),
+            ("2024-03-01T00:00:00Z", Some(1_709_251_200_000)),
+            ("2100-12-31T23:59:59.999Z", Some(4_133_980_799_999)),
+            ("2026-13-01T00:00:00.000Z", None),
+            ("2026-12-01T24:00:00.000Z", None),
+            ("2026-12-01T-1:00:00.000Z", None),
+            ("2026-12-01T00:00:00.000é", None),
+            ("2026-12-01 00:00:00.000Z", None),
+        ] {
+            assert_eq!(line_time(&format!("<{time}> [Notice]")), expected, "{time}");
+        }
+        assert_eq!(line_time("[Notice] <EndMission>"), None);
     }
 }

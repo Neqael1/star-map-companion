@@ -5,12 +5,15 @@ mod instance;
 mod mission;
 mod mobile_share;
 mod routing;
+mod runs;
 mod settings;
+mod shared_plan;
 mod telemetry;
 mod telemetry_service;
 mod tray;
+mod update;
 
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 use axum::{
     Extension, Json, Router,
@@ -24,6 +27,7 @@ use mission::{Action, Mission};
 use mobile_share::{MobileShare, ShareInvite};
 use serde::{Deserialize, Serialize};
 use settings::{GameInstallError, GameInstallStatus};
+use shared_plan::SharedPlan;
 use telemetry_service::{TelemetryService, TelemetryStatus};
 
 #[derive(Serialize, Deserialize)]
@@ -154,6 +158,31 @@ struct PlanRequest {
     #[serde(default)]
     end_location: Option<String>,
     missions: Vec<Mission>,
+    /// SCU the ship can carry. Without it, cargo space is not considered.
+    #[serde(default)]
+    capacity: Option<u32>,
+}
+
+impl PlanRequest {
+    /// Start and requested end node.
+    fn endpoints(&self, catalog: &Catalog) -> Result<(usize, Option<usize>), String> {
+        let start = catalog.node(&self.start)?;
+        let end = self
+            .end_location
+            .as_deref()
+            .map(|id| -> Result<usize, String> {
+                let node = catalog.node(id)?;
+                if catalog.locations[node].kind == "body" {
+                    return Err("Choose a station or outpost as the desired end location.".into());
+                }
+                Ok(node)
+            })
+            .transpose()?;
+        if self.capacity == Some(0) {
+            return Err("Choose a ship that can carry at least 1 SCU.".into());
+        }
+        Ok((start, end))
+    }
 }
 
 #[derive(Serialize)]
@@ -176,6 +205,8 @@ struct Plan<'a> {
     stops: Vec<Stop<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     end: Option<EndStop<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cargo: Option<routing::CargoFit>,
 }
 
 #[derive(Serialize)]
@@ -188,21 +219,23 @@ struct EndStop<'a> {
 }
 
 fn make_plan(catalog: &Catalog, request: &PlanRequest) -> Result<String, String> {
-    let start = catalog.node(&request.start)?;
-    let end = request
-        .end_location
-        .as_deref()
-        .map(|id| -> Result<usize, String> {
-            let node = catalog.node(id)?;
-            if catalog.locations[node].kind == "body" {
-                return Err("Choose a station or outpost as the desired end location.".into());
-            }
-            Ok(node)
-        })
-        .transpose()?;
-    let (objectives, labels) = mission::objectives(&request.missions, |id| catalog.cargo_node(id))?;
+    let (start, end) = request.endpoints(catalog)?;
+    let (objectives, labels, changes) =
+        mission::objectives(&request.missions, |id| catalog.cargo_node(id))?;
 
-    let route = routing::plan_to(catalog.network()?, start, &objectives, end)?;
+    let network = catalog.network()?;
+    let (route, cargo) = if let Some(capacity) = request.capacity {
+        let flown = request.missions.iter().filter(|mission| mission.included);
+        let cargo = routing::Cargo {
+            capacity,
+            aboard: flown.map(|mission| i64::from(mission.aboard)).sum(),
+            changes,
+        };
+        let (route, fit) = routing::plan_with_cargo(network, start, &objectives, end, &cargo)?;
+        (route, Some(fit))
+    } else {
+        (routing::plan_to(network, start, &objectives, end)?, None)
+    };
     let stops = route
         .legs
         .into_iter()
@@ -241,8 +274,38 @@ fn make_plan(catalog: &Catalog, request: &PlanRequest) -> Result<String, String>
         exact: objectives.len() <= routing::EXACT_OBJECTIVES,
         stops,
         end,
+        cargo,
     })
     .map_err(|error| error.to_string())
+}
+
+/// Splits the missions into shiploads. See [`runs::split`].
+fn make_runs(catalog: &Catalog, request: &PlanRequest) -> Result<String, String> {
+    let (start, end) = request.endpoints(catalog)?;
+    let capacity = request
+        .capacity
+        .ok_or("Choose a ship to split the missions into runs.")?;
+    let (objectives, labels, changes) =
+        mission::objectives(&request.missions, |id| catalog.cargo_node(id))?;
+    let mut missions: Vec<_> = request
+        .missions
+        .iter()
+        .map(|mission| runs::Shipment {
+            objectives: Vec::new(),
+            aboard: if mission.included { mission.aboard } else { 0 },
+        })
+        .collect();
+    for (objective, (mission, _)) in labels.into_iter().enumerate() {
+        missions[mission].objectives.push(objective);
+    }
+    let freight = runs::Freight {
+        objectives: &objectives,
+        changes: &changes,
+        missions: &missions,
+        capacity,
+    };
+    let runs = runs::split(catalog.network()?, start, end, &freight)?;
+    serde_json::to_string(&runs).map_err(|error| error.to_string())
 }
 
 #[derive(Deserialize)]
@@ -257,23 +320,6 @@ fn enabled_by_default() -> bool {
     true
 }
 
-/// The desktop's latest plan, copied by each phone on its first visit.
-#[derive(Clone, Default)]
-struct PhonePlan(Arc<Mutex<Option<serde_json::Value>>>);
-
-impl PhonePlan {
-    fn get(&self) -> Option<serde_json::Value> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    fn set(&self, plan: Option<serde_json::Value>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = plan;
-    }
-}
-
 #[derive(Deserialize)]
 struct GameInstallRequest {
     path: String,
@@ -283,7 +329,6 @@ struct GameInstallRequest {
 struct PhoneSharing {
     share: MobileShare,
     mobile_app: Router,
-    plan: PhonePlan,
     port: u16,
 }
 
@@ -297,7 +342,30 @@ async fn plan_route(
     State(catalog): State<Arc<Catalog>>,
     Json(request): Json<PlanRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    tokio::task::spawn_blocking(move || make_plan(&catalog, &request))
+    planning_response(move || make_plan(&catalog, &request)).await
+}
+
+async fn runs_route(
+    State(catalog): State<Arc<Catalog>>,
+    Json(request): Json<PlanRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    planning_response(move || make_runs(&catalog, &request)).await
+}
+
+/// Each plan can take tens of megabytes and a processor core, so only a few are
+/// worked out at once, however many a paired device asks for.
+static PLANNING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
+async fn planning_response(
+    plan: impl FnOnce() -> Result<String, String> + Send + 'static,
+) -> Result<impl IntoResponse, ApiError> {
+    let turn = PLANNING.acquire().await.ok();
+    // The work carries on if the device gives up, and keeps its turn until then.
+    let work = move || {
+        let _turn = turn;
+        plan()
+    };
+    tokio::task::spawn_blocking(work)
         .await
         .map_err(|_| {
             api_error(
@@ -381,29 +449,13 @@ async fn reset_game_install() -> Result<Json<GameInstallStatus>, ApiError> {
     game_install_response(|| settings::set_game_install(None)).await
 }
 
-async fn initial_phone_plan(
-    Extension(plan): Extension<PhonePlan>,
-) -> Json<Option<serde_json::Value>> {
-    Json(plan.get())
-}
-
-async fn update_phone_plan(
-    Extension(settings): Extension<PhoneSharing>,
-    Json(plan): Json<Option<serde_json::Value>>,
-) -> StatusCode {
-    settings.plan.set(plan);
-    StatusCode::NO_CONTENT
-}
-
 async fn phone_status(Extension(settings): Extension<PhoneSharing>) -> Json<Option<ShareInvite>> {
     Json(settings.share.status().await)
 }
 
 async fn start_phone_sharing(
     Extension(settings): Extension<PhoneSharing>,
-    Json(plan): Json<Option<serde_json::Value>>,
 ) -> Result<Json<ShareInvite>, ApiError> {
-    settings.plan.set(plan);
     settings
         .share
         .start(settings.mobile_app, settings.port)
@@ -568,8 +620,15 @@ async fn read_log_missions<T: Send + 'static>(
         })
 }
 
-async fn logged_hauls(State(catalog): State<Arc<Catalog>>) -> Result<Json<GameLogHauls>, ApiError> {
-    let (missions, ended) = read_log_missions(game_log::read_hauling).await?;
+async fn logged_hauls(
+    State(catalog): State<Arc<Catalog>>,
+    Extension(service): Extension<TelemetryService>,
+) -> Result<Json<GameLogHauls>, ApiError> {
+    // Copy the balances before the log is read, so that a contract that ends in
+    // between is never missing from the log that they are compared with.
+    let balances = service.balances();
+    let (missions, mut ended) = read_log_missions(game_log::read_hauling).await?;
+    balances.credit(&mut ended);
     let hauls = missions
         .into_iter()
         .filter_map(|mission| {
@@ -830,6 +889,15 @@ fn common_routes() -> Router<Arc<Catalog>> {
             }),
         )
         .route(
+            "/plan-sync.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/plan-sync.js"),
+                )
+            }),
+        )
+        .route(
             "/location-picker.js",
             get(|| async {
                 (
@@ -844,6 +912,33 @@ fn common_routes() -> Router<Arc<Catalog>> {
                 (
                     [(header::CONTENT_TYPE, "text/javascript")],
                     include_str!("../web/mission-objective.js"),
+                )
+            }),
+        )
+        .route(
+            "/runs.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/runs.js"),
+                )
+            }),
+        )
+        .route(
+            "/earnings.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/earnings.js"),
+                )
+            }),
+        )
+        .route(
+            "/flown-ship.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/flown-ship.js"),
                 )
             }),
         )
@@ -1011,6 +1106,10 @@ fn common_routes() -> Router<Arc<Catalog>> {
             "/api/plan",
             post(plan_route).layer(DefaultBodyLimit::max(256 * 1024)),
         )
+        .route(
+            "/api/runs",
+            post(runs_route).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .route("/api/logged-hauls", get(logged_hauls))
 }
 
@@ -1021,7 +1120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [] => false,
         [arg] if arg == "--no-tray" => true,
         [arg] if arg == "--version" => {
-            println!("Star Map Companion {}", env!("CARGO_PKG_VERSION"));
+            println!("{}", update::version_line());
             return Ok(());
         }
         [arg] if arg == "--help" => {
@@ -1035,35 +1134,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|value| value.parse::<u16>())
         .transpose()?
         .unwrap_or(4173);
-    let listener = match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await
-    {
+    let updater = update::Updater::new();
+    let restarted = update::restarted();
+    let listener = match instance::listen(port, restarted).await {
         Ok(listener) => listener,
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            return instance::port_taken(port, no_tray).await;
+            return instance::port_taken(port, no_tray, restarted).await;
         }
         Err(error) => return Err(error.into()),
     };
     let address = listener.local_addr()?;
     let catalog = Arc::new(Catalog::load()?);
     let telemetry = TelemetryService::new();
-    let phone_plan = PhonePlan::default();
+    let shared_plan = SharedPlan::open(address.port());
     let mobile_app = common_routes()
         .route(
             "/",
             get(|| async { Html(PAGE.replacen("<html ", "<html data-companion=\"paired\" ", 1)) }),
         )
-        .route("/api/mobile-plan", get(initial_phone_plan))
         .route("/api/mobile-telemetry", get(telemetry_status))
         .layer(Extension(telemetry.clone()))
-        .layer(Extension(phone_plan.clone()))
+        .merge(shared_plan.routes())
         .with_state(catalog.clone());
     let sharing = PhoneSharing {
         share: MobileShare::default(),
         mobile_app,
-        plan: phone_plan,
         port: address.port(),
     };
+    let share = sharing.share.clone();
     let app = common_routes()
+        .merge(updater.routes())
         .route("/", get(|| async { Html(PAGE) }))
         .route("/api/recent-missions", get(recent_missions))
         .route(
@@ -1084,13 +1184,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/mobile-share",
             get(phone_status)
                 .post(start_phone_sharing)
-                .put(update_phone_plan)
-                .delete(stop_phone_sharing)
-                .layer(DefaultBodyLimit::max(1024 * 1024)),
+                .delete(stop_phone_sharing),
         )
         .layer(DefaultBodyLimit::max(16_384))
         .layer(Extension(telemetry))
         .layer(Extension(sharing))
+        .merge(shared_plan.routes())
         .with_state(catalog)
         .layer(middleware::from_fn_with_state(
             address.to_string(),
@@ -1098,11 +1197,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     let url = format!("http://{address}");
     println!("Star Map Companion → {url}");
-    let server = axum::serve(listener, app);
-    if no_tray {
-        server.await?;
-    } else {
-        server.with_graceful_shutdown(tray::run(url)).await?;
+    updater.start();
+    let quit = async {
+        if no_tray {
+            std::future::pending::<()>().await;
+        }
+        tray::run(url, !restarted).await;
+    };
+    let restart = instance::serve(listener, app, async {
+        let restart = tokio::select! {
+            () = quit => false,
+            () = updater.restart_requested() => true,
+        };
+        // Answer the devices that wait for a change to the plan.
+        shared_plan.close();
+        restart
+    })
+    .await?;
+    if restart {
+        share.stop().await;
+        tray::close();
+        return Err(updater.relaunch(address.port()).into());
     }
     Ok(())
 }
@@ -1399,5 +1514,86 @@ mod tests {
         );
         assert!(identify_freight_marker(&catalog, position, None, "", false).is_none());
         assert!(identify_freight_marker(&catalog, position, None, organics_haul, true).is_none());
+    }
+
+    #[test]
+    fn a_plan_with_capacity_reports_whether_the_cargo_fits() {
+        let catalog = Catalog::load().unwrap();
+        let mut request = json!({
+            "start": "everus",
+            "missions": [
+                {
+                    "pickups": [{"location": "everus", "load": 30}],
+                    "deliveries": [{"location": "levski", "load": 30}],
+                },
+                { "aboard": 20, "deliveries": [{"location": "checkmate", "load": 20}] },
+                { "aboard": 99, "included": false, "delivery": "levski" },
+            ],
+        });
+        let plan = |request: &Value| -> Value {
+            let request = serde_json::from_value(request.clone()).unwrap();
+            serde_json::from_str(&make_plan(&catalog, &request).unwrap()).unwrap()
+        };
+        let free = plan(&request);
+        assert!(free.get("cargo").is_none());
+
+        request["capacity"] = json!(50);
+        let roomy = plan(&request);
+        assert_eq!(roomy["cargo"], json!({"peak": 50, "fits": true}));
+        assert_eq!(roomy["stops"], free["stops"]);
+
+        request["capacity"] = json!(30);
+        let tight = plan(&request);
+        assert_eq!(tight["cargo"], json!({"peak": 30, "fits": true}));
+        assert_eq!(tight["stops"][0]["location"], "checkmate");
+
+        request["capacity"] = json!(29);
+        let full = plan(&request);
+        assert_eq!(full["cargo"], json!({"peak": 50, "fits": false}));
+        assert_eq!(full["stops"], free["stops"]);
+    }
+
+    #[tokio::test]
+    async fn runs_split_missions_and_explain_what_is_missing() {
+        use tower::ServiceExt;
+
+        let app = common_routes().with_state(Arc::new(Catalog::load().unwrap()));
+        let send = async |body: Value| {
+            let request = Request::post("/api/runs")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string()));
+            let response = app.clone().oneshot(request.unwrap()).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX);
+            let body: Value = serde_json::from_slice(&body.await.unwrap()).unwrap();
+            (status, body)
+        };
+        let haul = |load: u32| {
+            json!({
+                "pickups": [{"location": "everus", "load": load}],
+                "deliveries": [{"location": "baijini", "load": load}],
+            })
+        };
+        let mut skipped = haul(1);
+        skipped["included"] = json!(false);
+        let aboard = json!({
+            "aboard": 6, "deliveries": [{"location": "levski", "load": 6}],
+        });
+        let missions = json!([haul(5), skipped, haul(11), haul(5), aboard]);
+
+        let mut request = json!({"start": "everus", "missions": missions, "capacity": 10});
+        let (status, body) = send(request.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"runs": [[4], [0, 3]], "too_large": [2]}));
+
+        for capacity in [json!(0), Value::Null] {
+            request["capacity"] = capacity;
+            let (status, body) = send(request.clone()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(body["error"].as_str().unwrap().starts_with("Choose a ship"));
+        }
+        let (status, body) = send(json!({"start": "everus", "missions": [], "capacity": 1})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"runs": [], "too_large": []}));
     }
 }

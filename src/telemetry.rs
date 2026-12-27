@@ -12,7 +12,7 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_GRPC_FRAME_BYTES: usize = 1024 * 1024;
 const TELEMETRY_METHOD: &str = "/sc.game.telemetry.v1.GameTelemetryService/TelemetryStream";
 
-/// The player location and currently tracked contract details available in one telemetry frame.
+/// The player location, ship, money and tracked contract available in one telemetry frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Snapshot {
     pub location: Vec<String>,
@@ -23,6 +23,16 @@ pub struct Snapshot {
     pub completed: Option<u32>,
     pub total: Option<u32>,
     pub ends_at: Option<i64>,
+    /// What the player is controlling now, if anything.
+    pub vehicle: Option<Vehicle>,
+    /// The player's UEC. The game sends 0 both for no money and for not known, so 0 is not reported.
+    pub balance: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Vehicle {
+    pub name: String,
+    pub class_name: String,
 }
 
 /// Reads the first complete player snapshot from the game's local telemetry stream.
@@ -145,6 +155,14 @@ fn snapshot_from_frame(
     frame: TelemetryFrame,
     latest_location: &mut Vec<String>,
 ) -> Result<Option<Snapshot>, String> {
+    let vehicle = frame
+        .vehicle
+        .and_then(|vehicle| vehicle.state)
+        .filter(|state| !(state.name.is_empty() && state.class_name.is_empty()))
+        .map(|state| Vehicle {
+            name: state.name,
+            class_name: state.class_name,
+        });
     let Some(actor) = frame.actor else {
         return Ok(None);
     };
@@ -158,9 +176,12 @@ fn snapshot_from_frame(
             .map(|part| part.display_name)
             .collect();
     }
+    let balance = (state.uec_balance != 0).then_some(state.uec_balance);
     match state.tracked_contract {
         None => Ok(Some(Snapshot {
             location: latest_location.clone(),
+            vehicle,
+            balance,
             ..Snapshot::default()
         })),
         Some(contract) => {
@@ -176,6 +197,8 @@ fn snapshot_from_frame(
                 completed: Some(contract.objectives_completed),
                 total: Some(contract.objectives_total),
                 ends_at: contract.ends_at_unix_ms,
+                vehicle,
+                balance,
             }))
         }
     }
@@ -189,8 +212,24 @@ fn nonempty(value: String) -> Option<String> {
 // https://developers.robertsspaceindustries.com/sc/sdk/5.0.0/api/sc-game-telemetry-v1/
 #[derive(Clone, PartialEq, Message)]
 struct TelemetryFrame {
+    #[prost(message, optional, tag = "3")]
+    vehicle: Option<VehicleFrame>,
     #[prost(message, optional, tag = "6")]
     actor: Option<ActorFrame>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct VehicleFrame {
+    #[prost(message, optional, tag = "2")]
+    state: Option<VehicleState>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct VehicleState {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(string, tag = "2")]
+    class_name: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -201,6 +240,8 @@ struct ActorFrame {
 
 #[derive(Clone, PartialEq, Message)]
 struct ActorState {
+    #[prost(int64, tag = "4")]
+    uec_balance: i64,
     #[prost(message, optional, tag = "6")]
     location: Option<ActorLocation>,
     #[prost(message, optional, tag = "7")]
@@ -269,8 +310,10 @@ mod tests {
     #[test]
     fn telemetry_frame_maps_location_and_contract_fields() {
         let frame = TelemetryFrame {
+            vehicle: None,
             actor: Some(ActorFrame {
                 state: Some(ActorState {
+                    uec_balance: 0,
                     location: Some(ActorLocation {
                         hierarchy: vec![LocationName {
                             display_name: "Stanton".into(),
@@ -303,11 +346,43 @@ mod tests {
         assert_eq!(snapshot.completed, Some(1));
         assert_eq!(snapshot.total, Some(2));
         assert_eq!(snapshot.ends_at, Some(1234));
+        assert_eq!((snapshot.vehicle, snapshot.balance), (None, None));
+    }
+
+    #[test]
+    fn reads_the_ship_and_balance_from_their_published_field_numbers() {
+        // Written by hand, so a wrong tag in the structs above fails here.
+        let payload = [
+            &[0x1a, 0x11, 0x12, 0x0f][..], // vehicle = 3, state = 2
+            &[0x0a, 0x04],                 // name = 1
+            b"Ship",
+            &[0x12, 0x07], // class_name = 2
+            b"XX_Ship",
+            &[0x32, 0x05, 0x12, 0x03], // actor = 6, state = 2
+            &[0x20, 0xac, 0x02],       // uec_balance = 4
+        ]
+        .concat();
+        let read = |payload: &[u8]| {
+            let frame = TelemetryFrame::decode(payload).unwrap();
+            snapshot_from_frame(frame, &mut Vec::new())
+                .unwrap()
+                .unwrap()
+        };
+        let snapshot = read(&payload);
+        let vehicle = Vehicle {
+            name: "Ship".into(),
+            class_name: "XX_Ship".into(),
+        };
+        assert_eq!(snapshot.vehicle, Some(vehicle));
+        assert_eq!(snapshot.balance, Some(300));
+        // On foot, without a balance.
+        assert_eq!(read(&[0x32, 0x02, 0x12, 0x00]), Snapshot::default());
     }
 
     #[test]
     fn tracked_contract_without_details_is_pending_not_empty() {
         let frame = TelemetryFrame {
+            vehicle: None,
             actor: Some(ActorFrame {
                 state: Some(ActorState {
                     tracked_contract: Some(ActorContract { details: None }),
@@ -325,6 +400,7 @@ mod tests {
     #[test]
     fn absent_tracked_contract_is_a_complete_empty_snapshot() {
         let frame = TelemetryFrame {
+            vehicle: None,
             actor: Some(ActorFrame {
                 state: Some(ActorState::default()),
             }),

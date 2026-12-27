@@ -669,24 +669,125 @@ fn ship_model(file: &str) -> Option<&'static [u8]> {
         };
     }
     models!(
+        "100i.glb"
+        "125a.glb"
+        "135c.glb"
+        "300i.glb"
+        "315p.glb"
+        "325a.glb"
+        "350r.glb"
+        "400i.glb"
+        "600i.glb"
+        "600i-touring.glb"
         "890.glb"
+        "a2-herc.glb"
+        "andromeda.glb"
+        "apollo-medivac.glb"
+        "apollo-triage.glb"
+        "aquila.glb"
+        "asgard.glb"
+        "aurora-2.glb"
+        "aurora-2-cargo.glb"
+        "aurora-cl.glb"
+        "aurora-es.glb"
+        "aurora-ln.glb"
+        "aurora-lx.glb"
+        "aurora-mr.glb"
+        "aurora-se.glb"
+        "avenger-titan.glb"
+        "c1-spirit.glb"
         "c2-herc.glb"
+        "c8-pisces.glb"
+        "c8x-pisces.glb"
         "carrack.glb"
         "caterpillar.glb"
         "centaurus.glb"
+        "clipper.glb"
+        "corsair.glb"
+        "csv-sm.glb"
+        "cutlass-black.glb"
+        "cutlass-blue.glb"
+        "cutlass-red.glb"
+        "cutter.glb"
+        "cutter-rambler.glb"
+        "cutter-scout.glb"
+        "cyclone.glb"
+        "f7c-hornet-2.glb"
+        "fortune.glb"
+        "freelancer.glb"
+        "freelancer-dur.glb"
+        "freelancer-max.glb"
+        "freelancer-mis.glb"
+        "galaxy-base.glb"
+        "golem-ox.glb"
+        "greycat-mfc.glb"
+        "hammerhead.glb"
         "hermes.glb"
         "hull-a.glb"
         "hull-b.glb"
         "hull-c.glb"
+        "hyun.glb"
+        "idris-m.glb"
+        "idris-p.glb"
+        "intrepid.glb"
         "ironclad.glb"
         "ironclad-assault.glb"
         "liberator.glb"
         "m2-herc.glb"
+        "m80.glb"
+        "mole.glb"
+        "moth.glb"
+        "mpuv-c.glb"
+        "mpuv-t.glb"
+        "msr.glb"
+        "mule.glb"
+        "mustang-alpha.glb"
+        "nomad.glb"
+        "paladin.glb"
+        "perseus.glb"
+        "phoenix.glb"
         "polaris.glb"
+        "prowler-utility.glb"
+        "raft.glb"
         "railen.glb"
         "reclaimer.glb"
+        "redeemer.glb"
+        "reliant-kore.glb"
+        "reliant-tana.glb"
+        "retaliator.glb"
+        "salvation.glb"
+        "shiv.glb"
+        "srv.glb"
         "starfarer.glb"
         "starfarer-gemini.glb"
+        "starlancer-max.glb"
+        "starlancer-tac.glb"
+        "syulen.glb"
+        "taurus.glb"
+        "tiburon.glb"
+        "tyilui.glb"
+        "utv.glb"
+        "valkyrie.glb"
+        "vulture.glb"
+        "zeus-cl.glb"
+        "zeus-es.glb"
+    )
+}
+
+fn font(file: &str) -> Option<&'static [u8]> {
+    macro_rules! fonts {
+        ($($file:literal)*) => {
+            match file {
+                $($file => Some(include_bytes!(concat!("../web/fonts/", $file))),)*
+                _ => None,
+            }
+        };
+    }
+    fonts!(
+        "barlow-400.woff2"
+        "barlow-500.woff2"
+        "barlow-600.woff2"
+        "barlow-condensed-600.woff2"
     )
 }
 
@@ -769,6 +870,14 @@ fn common_routes() -> Router<Arc<Catalog>> {
             get(|Path(file): Path<String>| async move {
                 ship_model(&file)
                     .map(|model| ([(header::CONTENT_TYPE, "model/gltf-binary")], model))
+                    .ok_or(StatusCode::NOT_FOUND)
+            }),
+        )
+        .route(
+            "/fonts/{file}",
+            get(|Path(file): Path<String>| async move {
+                font(&file)
+                    .map(|font| ([(header::CONTENT_TYPE, "font/woff2")], font))
                     .ok_or(StatusCode::NOT_FOUND)
             }),
         )
@@ -1019,12 +1128,41 @@ mod tests {
             .iter()
             .filter_map(|ship| ship["scene"]["model"].as_str())
             .collect();
-        assert!(models.len() >= 18);
+        assert_eq!(models.len(), ships.len());
         for model in models {
             let file = model.strip_prefix("/models/").unwrap();
             assert!(ship_model(file).unwrap().starts_with(b"glTF"), "{file}");
         }
         assert!(ship_model("../main.rs").is_none());
+    }
+
+    #[tokio::test]
+    async fn serves_every_font_the_stylesheet_uses() {
+        use tower::ServiceExt;
+
+        let app = common_routes().with_state(Arc::new(Catalog::load().unwrap()));
+        let send = |file: &str| {
+            let request = Request::get(format!("/fonts/{file}"));
+            app.clone()
+                .oneshot(request.body(axum::body::Body::empty()).unwrap())
+        };
+
+        for file in [
+            "barlow-400.woff2",
+            "barlow-500.woff2",
+            "barlow-600.woff2",
+            "barlow-condensed-600.woff2",
+        ] {
+            let response = send(file).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{file}");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "font/woff2");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(body.starts_with(b"wOF2"), "{file}");
+        }
+        let unknown = send("barlow-700.woff2").await.unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

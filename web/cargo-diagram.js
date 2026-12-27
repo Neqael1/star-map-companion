@@ -51,20 +51,15 @@ export function shipGroups(ships) {
 export function containerLimit({ grids, max_container_scu: max }) {
   const min = grids.every((grid) => grid.min_container_scu) ?
     Math.min(...grids.map((grid) => grid.min_container_scu)) : 1;
-  if (min === max) return max + " SCU containers only";
-  if (min > 1) return max ? "Containers " + min + "–" + max + " SCU" : "Min container " + min + " SCU";
-  return max ? "Max container " + max + " SCU" : "";
+  if (min === max) return max + " SCU boxes only";
+  if (min > 1) return max ? "Boxes of " + min + "–" + max + " SCU" : "Boxes of " + min + " SCU or more";
+  return max ? "Boxes up to " + max + " SCU" : "";
 }
 
 /** Ships with a hull model have their grids placed in a verified frame. */
 export function orientationNote(ship) {
   if (!ship.scene?.model) return "Top view.";
-  if (["hull-a", "hull-b", "hull-c"].includes(ship.id)) {
-    return "Seen from the open side of each cargo arm. Level 1 is against the arm.";
-  }
-  return ship.id === "railen" ?
-    "Seen from the open side of each rack. Columns run from port to starboard (bottom to top on the side racks), rows from nose to aft. Level 1 is against the rack." :
-    "Top view. Columns run from port to starboard, rows from nose to aft.";
+  return ship.scene.diagram_note ?? "Top view. Columns run from port to starboard, rows from nose to aft.";
 }
 
 export function createCargoDiagram({ missionName, locationName, onClose }) {
@@ -104,7 +99,7 @@ export function createCargoDiagram({ missionName, locationName, onClose }) {
       "Columns " + range(x, width) + ", rows " + range(z, length) + ", levels " + range(bottom, height),
       missionName(lot.mission),
       lot.delivery && "Deliver to " + locationName(lot.delivery),
-    ].filter(Boolean).join(" · ");
+    ].filter(Boolean).join(". ");
   }
 
   function renderBaySelector(ship, target, estimates) {
@@ -143,8 +138,8 @@ export function createCargoDiagram({ missionName, locationName, onClose }) {
     $("cargo-diagram-orientation").textContent = ship.orientation;
     $("cargo-diagram-bay-name").textContent = bay.name;
     $("cargo-diagram-bay-total").textContent = boxesHere.length ?
-      boxesHere.length + (boxesHere.length === 1 ? " box" : " boxes") + " · " +
-      boxesHere.reduce((sum, box) => sum + sizeOf(box), 0) + " SCU" : bay.capacity + " SCU capacity";
+      boxesHere.length + (boxesHere.length === 1 ? " box" : " boxes") + ", " +
+      boxesHere.reduce((sum, box) => sum + sizeOf(box), 0) + " SCU" : "Holds " + bay.capacity + " SCU";
     renderBaySelector(ship, target, unpositioned);
 
     const key = (name, className) => {
@@ -153,22 +148,22 @@ export function createCargoDiagram({ missionName, locationName, onClose }) {
       return item;
     };
     $("cargo-diagram-legend").replaceChildren(
-      key(purpose === "pickup" ? "Load here" : purpose === "delivery" ? "Unload here" : "Assigned aboard", "legend-target"),
-      key("Other planned cargo", "legend-other"), key("1-SCU grid cell", "legend-cell"),
+      key(purpose === "pickup" ? "Load here" : purpose === "delivery" ? "Unload here" : "Aboard", "legend-target"),
+      key("Other cargo", "legend-other"), key("Empty, 1 SCU", "legend-cell"),
     );
     $("cargo-diagram-layers").replaceChildren(...levels.map((level) => {
       const withTarget = boxesHere.some((box) => {
         const [bottom, top] = boxLevels(bay, box);
         return level >= bottom && level < top;
       });
-      const button = control("Level " + (level + 1), level === layer, () => {
+      const button = control(String(level + 1), level === layer, () => {
         layer = level;
         focusedCrate = null;
         render();
         $("cargo-diagram-layers").querySelector('[aria-pressed="true"]')?.focus();
       });
       button.dataset.target = String(withTarget);
-      if (withTarget) button.setAttribute("aria-label", "Level " + (level + 1) + ", contains highlighted cargo");
+      button.setAttribute("aria-label", "Level " + (level + 1) + (withTarget ? ", contains highlighted cargo" : ""));
       return button;
     }));
 
@@ -188,7 +183,7 @@ export function createCargoDiagram({ missionName, locationName, onClose }) {
 
     const notes = [];
     if (!target.length && !unpositioned.length) {
-      notes.push(purpose === "aboard" ? "No cargo is assigned aboard." :
+      notes.push(purpose === "aboard" ? "No cargo is aboard." :
         "Enter box counts on the pickup to show grid positions.");
     }
     for (const { lot, spaces } of unpositioned) {
@@ -196,7 +191,7 @@ export function createCargoDiagram({ missionName, locationName, onClose }) {
         const label = ship.bays.find(({ id: candidate }) => candidate === id)?.name ?? id;
         return label + " " + amount + " SCU";
       });
-      if (assigned.length) notes.push(lot.commodity + " · " + assigned.join(" / ") + ". Enter box counts for exact cells.");
+      if (assigned.length) notes.push(lot.commodity + ": " + assigned.join(", ") + ". Enter box counts for exact cells.");
       else notes.push(lot.amount + " SCU of " + lot.commodity + " has no bay assignment.");
     }
     const otherVolume = unpositionedContext.reduce((sum, { spaces }) => sum + spaces

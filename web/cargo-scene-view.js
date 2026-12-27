@@ -1,17 +1,26 @@
 const CARGO_SCENE_COLORS = Object.freeze({
-  grid: "#466274",
+  ground: "#11161b",
+  ink: "#edf1f3",
+  muted: "#9aa9b4",
+  grid: "#6d8594",
+  hull: "#7fa6bd",
 });
 const CARGO_STATUS_COLORS = Object.freeze({
-  load: "#43f5d6",
-  unload: "#ffc05c",
-  aboard: "#b3cee1",
-  planned: "#c0aaff",
+  load: "#58dcb9",
+  unload: "#ffb45c",
+  aboard: "#b9c7d1",
+  planned: "#c9a6ff",
 });
-const LABEL_OFFSETS = [
-  [0, 0], [1, 0], [-1, 0], [0, -1], [0, 1], [1, -1], [-1, -1], [1, 1], [-1, 1],
-  [2, 0], [-2, 0], [0, -2], [0, 2],
-];
-
+// Which cargo gets its label first when there is not room for all of them.
+const STATUS_RANK = Object.freeze({ load: 3, unload: 3, aboard: 2, planned: 1 });
+const DIRECTIONS = Object.freeze({ NOSE: "Nose", AFT: "Aft", PORT: "Port", STARBOARD: "Starboard" });
+const FAMILY = 'Barlow, "Segoe UI", system-ui, sans-serif';
+const LABEL_FONT = "600 13px " + FAMILY;
+const BOX_FONT = "600 12px " + FAMILY;
+const QUIET_FONT = "400 12px " + FAMILY;
+const WHOLE_ANGLES = { yaws: [-0.66, -0.42, -0.95, -1.2], pitch: 0.58 };
+const BAY_ANGLES = { yaws: [-0.78], pitch: 0.82 };
+const ANIMATION_MS = 250;
 const number = (value, fallback = 0) => Number.isFinite(Number(value)) ? Number(value) : fallback;
 const point = (value) => Array.isArray(value)
   ? { x: number(value[0]), y: number(value[1]), z: number(value[2]) }
@@ -19,8 +28,8 @@ const point = (value) => Array.isArray(value)
 
 const IDENTITY_AXES = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
 // Hull depth bands, far to near: nearer creases are brighter.
-const HULL_FILLS = [0.035, 0.05, 0.07];
-const HULL_STROKES = [0.2, 0.38, 0.62];
+const HULL_FILLS = [0.02, 0.03, 0.045];
+const HULL_STROKES = [0.13, 0.23, 0.36];
 
 /** The scene position `x, y, z` cells along a grid's own axes from its cell-(0,0,0) corner. */
 export function cellPoint(position, axes = IDENTITY_AXES, x = 0, y = 0, z = 0) {
@@ -66,8 +75,9 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
 
   let scene = { ship: { name: "Cargo bay" }, grids: [], boxes: [] };
   let hull = null;
-  let yaw = -0.66;
-  let pitch = 0.58;
+  // A null yaw is chosen for the canvas shape when the view is next drawn.
+  let yaw = null;
+  let pitch = WHOLE_ANGLES.pitch;
   let zoom = 1;
   let panX = 0;
   let panY = 0;
@@ -81,6 +91,12 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
   let selectedBoxId = null;
   let showLabels = true;
   let focusedGridIds = null;
+  let insets = { top: 0, right: 0, bottom: 0, left: 0 };
+  let frames = null;
+  let sceneKey = "";
+  let shown = null;
+  let animation = null;
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
   let pointers = new Map();
   let pinchDistance = 0;
   let pinchCenter = null;
@@ -119,47 +135,141 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
     };
   }
 
-  function viewTransform() {
-    const points = [];
-    for (const grid of visibleGrids()) points.push(...corners(grid.position, grid.dimensions, grid.axes));
-    for (const box of scene.boxes || []) points.push(...corners(box.position, box.dimensions, box.axes));
-    if (!points.length) points.push({ x: -5, y: -1, z: -10 }, { x: 5, y: 3, z: 10 });
-    let centerX, centerY, scale;
-    let minZoom = 0.35;
-    const bounds = (values) => [Math.min(...values), Math.max(...values)];
-    const middle = (values) => bounds(values).reduce((a, b) => a + b) / 2;
-    const center = { x: middle(points.map((p) => p.x)), y: middle(points.map((p) => p.y)), z: middle(points.map((p) => p.z)) };
-    const projected = points.map(camera);
-    if (hull && focusedGridIds === null) {
-      // Frame the cargo, not the far larger hull, at a scale that holds steady while rotating.
-      const radius = Math.max(1, ...points.map((p) => Math.hypot(p.x - center.x, p.y - center.y, p.z - center.z)));
-      ({ x: centerX, y: centerY } = camera(center));
-      scale = Math.min(width, height) / (2 * radius) * 0.9;
-    } else {
-      const [minX, maxX] = bounds(projected.map((p) => p.x));
-      const [minY, maxY] = bounds(projected.map((p) => p.y));
-      scale = Math.min(width / Math.max(1, maxX - minX), height / Math.max(1, maxY - minY)) * 0.76;
-      centerX = (minX + maxX) / 2;
-      centerY = (minY + maxY) / 2;
-    }
-    if (hull) {
-      // Zooming all the way out must fit the whole hull, whichever way it is turned.
-      const at = camera(center);
-      let reach = 1;
-      for (let i = 0; i < hull.vertices.length; i += 3) {
-        reach = Math.max(reach, Math.hypot(hull.vertices[i] - center.x, hull.vertices[i + 1] - center.y, hull.vertices[i + 2] - center.z));
+  function freeArea() {
+    const w = Math.max(40, width - insets.left - insets.right);
+    const h = Math.max(40, height - insets.top - insets.bottom);
+    return { width: w, height: h, x: insets.left, y: insets.top, cx: insets.left + w / 2, cy: insets.top + h / 2 };
+  }
+
+  /** The turning centre, scale and offset that hold these points in the uncovered area. */
+  function frameFor(points, atYaw, atPitch) {
+    const area = freeArea();
+    const pad = Math.max(14, Math.min(44, Math.min(area.width, area.height) * 0.07));
+    const low = { x: Infinity, y: Infinity, z: Infinity };
+    const high = { x: -Infinity, y: -Infinity, z: -Infinity };
+    for (const p of points) {
+      for (const axis of ["x", "y", "z"]) {
+        low[axis] = Math.min(low[axis], p[axis]);
+        high[axis] = Math.max(high[axis], p[axis]);
       }
-      const offset = Math.hypot(at.x - centerX, at.y - centerY);
-      minZoom = Math.min(minZoom, Math.min(width, height) / (2 * (reach + offset)) * 0.95 / Math.max(0.01, scale));
     }
-    scale = Math.max(0.01, scale * zoom);
-    const originX = width / 2 + panX - centerX * scale;
-    const originY = height / 2 + panY + centerY * scale;
+    const pivot = { x: (low.x + high.x) / 2, y: (low.y + high.y) / 2, z: (low.z + high.z) / 2 };
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const p of points) {
+      const at = toCamera(p, atYaw, atPitch);
+      minX = Math.min(minX, at.x);
+      maxX = Math.max(maxX, at.x);
+      minY = Math.min(minY, at.y);
+      maxY = Math.max(maxY, at.y);
+    }
+    const scale = Math.max(0.01, Math.min(
+      (area.width - pad * 2) / Math.max(1, maxX - minX),
+      (area.height - pad * 2) / Math.max(1, maxY - minY),
+    ));
+    const at = toCamera(pivot, atYaw, atPitch);
+    return { pivot, scale, dx: (minX + maxX) / 2 - at.x, dy: (minY + maxY) / 2 - at.y };
+  }
+
+  function framePoints(focused) {
+    const points = [];
+    for (const grid of focused ? visibleGrids() : scene.grids || []) points.push(...corners(grid.position, grid.dimensions, grid.axes));
+    if (!focused || !points.length) {
+      for (const box of scene.boxes || []) points.push(...corners(box.position, box.dimensions, box.axes));
+    }
+    if (!focused && hull) {
+      points.push(...hull.source.vertices);
+      for (const label of scene.ship?.labels || []) if (DIRECTIONS[label.name]) points.push(point(label.position));
+    }
+    if (!points.length) points.push({ x: -5, y: -1, z: -10 }, { x: 5, y: 3, z: 10 });
+    return points;
+  }
+
+  /** Frames are costly on a large hull, so they are kept until the scene, size or focus changes. */
+  function currentFrames() {
+    const focused = focusedGridIds !== null;
+    const angles = focused ? BAY_ANGLES : WHOLE_ANGLES;
+    if (yaw === null) {
+      const points = framePoints(focused);
+      let best = -Infinity;
+      for (const [index, candidate] of angles.yaws.entries()) {
+        // Keep the usual three-quarter view unless another is clearly larger.
+        const score = frameFor(points, candidate, angles.pitch).scale * (index ? 1 : 1.12);
+        if (score > best) {
+          best = score;
+          yaw = candidate;
+          frames = null;
+        }
+      }
+    }
+    if (!frames) {
+      // Framed at the default angles, so that rotating never changes the scale.
+      const framingYaw = angles.yaws.reduce((a, b) => Math.abs(b - yaw) < Math.abs(a - yaw) ? b : a);
+      const frame = frameFor(framePoints(focused), framingYaw, angles.pitch);
+      const whole = focused ? frameFor(framePoints(false), framingYaw, angles.pitch) : frame;
+      frames = { frame, whole };
+    }
+    return frames;
+  }
+
+  function targetCamera() {
+    const { frame } = currentFrames();
+    return { ...frame, yaw, pitch, zoom, panX, panY };
+  }
+
+  /** What to draw now: the target, or a step of the way there while a new frame is animating. */
+  function displayedCamera() {
+    const target = targetCamera();
+    if (!animation) return target;
+    const t = Math.min(1, (performance.now() - animation.start) / ANIMATION_MS);
+    if (t >= 1) {
+      animation = null;
+      return target;
+    }
+    const e = t * t * (3 - 2 * t);
+    const from = animation.from;
+    const mix = (a, b) => a + (b - a) * e;
+    const logMix = (a, b) => Math.exp(mix(Math.log(a), Math.log(b)));
+    requestRender();
+    return {
+      pivot: { x: mix(from.pivot.x, target.pivot.x), y: mix(from.pivot.y, target.pivot.y), z: mix(from.pivot.z, target.pivot.z) },
+      scale: logMix(from.scale, target.scale), zoom: logMix(from.zoom, target.zoom),
+      dx: mix(from.dx, target.dx), dy: mix(from.dy, target.dy),
+      yaw: target.yaw + (1 - e) * Math.atan2(Math.sin(from.yaw - target.yaw), Math.cos(from.yaw - target.yaw)), pitch: mix(from.pitch, target.pitch),
+      panX: mix(from.panX, target.panX), panY: mix(from.panY, target.panY),
+    };
+  }
+
+  /** Move to whatever the state says next, from what is on screen now. */
+  function animate() {
+    animation = shown && !reducedMotion?.matches ? { from: shown, start: performance.now() } : null;
+    requestRender();
+  }
+
+  /** Stop animating where it is, so that dragging takes over without a jump. */
+  function settle() {
+    if (!animation) return;
+    const now = displayedCamera();
+    animation = null;
+    ({ yaw, pitch, zoom, panX, panY } = now);
+  }
+
+  function viewTransform() {
+    const view = displayedCamera();
+    const area = freeArea();
+    const scale = view.scale * view.zoom;
+    const pivot = toCamera(view.pivot, view.yaw, view.pitch);
+    const originX = area.cx + view.panX - (pivot.x + view.dx) * scale;
+    const originY = area.cy + view.panY + (pivot.y + view.dy) * scale;
     const project = (value) => {
-      const p = camera(value);
+      const p = toCamera(value, view.yaw, view.pitch);
       return { x: originX + p.x * scale, y: originY - p.y * scale, depth: p.depth };
     };
-    return { project, scale, originX, originY, minZoom };
+    return { project, scale, originX, originY, view };
+  }
+
+  function zoomLimits() {
+    const { frame, whole } = currentFrames();
+    return { min: Math.min(1, whole.scale / frame.scale) * 0.5, max: Math.max(4, 90 / frame.scale) };
   }
 
   function line(a, b, color, lineWidth = 1, alpha = 1, dash = []) {
@@ -176,7 +286,7 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
   }
 
   /** A faint ghost behind the cargo: three depth bands, each one fill and one stroke. */
-  function renderHull({ scale, originX, originY }) {
+  function renderHull({ scale, originX, originY, view: { yaw, pitch } }) {
     const { vertices, projected, faces, faceBands, edges, edgeBands } = hull;
     const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
     let far = Infinity, near = -Infinity;
@@ -198,9 +308,9 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
     for (let i = 0; i < edgeBands.length; i++) {
       edgeBands[i] = bandOf((projected[edges[i * 2] * 3 + 2] + projected[edges[i * 2 + 1] * 3 + 2]) / 2);
     }
-    const strength = focusedGridIds === null ? 1 : 0.45;
-    context.fillStyle = "#59b4dc";
-    context.strokeStyle = "#78c3e6";
+    const strength = focusedGridIds === null ? 1 : 0.55;
+    context.fillStyle = CARGO_SCENE_COLORS.hull;
+    context.strokeStyle = CARGO_SCENE_COLORS.hull;
     context.lineWidth = 0.7;
     context.setLineDash([]);
     for (let band = 0; band < HULL_FILLS.length; band++) {
@@ -232,7 +342,7 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
     context.globalAlpha = 1;
   }
 
-  function renderBox(box, project, faceQueue, labels) {
+  function renderBox(box, project, faceQueue, drawn) {
     const pts = corners(box.position, box.dimensions, box.axes).map(project);
     const faces = [
       [0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4],
@@ -241,34 +351,22 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
     const statusColor = CARGO_STATUS_COLORS[box.kind] || CARGO_STATUS_COLORS.aboard;
     const color = box.color || statusColor;
     const selected = String(box.id) === selectedBoxId;
-    const nearDepth = Math.max(...faces.map((face) => face.depth));
+    const front = faces.reduce((a, b) => b.depth > a.depth ? b : a);
     for (const face of faces) faceQueue.push({
-      ...face, box, color, statusColor, selected, alpha: face.depth === nearDepth ? 0.55 : 0.24,
+      ...face, box, color, statusColor, selected, alpha: face === front ? 0.68 : 0.32,
     });
     hits.push({ box, polygons: faces.map((face) => face.points) });
-    if (!showLabels) return;
 
-    const center = {
-      x: pts.reduce((sum, value) => sum + value.x, 0) / pts.length,
-      y: pts.reduce((sum, value) => sum + value.y, 0) / pts.length,
-    };
-    const minX = Math.min(...pts.map((p) => p.x));
-    const maxX = Math.max(...pts.map((p) => p.x));
-    const minY = Math.min(...pts.map((p) => p.y));
-    const maxY = Math.max(...pts.map((p) => p.y));
-    const projectedWidth = maxX - minX;
-    const projectedHeight = maxY - minY;
-    if (maxX < 0 || minX > width || maxY < 0 || minY > height) return;
-    if (!selected && (projectedWidth < 32 || projectedHeight < 18)) return;
-    context.font = "600 11px system-ui, sans-serif";
-    context.textAlign = "center";
-    context.textBaseline = "middle";
-    const availableWidth = Math.min(Math.max(projectedWidth - 8, box.commodity ? 78 : 38), width * 0.42);
-    const label = [box.commodity && box.label && box.commodity + " · " + box.label, box.commodity]
-      .find((text) => text && context.measureText(text).width + 10 <= availableWidth)
-      || String(box.label || box.id || "Cargo");
-    const labelWidth = Math.min(availableWidth, context.measureText(label).width + 10);
-    labels.push({ box, text: label, width: labelWidth, center, depth: nearDepth, selected });
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, x = 0, y = 0;
+    for (const p of pts) {
+      minX = Math.min(minX, p.x);
+      maxX = Math.max(maxX, p.x);
+      minY = Math.min(minY, p.y);
+      maxY = Math.max(maxY, p.y);
+      x += p.x / 8;
+      y += p.y / 8;
+    }
+    drawn.push({ box, selected, color, statusColor, front, depth: front.depth, center: { x, y }, minX, maxX, minY, maxY });
   }
 
   function renderFaces(faces) {
@@ -283,39 +381,205 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
       context.fill();
       context.globalAlpha = 0.96;
       context.strokeStyle = face.statusColor;
-      context.setLineDash(face.box.kind === "unload" ? [4, 2] : face.box.kind === "planned" ? [2, 2] : []);
+      context.setLineDash(face.box.kind === "unload" ? [4, 2] : face.box.kind === "planned" ? [2, 3] : []);
       context.lineWidth = face.selected ? 1.8 : 1.1;
       context.stroke();
     }
+    context.setLineDash([]);
     context.globalAlpha = 1;
   }
 
-  function renderLabels(labels) {
-    for (const entry of labels.sort((a, b) => Number(b.selected) - Number(a.selected) || b.depth - a.depth)) {
-      const { center, width: labelWidth } = entry;
-      let rect;
-      for (const [column, row] of LABEL_OFFSETS) {
-        const x = Math.max(labelWidth / 2 + 3, Math.min(width - labelWidth / 2 - 3, center.x + column * (labelWidth + 5)));
-        const y = Math.max(13, Math.min(height - 13, center.y + row * 23));
-        const candidate = { left: x - labelWidth / 2, right: x + labelWidth / 2, top: y - 9, bottom: y + 9, x, y };
-        if (!labelHits.some((other) => candidate.left < other.right && candidate.right > other.left && candidate.top < other.bottom && candidate.bottom > other.top)) {
-          rect = candidate;
-          break;
+  const collides = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  const rectAt = (x, y, w, h) => ({ x, y, left: x - w / 2, right: x + w / 2, top: y - h / 2, bottom: y + h / 2 });
+  const measure = (text, font) => {
+    context.font = font;
+    return context.measureText(text).width;
+  };
+
+  function write(text, x, y, font, color) {
+    context.font = font;
+    context.textAlign = "center";
+    context.textBaseline = "middle";
+    context.strokeStyle = CARGO_SCENE_COLORS.ground;
+    context.lineWidth = 3;
+    context.lineJoin = "round";
+    context.strokeText(text, x, y + 0.5);
+    context.fillStyle = color;
+    context.fillText(text, x, y + 0.5);
+  }
+
+  function plate(rect, color, selected) {
+    context.beginPath();
+    context.roundRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, 4);
+    context.fillStyle = "rgba(17, 22, 27, 0.92)";
+    context.fill();
+    context.lineWidth = selected ? 2 : 1;
+    context.strokeStyle = selected ? CARGO_SCENE_COLORS.ink : color;
+    context.stroke();
+  }
+
+  /** Nose, aft, port and starboard, nudged apart where a turned or tiny ship stacks them up. */
+  function renderDirections(project, taken) {
+    for (const label of scene.ship?.labels || []) {
+      const text = DIRECTIONS[label.name];
+      if (!text) continue;
+      const at = project(point(label.position));
+      const w = measure(text, QUIET_FONT) + 8;
+      const rect = [0, 1, -1, 2, -2].map((step) => rectAt(at.x, at.y + step * 17, w, 16))
+        .find((candidate) => !taken.some((other) => collides(candidate, other)));
+      // Close up, an end of the ship may be out of the picture; half a word is worse than none.
+      if (!rect || rect.left < 0 || rect.right > width || rect.top < 0 || rect.bottom > height) continue;
+      taken.push(rect);
+      write(text, rect.x, rect.y, QUIET_FONT, CARGO_SCENE_COLORS.muted);
+    }
+  }
+
+  /** Close up: a label on each box that is in sight and large enough to hold one. */
+  function boxLabels(drawn, taken) {
+    const labelled = new Set();
+    for (const entry of [...drawn].sort((a, b) => Number(b.selected) - Number(a.selected) || b.depth - a.depth)) {
+      const { box, selected, front } = entry;
+      const face = front.points.reduce((sum, p) => ({ x: sum.x + p.x / 4, y: sum.y + p.y / 4 }), { x: 0, y: 0 });
+      // Hidden behind a nearer box: its label would seem to belong to that one.
+      if (!selected && boxAt(face.x, face.y) !== box) continue;
+      const xs = front.points.map((p) => p.x), ys = front.points.map((p) => p.y);
+      const room = { width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) };
+      const size = String(box.label || box.id || "Cargo");
+      const fits = (lines, w) => w <= room.width * 0.98 && lines * 15 <= room.height;
+      const options = [];
+      if (box.commodity) {
+        options.push({ lines: [size + " " + box.commodity] });
+        options.push({ lines: [size, box.commodity] });
+      }
+      options.push({ lines: [size] });
+      for (const option of options) option.width = Math.max(...option.lines.map((text) => measure(text, BOX_FONT))) + 8;
+      let chosen = options.find((option) => fits(option.lines.length, option.width));
+      if (selected && !chosen) chosen = options[0];
+      if (!chosen) continue;
+      const rect = rectAt(face.x, face.y, chosen.width, chosen.lines.length * 14 + 4);
+      if (taken.some((other) => collides(rect, other))) continue;
+      taken.push(rect);
+      labelHits.push({ ...rect, box });
+      plate(rect, "rgba(17, 22, 27, 0)", selected);
+      chosen.lines.forEach((text, line) => write(text, rect.x, rect.top + 9 + line * 14, BOX_FONT, CARGO_SCENE_COLORS.ink));
+      labelled.add(box);
+    }
+    return labelled;
+  }
+
+  /** One label for each bay, commodity and size, placed near its boxes with a leader if need be. */
+  function groupLabels(drawn, taken) {
+    const groups = new Map();
+    for (const entry of drawn) {
+      const { box } = entry;
+      const key = JSON.stringify([box.bay, box.commodity, box.label]);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(entry);
+    }
+    const area = freeArea();
+    const ranked = [...groups.values()].map((entries) => {
+      entries.sort((a, b) => Number(b.selected) - Number(a.selected) || b.depth - a.depth);
+      const [{ box, selected }] = entries;
+      const scu = entries.reduce((sum, { box: { dimensions: d } }) => sum + d.width * d.height * d.length, 0);
+      const rank = Math.max(...entries.map((entry) => STATUS_RANK[entry.box.kind] || 2));
+      const text = [entries.length > 1 && entries.length + " ×", box.label || "Cargo", box.commodity].filter(Boolean).join(" ");
+      const center = entries.reduce((sum, entry) => ({
+        x: sum.x + entry.center.x / entries.length, y: sum.y + entry.center.y / entries.length,
+      }), { x: 0, y: 0 });
+      return {
+        entries, box, selected, text, center, weight: (selected ? 1e9 : 0) + rank * 1e6 + scu,
+        minX: Math.min(...entries.map((e) => e.minX)), maxX: Math.max(...entries.map((e) => e.maxX)),
+        minY: Math.min(...entries.map((e) => e.minY)), maxY: Math.max(...entries.map((e) => e.maxY)),
+      };
+    }).sort((a, b) => b.weight - a.weight);
+
+    const placed = [];
+    for (const group of ranked) {
+      const { center } = group;
+      if (group.maxX < 0 || group.minX > width || group.maxY < 0 || group.minY > height) continue;
+      const w = measure(group.text, LABEL_FONT) + 16;
+      const h = 22;
+      const candidates = [
+        [center.x, group.minY - h / 2 - 4], [center.x, group.maxY + h / 2 + 4],
+        [group.maxX + w / 2 + 6, center.y], [group.minX - w / 2 - 6, center.y],
+      ];
+      for (let radius = 36; radius <= 200; radius += 24) {
+        for (let step = 0; step < 16; step++) {
+          const angle = step / 16 * Math.PI * 2;
+          candidates.push([center.x + Math.cos(angle) * (radius + w / 3), center.y + Math.sin(angle) * radius]);
         }
       }
-      if (!rect) continue;
-      labelHits.push({ ...rect, box: entry.box });
-      if (Math.hypot(rect.x - center.x, rect.y - center.y) > 2) {
-        line(center, rect, entry.selected ? "#efffff" : "#a9c4d2", 0.8, 0.75);
+      let best = null;
+      let bestCost = Infinity;
+      for (const [x, y] of candidates) {
+        const rect = rectAt(
+          Math.max(area.x + w / 2 + 3, Math.min(area.x + area.width - w / 2 - 3, x)),
+          Math.max(area.y + h / 2 + 3, Math.min(area.y + area.height - h / 2 - 3, y)), w, h);
+        // Distance from the group to the nearest edge of the label.
+        const gap = Math.hypot(Math.max(rect.left - center.x, 0, center.x - rect.right),
+          Math.max(rect.top - center.y, 0, center.y - rect.bottom));
+        if (gap >= bestCost || taken.some((other) => collides(rect, other))) continue;
+        const covered = drawn.reduce((sum, e) => sum + Number(rect.left < e.maxX && rect.right > e.minX && rect.top < e.maxY && rect.bottom > e.minY), 0);
+        const cost = gap + (covered ? 40 + Math.min(40, covered * 4) : 0);
+        if (cost < bestCost) {
+          bestCost = cost;
+          best = rect;
+        }
       }
-      context.fillStyle = "rgba(5, 14, 23, .91)";
-      context.fillRect(rect.left, rect.top, rect.right - rect.left, 18);
-      context.fillStyle = "#eff9ff";
-      context.font = "600 11px system-ui, sans-serif";
-      context.textAlign = "center";
-      context.textBaseline = "middle";
-      context.fillText(entry.text, rect.x, rect.y, rect.right - rect.left - 6);
+      if (!best) continue;
+      taken.push(best);
+      labelHits.push({ ...best, box: group.box });
+      placed.push({ ...group, rect: best });
     }
+    // Leaders first, so that no line runs across a label.
+    for (const { rect, center, color, entries } of placed) {
+      if (center.x >= rect.left && center.x <= rect.right && center.y >= rect.top && center.y <= rect.bottom) continue;
+      const end = { x: Math.max(rect.left, Math.min(rect.right, center.x)), y: Math.max(rect.top, Math.min(rect.bottom, center.y)) };
+      if (Math.hypot(end.x - center.x, end.y - center.y) < 6) continue;
+      line(center, end, CARGO_SCENE_COLORS.muted, 1, 0.8);
+      context.fillStyle = entries[0].color;
+      context.beginPath();
+      context.arc(center.x, center.y, 2.5, 0, Math.PI * 2);
+      context.fill();
+    }
+    for (const { rect, text, selected, entries } of placed) {
+      plate(rect, entries[0].color, selected);
+      write(text, rect.x, rect.y, LABEL_FONT, CARGO_SCENE_COLORS.ink);
+    }
+    return new Set(placed.flatMap(({ entries }) => entries.map(({ box }) => box)));
+  }
+
+  /** Quiet names for the bays that carry no cargo label. */
+  function renderBayNames(project, taken, labelled) {
+    const covered = new Set();
+    for (const grid of scene.grids || []) {
+      if ([...labelled].some((box) => box.bay === grid.bay)) covered.add(grid.name);
+    }
+    for (const label of scene.ship?.labels || []) {
+      if (DIRECTIONS[label.name] || covered.has(label.name)) continue;
+      const text = String(label.name || "");
+      const at = project(point(label.position));
+      const w = measure(text, QUIET_FONT) + 8;
+      const rect = [-8, -24, 12].map((shift) => rectAt(at.x, at.y + shift, w, 16))
+        .find((candidate) => !taken.some((other) => collides(candidate, other)));
+      if (!rect) continue;
+      taken.push(rect);
+      write(text, rect.x, rect.y, QUIET_FONT, CARGO_SCENE_COLORS.muted);
+    }
+  }
+
+  function renderLabels(drawn, project) {
+    const taken = [];
+    renderDirections(project, taken);
+    let labelled = new Set();
+    if (showLabels) {
+      // Single boxes once a bay is focused or zoomed into; groups for whatever that leaves unnamed.
+      if (focusedGridIds !== null || zoom >= 2.5) labelled = boxLabels(drawn, taken);
+      const named = new Set([...labelled].map((box) => JSON.stringify([box.bay, box.commodity, box.label])));
+      const rest = drawn.filter(({ box }) => !named.has(JSON.stringify([box.bay, box.commodity, box.label])));
+      labelled = new Set([...labelled, ...groupLabels(rest, taken)]);
+    }
+    renderBayNames(project, taken, labelled);
   }
 
   function pointInPolygon(x, y, polygon) {
@@ -341,6 +605,20 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
     return origin.depth + a * (u.depth - origin.depth) + b * (v.depth - origin.depth);
   }
 
+  /** The box drawn nearest the viewer at a screen point. */
+  function boxAt(x, y) {
+    let nearest = -Infinity;
+    let found = null;
+    for (const { box, polygons } of hits) {
+      const depth = Math.max(...polygons.map((polygon) => depthAt(x, y, polygon)));
+      if (depth > nearest) {
+        nearest = depth;
+        found = box;
+      }
+    }
+    return found;
+  }
+
   function render() {
     frame = 0;
     if (destroyed) return;
@@ -350,48 +628,33 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
     labelHits = [];
     const view = viewTransform();
     const { project } = view;
+    shown = view.view;
     if (hull) renderHull(view);
 
     for (const grid of visibleGrids()) {
       const pts = corners(grid.position, grid.dimensions, grid.axes).map(project);
       const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
-      for (const [a, b] of edges) line(pts[a], pts[b], CARGO_SCENE_COLORS.grid, 1, 0.65, [3, 4]);
+      for (const [a, b] of edges) line(pts[a], pts[b], CARGO_SCENE_COLORS.grid, 1, 0.55, [3, 4]);
       const w = Math.max(0, Math.floor(number(grid.dimensions?.width)));
       const l = Math.max(0, Math.floor(number(grid.dimensions?.length)));
       if (w * l <= 900) {
         const floor = (x, z) => project(cellPoint(grid.position, grid.axes, x, 0, z));
-        for (let x = 0; x <= w; x++) line(floor(x, 0), floor(x, l), CARGO_SCENE_COLORS.grid, 0.65, 0.22);
-        for (let z = 0; z <= l; z++) line(floor(0, z), floor(w, z), CARGO_SCENE_COLORS.grid, 0.65, 0.22);
+        for (let x = 0; x <= w; x++) line(floor(x, 0), floor(x, l), CARGO_SCENE_COLORS.grid, 0.65, 0.25);
+        for (let z = 0; z <= l; z++) line(floor(0, z), floor(w, z), CARGO_SCENE_COLORS.grid, 0.65, 0.25);
       }
     }
 
-    for (const label of scene.ship?.labels || []) {
-      const at = project(point(label.position));
-      context.beginPath();
-      context.arc(at.x, at.y, 2.5, 0, Math.PI * 2);
-      context.fillStyle = "#92aabd";
-      context.fill();
-      context.font = "10px system-ui, sans-serif";
-      context.textAlign = "center";
-      context.textBaseline = "bottom";
-      context.fillStyle = "rgba(219, 235, 247, .76)";
-      context.fillText(String(label.name || ""), at.x, at.y - 4, 105);
-    }
-
     const faces = [];
-    const labels = [];
-    const boxes = scene.boxes || [];
-    for (const box of boxes) renderBox(box, project, faces, labels);
+    const drawn = [];
+    for (const box of scene.boxes || []) renderBox(box, project, faces, drawn);
     renderFaces(faces);
-    renderLabels(labels);
     if (selectedBoxId !== null) {
       const selected = hits.find((hit) => String(hit.box.id) === selectedBoxId);
       if (selected) {
         context.save();
-        context.strokeStyle = "#f5ffff";
-        context.lineWidth = 3;
-        context.shadowColor = "#62f5ff";
-        context.shadowBlur = 10;
+        context.strokeStyle = CARGO_SCENE_COLORS.ink;
+        context.lineWidth = 2.5;
+        context.lineJoin = "round";
         context.setLineDash([]);
         for (const polygon of selected.polygons) {
           context.beginPath();
@@ -403,12 +666,7 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
         context.restore();
       }
     }
-
-    context.fillStyle = "rgba(211, 230, 243, .68)";
-    context.font = "11px system-ui, sans-serif";
-    context.textAlign = "left";
-    context.textBaseline = "top";
-    context.fillText(String(scene.ship?.name || "Cargo bay"), 10, 9);
+    renderLabels(drawn, project);
   }
 
   function resize() {
@@ -418,12 +676,32 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
     pixelRatio = Math.min(2, window.devicePixelRatio || 1);
     canvas.width = Math.round(width * pixelRatio);
     canvas.height = Math.round(height * pixelRatio);
+    frames = null;
+    animation = null;
+    requestRender();
+  }
+
+  function setInsets(next = {}) {
+    const value = (side) => Math.max(0, Number(next?.[side]) || 0);
+    const changed = { top: value("top"), right: value("right"), bottom: value("bottom"), left: value("left") };
+    if (Object.keys(changed).every((side) => changed[side] === insets[side])) return;
+    insets = changed;
+    frames = null;
     requestRender();
   }
 
   function setScene(next) {
     scene = next && typeof next === "object" ? next : { ship: { name: "Cargo bay" }, grids: [], boxes: [] };
-    if (scene.hull !== hull?.source) hull = prepareHull(scene.hull);
+    // A new ship or hull is shown at once; a change of cargo alone keeps the view where it is.
+    const key = JSON.stringify([scene.ship?.name, (scene.grids || []).map(({ id, position }) => [id, position])]);
+    if (scene.hull !== hull?.source || key !== sceneKey) {
+      if (scene.hull !== hull?.source) hull = prepareHull(scene.hull);
+      sceneKey = key;
+      shown = null;
+      animation = null;
+      yaw = zoom === 1 && !panX && !panY ? null : yaw;
+      frames = null;
+    } else if (!(scene.grids || []).length) frames = null;
     if (selectedBoxId !== null && !(scene.boxes || []).some((box) => String(box.id) === selectedBoxId)) selectedBoxId = null;
     requestRender();
   }
@@ -452,33 +730,42 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
   }
 
   function rotate(dx, dy) {
+    settle();
+    currentFrames();
     yaw += number(dx) * 0.009;
     pitch = Math.max(-1.35, Math.min(1.35, pitch + number(dy) * 0.009));
     requestRender();
   }
 
-  function setZoom(next, x = width / 2, y = height / 2) {
-    const clamped = Math.max(Math.min(zoom, viewTransform().minZoom), Math.min(4, next));
+  function setZoom(next, x, y) {
+    settle();
+    const area = freeArea();
+    x ??= area.cx;
+    y ??= area.cy;
+    const { min, max } = zoomLimits();
+    const clamped = Math.max(Math.min(zoom, min), Math.min(Math.max(zoom, max), next));
     const ratio = clamped / zoom;
-    panX = x - width / 2 + (width / 2 + panX - x) * ratio;
-    panY = y - height / 2 + (height / 2 + panY - y) * ratio;
+    panX = x - area.cx + (area.cx + panX - x) * ratio;
+    panY = y - area.cy + (area.cy + panY - y) * ratio;
     zoom = clamped;
     requestRender();
   }
 
   function pan(dx, dy) {
+    settle();
     panX += number(dx);
     panY += number(dy);
     requestRender();
   }
 
   function reset() {
-    yaw = focusedGridIds === null ? -0.66 : -0.78;
-    pitch = focusedGridIds === null ? 0.58 : 0.82;
+    yaw = null;
+    pitch = focusedGridIds === null ? WHOLE_ANGLES.pitch : BAY_ANGLES.pitch;
     zoom = 1;
     panX = 0;
     panY = 0;
-    requestRender();
+    frames = null;
+    animate();
   }
 
   listen(canvas, "pointerdown", (event) => {
@@ -527,7 +814,10 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
   listen(canvas, "wheel", (event) => {
     event.preventDefault();
     const rect = canvas.getBoundingClientRect();
-    setZoom(zoom * Math.exp(-event.deltaY * 0.001), event.clientX - rect.left, event.clientY - rect.top);
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
+    // A trackpad pinch arrives as ctrl+wheel with much smaller deltas.
+    const delta = Math.max(-240, Math.min(240, event.deltaY * unit)) * (event.ctrlKey ? 0.01 : 0.0012);
+    setZoom(zoom * Math.exp(-delta), event.clientX - rect.left, event.clientY - rect.top);
   }, { passive: false });
   listen(canvas, "contextmenu", (event) => event.preventDefault());
   listen(canvas, "click", (event) => {
@@ -544,16 +834,7 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
       onSelect(label.box);
       return;
     }
-    let nearest = -Infinity;
-    let selected = null;
-    for (const { box, polygons } of hits) {
-      const depth = Math.max(...polygons.map((polygon) => depthAt(x, y, polygon)));
-      if (depth > nearest) {
-        nearest = depth;
-        selected = box;
-      }
-    }
-    onSelect(selected);
+    onSelect(boxAt(x, y));
   });
   listen(canvas, "keydown", (event) => {
     if (event.shiftKey && event.key === "ArrowLeft") pan(24, 0);
@@ -583,12 +864,18 @@ export function createCargoSceneView(canvas, { onSelect } = {}) {
   canvas.setAttribute("aria-label", "Interactive 3D cargo layout. Drag to rotate, use the pan control or right mouse button to pan, scroll or pinch to zoom, move two fingers to pan, use arrow keys to rotate, Shift plus arrow keys to pan, plus and minus to zoom, and zero to reset.");
   canvas.style.touchAction = "none";
   resize();
+  if (document.fonts) {
+    // Canvas text does not make the page fetch a webfont by itself.
+    Promise.allSettled([LABEL_FONT, BOX_FONT, QUIET_FONT].map((font) => document.fonts.load(font))).then(requestRender);
+    document.fonts.ready.then(requestRender);
+  }
 
   return {
     setScene,
     setSelectedBox,
     setShowLabels,
     setFocusedGrids,
+    setInsets,
     rotate,
     zoom: (factor) => setZoom(zoom * number(factor, 1)),
     setZoom,

@@ -139,12 +139,12 @@ function completeScu(item) {
   return Boolean(item.commodity) && item.unit === "SCU" && Number.isSafeInteger(item.amount) && item.amount > 0;
 }
 
-function groupCargo(mission, action, warn) {
+function groupCargo(mission, action, warn, known = new Set()) {
   const groups = new Map();
   for (const stop of stopsFor(mission, action)) {
     const cargo = cargoForStop(mission, action, stop.location);
     const ready = cargo.filter(completeScu);
-    if (!stop.completed && !cargo.length) warn("Cargo details are unavailable.", stop.location);
+    if (!stop.completed && !cargo.length && !known.has(stop.location)) warn("Its cargo is unknown. Enter the boxes to plan where they go.", stop.location);
     if (!stop.completed && cargo.length !== ready.length) {
       warn("Enter the commodity and quantity in whole SCU for bay assignments.", stop.location);
     }
@@ -235,7 +235,9 @@ export function cargoLots(missions) {
     }
 
     const pickups = groupCargo(mission, "pickup", warn);
-    const deliveries = groupCargo(mission, "delivery", warn);
+    // Boxes entered at a pickup already say what their delivery receives.
+    const boxedDeliveries = new Set(resolvedBoxes.map(({ destination }) => destination?.location));
+    const deliveries = groupCargo(mission, "delivery", warn, boxedDeliveries);
     const boxSourceKeys = new Map();
     for (const { stop, entry } of boxStops) {
       const key = cargoKey({ commodity: entry.commodity, unit: "SCU" });

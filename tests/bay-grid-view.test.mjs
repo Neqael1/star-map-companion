@@ -82,17 +82,17 @@ test("groups ships by manufacturer with prefix-free labels in sorted order", () 
 
 test("describes a bay's container size limits", () => {
   const limit = (max, ...mins) => containerLimit({ max_container_scu: max, grids: mins.map((min) => ({ min_container_scu: min })) });
-  assert.equal(limit(32, undefined), "Max container 32 SCU");
-  assert.equal(limit(32, 1, 2), "Max container 32 SCU");
-  assert.equal(limit(8, 8, 8), "8 SCU containers only");
-  assert.equal(limit(32, 4, 8), "Containers 4–32 SCU");
-  assert.equal(limit(32, 4, undefined), "Max container 32 SCU");
+  assert.equal(limit(32, undefined), "Boxes up to 32 SCU");
+  assert.equal(limit(32, 1, 2), "Boxes up to 32 SCU");
+  assert.equal(limit(8, 8, 8), "8 SCU boxes only");
+  assert.equal(limit(32, 4, 8), "Boxes of 4–32 SCU");
+  assert.equal(limit(32, 4, undefined), "Boxes up to 32 SCU");
   assert.equal(limit(undefined, undefined), "");
 });
 
 test("only describes directions for ships with a hull model", () => {
   const scene = { model: "/models/ship.glb" };
   assert.equal(orientationNote({ id: "caterpillar", scene }), "Top view. Columns run from port to starboard, rows from nose to aft.");
-  assert.match(orientationNote({ id: "railen", scene }), /^Seen from the open side.*Level 1 is against the rack\.$/);
+  assert.equal(orientationNote({ id: "railen", scene: { ...scene, diagram_note: "Seen from the open side." } }), "Seen from the open side.");
   assert.equal(orientationNote({ id: "cutlass-black", scene: {} }), "Top view.");
 });

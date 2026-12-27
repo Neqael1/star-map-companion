@@ -2,240 +2,313 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#181f26">
   <title>Star Map Companion</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23181f26'/%3E%3Cpath fill='%23edf1f3' fill-rule='evenodd' d='M32 6Q36 27 57 32Q36 37 32 58Q28 37 7 32Q28 27 32 6ZM32 21Q35 29 44 32Q35 35 32 43Q29 35 20 32Q29 29 32 21Z'/%3E%3C/svg%3E">
+  <link rel="preload" href="/fonts/barlow-400.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/barlow-condensed-600.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header class="masthead">
-    <div class="brand">
-      <span class="mark" aria-hidden="true">✧</span>
-      <div><p class="kicker">Star Citizen flight planning</p><h1>Star Map Companion</h1></div>
-    </div>
-    <div class="top-actions">
-      <button type="button" id="open-mobile" class="button">Open on phone</button>
-      <button type="button" id="open-telemetry" class="button primary">Game telemetry</button>
+  <svg hidden>
+    <symbol id="i-plan" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10M12 5h8M12 12h8M12 19h8"/></symbol>
+    <symbol id="i-map" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.5"/><ellipse cx="12" cy="12" rx="10" ry="4.6" transform="rotate(-28 12 12)"/><circle cx="19.2" cy="6.2" r="1.4" fill="currentColor"/></symbol>
+    <symbol id="i-cargo" viewBox="0 0 24 24"><path d="M12 3l8 4.3v9.4L12 21l-8-4.3V7.3z"/><path d="M4 7.3l8 4.4 8-4.4M12 11.7V21"/></symbol>
+    <symbol id="i-missions" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="17" rx="2"/><path d="M9 2.8h6v3H9zM8 11l1.5 1.5L12 10M14 11.5h3M8 16l1.5 1.5L12 15M14 16.5h3"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M11 18.5h2"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
+    <symbol id="i-left" viewBox="0 0 24 24"><path d="M4 11.5C4 9 7.6 7.5 12 7.500s8 1.5 8 4-3.6 4-8 4"/><path d="M14.7 12.700L12 15.500l2.7 2.7"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="M20 11.500C20 9 16.4 7.5 12 7.500S4 9 4 11.500s3.6 4 8 4"/><path d="M9.3 12.700l2.7 2.8-2.7 2.7"/></symbol>
+    <symbol id="i-pan" viewBox="0 0 24 24"><path d="M12 3v18M3 12h18M12 3l-2.5 2.5M12 3l2.5 2.5M12 21l-2.5-2.5M12 21l2.5-2.5M3 12l2.5-2.5M3 12l2.5 2.5M21 12l-2.5-2.5M21 12l-2.5 2.5"/></symbol>
+    <symbol id="i-tag" viewBox="0 0 24 24"><path d="M3 12V4h8l10 10-7.5 7.5z"/><circle cx="7.5" cy="8.5" r="1.2"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.5 2.5 0 1 1 3.5 2.3c-.8.4-1.1.9-1.1 1.8M12 16.6v.1"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13M10 11v5M14 11v5"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="19" cy="12" r="1.3" fill="currentColor"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M4 9.3h16M4 14.7h16M9.3 4v16M14.7 4v16"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M8 10l4 4 4-4"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  </svg>
+
+  <header class="appbar">
+    <h1 class="brand">
+      <svg viewBox="4 4 56 56" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M32 6Q36 27 57 32Q36 37 32 58Q28 37 7 32Q28 27 32 6ZM32 21Q35 29 44 32Q35 35 32 43Q29 35 20 32Q29 29 32 21Z"/></svg>
+      <span>Star Map Companion</span>
+    </h1>
+    <nav class="tabs" aria-label="Views">
+      <a href="#plan" data-nav="plan"><svg class="icon" aria-hidden="true"><use href="#i-plan"/></svg><span>Plan</span></a>
+      <a href="#map" data-nav="map"><svg class="icon" aria-hidden="true"><use href="#i-map"/></svg><span>Map</span></a>
+      <a href="#cargo" data-nav="cargo"><svg class="icon" aria-hidden="true"><use href="#i-cargo"/></svg><span>Cargo</span></a>
+      <a href="#missions" data-nav="missions"><svg class="icon" aria-hidden="true"><use href="#i-missions"/></svg><span>Missions</span><span id="mission-badge" class="badge" hidden></span></a>
+    </nav>
+    <div class="app-actions">
+      <button type="button" id="open-telemetry" class="button quiet connection" data-phase="idle"><i aria-hidden="true"></i><span id="connection-label">Connect game</span></button>
+      <button type="button" id="open-mobile" class="button quiet" aria-label="Open on phone"><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg><span>Phone</span></button>
     </div>
   </header>
 
-  <nav class="quick-nav" aria-label="Page sections">
-    <a href="#route-title">Flight plan</a>
-    <a href="#loading-title">Cargo loading</a>
-    <a href="#missions-title">Mission queue</a>
-  </nav>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden><span id="toast-text"></span><button type="button" id="toast-action" title="Ctrl+Z" aria-keyshortcuts="Control+Z" hidden>Undo</button></div>
 
-  <main class="dashboard">
-    <div class="dashboard-left">
-      <section class="panel chart" aria-labelledby="chart-title">
-        <div class="panel-header chart-header">
-          <h2 id="chart-title">Starmap</h2>
-          <div class="views" role="group" aria-label="Map view">
-            <button type="button" data-view="all" aria-pressed="true">Overview</button>
-            <button type="button" data-view="Stanton" aria-pressed="false">Stanton</button>
-            <button type="button" data-view="Pyro" aria-pressed="false">Pyro</button>
-            <button type="button" data-view="Nyx" aria-pressed="false">Nyx</button>
-          </div>
-        </div>
-        <div class="map-frame">
-          <canvas id="map" aria-label="Schematic star map. All destinations are also available in the mission and starting location menus."></canvas>
-          <div class="map-controls" role="group" aria-label="Map zoom">
-            <button type="button" id="zoom-out" class="button" title="Zoom out" aria-label="Zoom out">−</button>
-            <button type="button" id="zoom-in" class="button" title="Zoom in" aria-label="Zoom in">+</button>
-            <button type="button" id="fit-map" class="button" title="Fit map">Fit</button>
-          </div>
-        </div>
-        <div class="chart-footer">
-          <div class="legend"><span><i class="route-key"></i>Cargo route</span><span><i class="jump-key"></i>Jump gate</span><span>Schematic · not to scale</span></div>
-          <div class="selection" id="selection" hidden><span id="selected-name"></span><button type="button" id="use-selected" class="button">Set as start</button></div>
+  <main class="workspace">
+    <aside class="view plan" id="flight-plan" data-panel="plan" aria-labelledby="route-title">
+      <section id="next-step" class="sign" aria-labelledby="waypoint-name" hidden>
+        <p id="waypoint-label"></p>
+        <h2 id="waypoint-name"></h2>
+        <p id="goal-name"></p>
+        <div class="sign-actions">
+          <button type="button" id="complete-jump" class="button primary" hidden>Confirm jump</button>
+          <button type="button" id="complete-approach" class="button primary" hidden>Confirm approach</button>
+          <button type="button" id="complete-stop" class="button primary">Mark stop complete</button>
+          <button type="button" id="copy-waypoint" class="button">Copy name</button>
         </div>
       </section>
 
-      <section class="panel loading-panel" id="cargo-loading" aria-labelledby="loading-title">
-        <div class="panel-header">
-          <h2 id="loading-title">Cargo loading</h2>
-          <label class="field ship-field" for="cargo-ship">Ship
-            <select id="cargo-ship"><option value="">Choose a ship</option></select>
-          </label>
-        </div>
-        <div class="loading-content">
-          <div id="cargo-scene-panel" class="cargo-scene-panel" hidden>
-            <div class="cargo-scene-status">
-              <h3 id="cargo-scene-stop" aria-live="polite">Cargo aboard</h3>
-              <p id="cargo-scene-action"></p>
-            </div>
-            <div id="cargo-scene-stages" class="cargo-scene-stages" role="group" aria-label="Cargo actions at this stop" hidden></div>
-            <div class="cargo-scene-filters">
-              <label class="field">Bay<select id="cargo-scene-bay"></select></label>
-              <label class="field" id="cargo-scene-level-field" hidden>Stack level<select id="cargo-scene-level"></select></label>
-              <label class="cargo-scene-label-toggle"><input type="checkbox" id="cargo-scene-show-labels" checked> Show box labels</label>
-            </div>
-            <div class="cargo-scene-viewport">
-              <canvas id="cargo-scene" tabindex="0" role="img" aria-label="Interactive 3D ship and cargo diagram" aria-describedby="cargo-scene-help">
-                <p>The cargo assignments are listed below.</p>
-              </canvas>
-              <div class="cargo-scene-controls" role="group" aria-label="3D camera controls">
-                <button type="button" id="cargo-scene-left" class="button" title="Rotate left" aria-label="Rotate ship left">↶</button>
-                <button type="button" id="cargo-scene-right" class="button" title="Rotate right" aria-label="Rotate ship right">↷</button>
-                <button type="button" id="cargo-scene-pan" class="button" aria-pressed="false" title="Pan by dragging">Pan</button>
-                <button type="button" id="cargo-scene-zoom-out" class="button" title="Zoom out" aria-label="Zoom the ship out">−</button>
-                <button type="button" id="cargo-scene-zoom-in" class="button" title="Zoom in" aria-label="Zoom the ship in">+</button>
-                <button type="button" id="cargo-scene-reset" class="button" title="Reset the 3D camera">Reset</button>
-              </div>
-            </div>
-            <p id="cargo-scene-hull" class="cargo-scene-help" hidden>Hull model not available yet; the cargo grids are shown alone.</p>
-            <ul id="cargo-scene-resources" class="cargo-scene-resources" aria-label="Select cargo by resource" hidden></ul>
-            <div class="cargo-scene-legend" aria-label="Cargo status by outline">
-              <span data-kind="load">Load</span><span data-kind="unload">Unload</span><span data-kind="aboard">Aboard</span>
-              <span data-kind="planned" id="cargo-scene-planned-legend" hidden>Earlier planned load</span>
-            </div>
-            <p id="cargo-scene-help" class="cargo-scene-help">Choose a bay or stack level for a closer look. Select a crate or resource to highlight it. Drag to rotate, or choose Pan and drag to move. Two fingers pan and pinch to zoom.</p>
-            <p id="cargo-scene-detail" class="cargo-scene-detail" role="status"></p>
-            <ul id="cargo-scene-notes" class="cargo-scene-notes" aria-label="Cargo details without grid positions"></ul>
-          </div>
-          <p id="loading-status" class="message" role="status">Choose your ship to plan cargo bay assignments.</p>
-          <div id="loading-bays" class="loading-bays"></div>
-          <ul id="loading-warnings" class="loading-warnings" aria-label="Cargo loading notes"></ul>
-        </div>
-      </section>
-    </div>
-
-    <aside class="panel itinerary" id="flight-plan" aria-labelledby="route-title">
-      <div class="panel-header route-header">
+      <div class="plan-scroll">
+      <div class="plan-head">
         <h2 id="route-title">Flight plan</h2>
-        <div class="route-metrics"><span id="route-count" class="metric">—</span><span id="route-cost"></span></div>
+        <p><span id="route-count"></span><span id="route-cost"></span></p>
       </div>
-      <div class="route-content">
-        <label class="field start-field">Starting location<select id="start"></select></label>
-        <label class="field end-field">Final destination<select id="end-location"></select></label>
-        <label class="check-label follow-location"><input id="follow-game-location" type="checkbox" checked>Follow game location</label>
-        <p id="location-follow-status" class="message" role="status" hidden></p>
-        <div id="next-step" class="next-step" hidden>
-          <p id="arrival-status" class="arrival-status" hidden></p>
-          <span class="kicker" id="waypoint-label">Next waypoint</span>
-          <strong id="waypoint-name"></strong>
-          <p id="goal-name"></p>
-          <div class="waypoint-actions">
-            <button type="button" id="copy-waypoint" class="button">Copy name</button>
-            <button type="button" id="complete-jump" class="button" hidden>Confirm jump</button>
-            <button type="button" id="complete-approach" class="button" hidden>Confirm approach</button>
-            <button type="button" id="complete-stop" class="button">Mark stop complete</button>
-          </div>
-          <p id="waypoint-feedback" aria-live="polite"></p>
+
+      <div class="timeline">
+        <div class="terminal">
+          <label for="start">Start</label>
+          <select id="start"></select>
+          <label class="switch follow-location"><input id="follow-game-location" type="checkbox" role="switch" checked><span>Follow my location in game</span></label>
+          <p id="location-follow-status" class="note" role="status" hidden></p>
         </div>
-        <p id="route-status" class="message" role="status"></p>
         <ol id="stops" class="stops"></ol>
+        <div id="plan-empty" class="empty" hidden>
+          <p id="route-status" role="status"></p>
+          <a href="#missions" id="plan-empty-action" class="button">Go to missions</a>
+        </div>
+        <div class="terminal finish">
+          <label for="end-location">Finish</label>
+          <select id="end-location"></select>
+        </div>
+      </div>
       </div>
     </aside>
 
-    <section class="panel queue" id="mission-queue" aria-labelledby="missions-title">
-      <div class="panel-header">
-        <h2 id="missions-title">Mission queue</h2>
-        <div class="queue-controls">
-          <span id="mission-count" class="metric">0 selected</span>
-          <a id="open-recent-missions" class="button" href="/?queue=recent">Test recent missions</a>
-          <a id="return-live-missions" class="button" href="/" hidden>Return to live queue</a>
-          <button type="button" id="reload-recent-missions" class="button" hidden>Reload last 10</button>
-          <button type="button" id="restore-hauls" class="button" hidden>Restore removed</button>
-          <button type="button" id="select-missions" class="button">Select all</button>
-          <button type="button" id="clear-missions" class="button">Clear selection</button>
+    <section class="view stage" data-panel="map" aria-label="Star map">
+      <canvas id="star-map" aria-label="Schematic star map. Every destination is also available in the start, finish and mission location fields."></canvas>
+      <div class="float top-left segmented" id="map-views" role="group" aria-label="Star system">
+        <button type="button" data-system="all" aria-pressed="true">All systems</button>
+        <button type="button" data-system="Stanton" aria-pressed="false">Stanton</button>
+        <button type="button" data-system="Pyro" aria-pressed="false">Pyro</button>
+        <button type="button" data-system="Nyx" aria-pressed="false">Nyx</button>
+      </div>
+      <div class="float bottom-left">
+        <div class="place" id="selection" hidden>
+          <div><strong id="selected-name"></strong><span id="selected-system"></span></div>
+          <button type="button" id="use-selected" class="button">Start here</button>
+          <button type="button" id="finish-selected" class="button">Finish here</button>
+        </div>
+        <p class="map-note">Schematic, not to scale</p>
+      </div>
+      <div class="float bottom-right toolbar" role="group" aria-label="Map zoom">
+        <button type="button" id="zoom-out" class="icon-button" title="Zoom out" aria-label="Zoom out"><svg class="icon" aria-hidden="true"><use href="#i-minus"/></svg></button>
+        <button type="button" id="zoom-in" class="icon-button" title="Zoom in" aria-label="Zoom in"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+        <button type="button" id="fit-map" class="icon-button" title="Fit the route" aria-label="Fit the route"><svg class="icon" aria-hidden="true"><use href="#i-fit"/></svg></button>
+      </div>
+    </section>
+
+    <section class="view hold" id="cargo-loading" data-panel="cargo" aria-label="Cargo">
+      <div class="ship-head">
+        <label for="cargo-ship">Ship</label>
+        <select id="cargo-ship"><option value="">Choose a ship</option></select>
+        <div id="ship-load" class="ship-load" hidden>
+          <progress id="ship-load-bar"></progress>
+          <p id="loading-status" role="status"></p>
         </div>
       </div>
-      <div class="queue-body">
-        <p id="log-mission-status" class="message live-mission-status" role="status" hidden></p>
-        <p id="recent-mission-status" class="message live-mission-status" role="status" hidden></p>
-        <p id="live-mission-status" class="message live-mission-status" role="status" hidden></p>
-        <form id="mission-form" class="mission-form">
-          <label class="field title-field">Mission name<input id="mission-title" maxlength="100" placeholder="e.g. Medical supplies" required></label>
-          <div class="pickup-fields">
-            <label class="field">Pickup<div id="pickup"></div></label>
-            <div id="additional-pickups"></div>
-            <button type="button" id="add-pickup" class="button">Add pickup</button>
+      <div class="stage">
+        <div id="cargo-empty" class="empty stage-empty">
+          <h2>Which ship are you flying?</h2>
+          <p>Pick your ship to see where every box goes, bay by bay.</p>
+          <button type="button" id="choose-ship" class="button primary">Choose a ship</button>
+        </div>
+        <div id="cargo-scene-panel" class="scene" hidden>
+          <canvas id="cargo-scene" tabindex="0" role="img" aria-label="Interactive 3D view of the ship and its cargo" aria-describedby="cargo-scene-help">
+            <p>The cargo assignments are listed in the flight plan.</p>
+          </canvas>
+          <div class="float top-left scene-status">
+            <h2 id="cargo-scene-stop" aria-live="polite">Cargo aboard</h2>
+            <p id="cargo-scene-action"></p>
+            <div id="cargo-scene-stages" class="segmented" role="group" aria-label="Steps at this stop" hidden></div>
+            <p id="cargo-scene-hull" class="note" hidden></p>
           </div>
-          <div class="delivery-fields">
-            <label class="field">Delivery<div id="delivery"></div></label>
-            <div id="additional-deliveries"></div>
-            <button type="button" id="add-delivery" class="button">Add delivery</button>
+          <div class="float bottom-left scene-key">
+            <p id="cargo-scene-detail" class="scene-detail" role="status"></p>
+            <ul id="cargo-scene-resources" class="chips" aria-label="Highlight cargo by type" hidden></ul>
+            <div class="outline-key" aria-label="Outline colours">
+              <span data-kind="load">Load</span><span data-kind="unload">Unload</span><span data-kind="aboard">Aboard</span>
+              <span data-kind="planned" id="cargo-scene-planned-legend" hidden>Loaded earlier at this stop</span>
+            </div>
           </div>
-          <button class="button primary" type="submit" id="add-mission">Add mission</button>
-        </form>
-        <button type="button" id="cancel-edit" class="button" hidden>Cancel edit</button>
-        <details class="contract-import" id="contract-import">
-          <summary>Paste contract text</summary>
-          <label class="field">Pickup and delivery instructions from mobiGlas
-            <textarea id="contract-text" rows="3" maxlength="4000"></textarea>
-          </label>
-          <button type="button" id="apply-contract-text" class="button">Fill mission stops</button>
-        </details>
-        <p id="mission-feedback" class="message" role="status"></p>
-        <ul id="missions" class="missions"></ul>
+          <div class="float bottom-right toolbar" role="group" aria-label="3D view">
+            <label id="cargo-scene-level-field" class="level" hidden><span>Level</span><select id="cargo-scene-level"></select></label>
+            <button type="button" id="cargo-scene-show-labels" class="icon-button" aria-pressed="true" title="Box labels" aria-label="Box labels"><svg class="icon" aria-hidden="true"><use href="#i-tag"/></svg></button>
+            <button type="button" id="cargo-scene-left" class="icon-button" title="Rotate left" aria-label="Rotate left"><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg></button>
+            <button type="button" id="cargo-scene-right" class="icon-button" title="Rotate right" aria-label="Rotate right"><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+            <button type="button" id="cargo-scene-pan" class="icon-button" aria-pressed="false" title="Drag to move instead of rotate" aria-label="Drag to move instead of rotate"><svg class="icon" aria-hidden="true"><use href="#i-pan"/></svg></button>
+            <button type="button" id="cargo-scene-zoom-out" class="icon-button" title="Zoom out" aria-label="Zoom out"><svg class="icon" aria-hidden="true"><use href="#i-minus"/></svg></button>
+            <button type="button" id="cargo-scene-zoom-in" class="icon-button" title="Zoom in" aria-label="Zoom in"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+            <button type="button" id="cargo-scene-reset" class="icon-button" title="Fit the ship" aria-label="Fit the ship"><svg class="icon" aria-hidden="true"><use href="#i-fit"/></svg></button>
+            <button type="button" class="icon-button" popovertarget="cargo-scene-help" title="How to use this view" aria-label="How to use this view"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg></button>
+          </div>
+          <div id="cargo-scene-help" class="menu help" popover>
+            <p>Drag to rotate and scroll to zoom. Shift-drag or right-drag moves the view. On a touchscreen, use two fingers to move and pinch to zoom.</p>
+            <p>Choose a bay for a close-up. Select a box to see its mission, destination and grid position.</p>
+          </div>
+        </div>
+      </div>
+      <div class="bays" id="bay-panel" hidden>
+        <div id="loading-attention" class="attention">
+          <h2>Needs attention</h2>
+          <ul id="loading-warnings"></ul>
+          <ul id="cargo-scene-notes"></ul>
+        </div>
+        <h2 id="bays-title">Bays</h2>
+        <ul id="loading-bays" aria-labelledby="bays-title"></ul>
+        <p id="bay-orientation" class="note"></p>
+      </div>
+    </section>
+
+    <section class="view missions-view" id="mission-queue" data-panel="missions" aria-labelledby="missions-title">
+      <div class="page">
+        <div class="page-head">
+          <h2 id="missions-title">Missions</h2>
+          <button type="button" id="new-mission" class="button primary"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add mission</button>
+          <button type="button" id="mission-menu-button" class="icon-button" popovertarget="mission-menu" aria-label="More mission options" title="More"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
+          <div id="mission-menu" class="menu" popover>
+            <button type="button" id="restore-hauls" hidden>Restore removed missions</button>
+            <a id="open-recent-missions" href="/?queue=recent#missions">Try the planner with recent missions</a>
+          </div>
+        </div>
+        <div id="replay-banner" class="banner" hidden>
+          <p id="recent-mission-status" role="status"></p>
+          <button type="button" id="reload-recent-missions" class="button">Reload last 10</button>
+          <a id="return-live-missions" class="button" href="/#missions">Back to my missions</a>
+        </div>
+        <div id="log-banner" class="log-line" hidden>
+          <p id="log-mission-status" role="status"></p>
+          <button type="button" id="log-set-location" class="button" hidden>Set game location</button>
+        </div>
+        <label class="select-all" id="select-all-row" hidden><input type="checkbox" id="select-missions"><span id="mission-count"></span></label>
+        <ul id="mission-list" class="missions"></ul>
+        <div id="missions-empty" class="empty" hidden>
+          <h3>No missions yet</h3>
+          <p>Accept a hauling contract in game and it appears here. You can also add one yourself.</p>
+        </div>
       </div>
     </section>
   </main>
 
-  <dialog id="telemetry-dialog" aria-labelledby="telemetry-title">
-    <div class="panel-header">
-      <h2 id="telemetry-title">Star Citizen telemetry</h2>
-      <button type="button" id="close-telemetry" class="button" aria-label="Close telemetry">Close</button>
-    </div>
-    <div class="dialog-content">
-      <p id="telemetry-instructions">Enable Game Telemetry under Comms, FOIP, VR &amp; Head Tracking, then copy your Game Telemetry Passphrase.</p>
-      <form id="telemetry-form">
-        <label class="field">Game Telemetry Passphrase<input id="passphrase" type="password" autocomplete="off" maxlength="128" required></label>
-        <button type="submit" id="read-telemetry" class="button primary">Connect</button>
-        <label class="check-label"><input id="remember-passphrase" type="checkbox" checked>Remember passphrase on this computer</label>
-      </form>
-      <div class="telemetry-controls">
-        <button type="button" id="resume-telemetry" class="button" hidden>Resume telemetry</button>
-        <button type="button" id="pause-telemetry" class="button" hidden>Pause updates</button>
-        <button type="button" id="forget-telemetry" class="button" hidden>Forget passphrase</button>
+
+  <dialog id="mission-dialog" aria-labelledby="mission-dialog-title">
+    <form id="mission-form">
+      <div class="dialog-head">
+        <h2 id="mission-dialog-title">Add mission</h2>
+        <button type="button" id="close-mission" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
       </div>
-      <p id="telemetry-feedback" class="message" role="status"></p>
-      <section id="game-install-settings" class="game-install-settings" hidden aria-labelledby="game-install-title">
+      <div class="dialog-body">
+        <details class="contract-import" id="contract-import">
+          <summary>Fill in from contract text</summary>
+          <label class="field">Pickup and delivery instructions from mobiGlas
+            <textarea id="contract-text" rows="4" maxlength="4000"></textarea>
+          </label>
+          <button type="button" id="apply-contract-text" class="button">Fill in the stops</button>
+        </details>
+        <label class="field">Mission name<input id="mission-title" maxlength="100" placeholder="Medical supplies" autocomplete="off" required></label>
+        <fieldset class="leg pickup-fields">
+          <legend>Pick up from</legend>
+          <div class="leg-row"><div class="field"><div id="pickup"></div></div></div>
+          <div id="additional-pickups"></div>
+          <button type="button" id="add-pickup" class="button quiet"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Another pickup</button>
+        </fieldset>
+        <fieldset class="leg delivery-fields">
+          <legend>Deliver to</legend>
+          <div class="leg-row"><div class="field"><div id="delivery"></div></div></div>
+          <div id="additional-deliveries"></div>
+          <button type="button" id="add-delivery" class="button quiet"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Another delivery</button>
+        </fieldset>
+      </div>
+      <div class="dialog-foot">
+        <p id="mission-feedback" role="status"></p>
+        <button type="button" id="cancel-edit" class="button quiet">Cancel</button>
+        <button type="submit" id="add-mission" class="button primary">Add mission</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="telemetry-dialog" aria-labelledby="telemetry-title">
+    <div class="dialog-head">
+      <h2 id="telemetry-title">Game connection</h2>
+      <button type="button" id="close-telemetry" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="dialog-body">
+      <p id="telemetry-feedback" class="connection-state" data-phase="idle" role="status"></p>
+      <div id="snapshot" class="snapshot" hidden>
+        <div><h3>Where you are</h3><p id="game-location"></p><button type="button" id="use-game-start" class="button">Start from here</button></div>
+        <div><h3>Contract you're tracking</h3><p id="game-contract"></p><p id="game-objective" class="note"></p><button type="button" id="prefill-objective" class="button">Review its stops</button></div>
+      </div>
+      <section class="setting">
+        <h3>Telemetry</h3>
+        <p id="telemetry-instructions">Lets the planner follow your location. In Star Citizen, open Options, then Comms, FOIP, VR &amp; Head Tracking. Turn on Game Telemetry and copy its passphrase.</p>
+        <form id="telemetry-form">
+          <label class="field">Game Telemetry Passphrase<input id="passphrase" type="password" autocomplete="off" maxlength="128" required></label>
+          <button type="submit" id="read-telemetry" class="button primary">Connect</button>
+          <label class="check"><input id="remember-passphrase" type="checkbox" checked>Remember it on this computer</label>
+        </form>
+        <div class="telemetry-controls">
+          <button type="button" id="resume-telemetry" class="button" hidden>Resume updates</button>
+          <button type="button" id="pause-telemetry" class="button" hidden>Pause updates</button>
+          <button type="button" id="forget-telemetry" class="button quiet" hidden>Forget passphrase</button>
+        </div>
+      </section>
+      <section id="game-install-settings" class="setting" hidden aria-labelledby="game-install-title">
         <h3 id="game-install-title">Star Citizen installation</h3>
-        <p>Choose the game install folder, a LIVE or PTU folder, or the full path to Game.log. Select “Use automatic detection” to clear this setting.</p>
+        <p>Hauling contracts are read from Game.log. Enter the install folder, a LIVE or PTU folder, or the path to Game.log if yours isn't found.</p>
         <form id="game-install-form">
-          <label class="field" for="game-install-path">Installation or Game.log path
+          <label class="field" for="game-install-path">Folder or Game.log path
             <input id="game-install-path" type="text" autocomplete="off" spellcheck="false" placeholder="/path/to/StarCitizen/LIVE">
           </label>
-          <div class="game-install-actions">
-            <button type="submit" class="button primary">Save location</button>
-            <button type="button" id="game-install-auto" class="button">Use automatic detection</button>
-          </div>
+          <button type="submit" class="button">Save location</button>
+          <button type="button" id="game-install-auto" class="button quiet">Use automatic detection</button>
         </form>
-        <p id="game-install-status" class="message" role="status"></p>
+        <p id="game-install-status" class="note" role="status"></p>
       </section>
-      <div id="snapshot" class="snapshot" hidden>
-        <div><span class="kicker">Player location</span><p id="game-location"></p><button type="button" id="use-game-start" class="button">Set as start</button></div>
-        <div><span class="kicker">Tracked contract</span><p id="game-contract"></p><p id="game-objective"></p><button type="button" id="prefill-objective" class="button">Review in mission form</button></div>
-      </div>
     </div>
   </dialog>
 
   <dialog id="mobile-dialog" aria-labelledby="mobile-title">
-    <div class="panel-header">
-      <h2 id="mobile-title">Open Star Map Companion on your phone</h2>
-      <button type="button" id="close-mobile" class="button" aria-label="Close phone sharing">Close</button>
+    <div class="dialog-head">
+      <h2 id="mobile-title">Open on your phone</h2>
+      <button type="button" id="close-mobile" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
-    <div id="mobile-share-controls" class="dialog-content">
-      <p>Connect this computer and your phone or tablet to the same local network.</p>
+    <div id="mobile-share-controls" class="dialog-body">
+      <p>Works with a phone or tablet on the same Wi-Fi as this computer.</p>
+      <div id="mobile-share-preview" class="mobile-share-preview" hidden>
+        <div id="mobile-share-qr" class="mobile-share-qr" aria-label="QR code to open the companion on your phone"></div>
+        <label class="field">Or open this link<input id="mobile-share-url" type="url" readonly></label>
+      </div>
+      <p id="mobile-share-status" class="note" role="status" aria-live="polite"></p>
       <div class="mobile-share-actions">
         <button type="button" id="mobile-share-start" class="button primary">Start phone sharing</button>
         <button type="button" id="mobile-share-stop" class="button" hidden>Stop sharing</button>
-      </div>
-      <p id="mobile-share-status" class="message" role="status" aria-live="polite"></p>
-      <div id="mobile-share-preview" class="mobile-share-preview" hidden>
-        <div id="mobile-share-qr" class="mobile-share-qr" aria-label="QR code to open the companion on your phone"></div>
-        <label class="field">Phone link<input id="mobile-share-url" type="url" readonly></label>
       </div>
     </div>
   </dialog>
 
   <dialog id="cargo-diagram" aria-labelledby="cargo-diagram-title" aria-describedby="cargo-diagram-context">
-    <div class="panel-header cargo-diagram-header">
+    <div class="dialog-head">
       <div><h2 id="cargo-diagram-title"></h2><p id="cargo-diagram-context"></p></div>
-      <button type="button" id="cargo-diagram-close" class="button">Close</button>
+      <button type="button" id="cargo-diagram-close" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
     <div class="cargo-diagram-body">
       <aside class="cargo-ship-view">
@@ -257,14 +330,12 @@
     </div>
   </dialog>
 
-  <dialog id="crate-dialog" aria-labelledby="crate-dialog-title" aria-describedby="crate-dialog-help">
-    <div class="panel-header crate-dialog-header">
-      <h2 id="crate-dialog-title">Enter cargo boxes</h2>
-      <button type="button" id="crate-dialog-close" class="button" aria-label="Close cargo box entry">Close</button>
+  <dialog id="crate-dialog" aria-labelledby="crate-dialog-title" aria-describedby="crate-context">
+    <div class="dialog-head">
+      <div><h2 id="crate-dialog-title">Boxes to load</h2><p id="crate-context" role="status"></p></div>
+      <button type="button" id="crate-dialog-close" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
     <div class="dialog-content crate-dialog-content">
-      <p id="crate-dialog-help">Enter the cargo resource and the number of boxes by size for this pickup.</p>
-      <p id="crate-context" class="crate-context" role="status"></p>
       <form id="crate-form">
         <label class="field" for="crate-resource">Resource
           <input id="crate-resource" name="resource" type="text" list="crate-resource-options" autocomplete="off" maxlength="100" placeholder="Start typing a resource" required>
@@ -274,19 +345,18 @@
           <select id="crate-destination" name="destination"></select>
         </label>
         <fieldset class="crate-size-fieldset">
-          <legend>Boxes by size (SCU)</legend>
-          <div id="crate-sizes" class="crate-sizes" aria-describedby="crate-size-help"></div>
-          <p id="crate-size-help" class="crate-size-help">Leave sizes you do not need at zero.</p>
+          <legend>How many boxes of each size</legend>
+          <div id="crate-sizes" class="crate-sizes"></div>
         </fieldset>
         <p id="crate-total" class="crate-total" role="status">0 SCU</p>
         <p id="crate-feedback" class="message crate-feedback" role="status" aria-live="polite"></p>
         <section class="crate-saved" aria-labelledby="crate-saved-title">
-          <h3 id="crate-saved-title">Boxes entered for this pickup</h3>
+          <h3 id="crate-saved-title">Entered so far</h3>
           <ul id="crate-list" class="crate-list" aria-label="Saved cargo box entries"></ul>
         </section>
         <div class="crate-form-actions">
+          <button type="button" id="crate-clear" class="button quiet">Clear</button>
           <button type="submit" id="crate-save" class="button primary">Save boxes</button>
-          <button type="button" id="crate-clear" class="button crate-clear">Clear fields</button>
         </div>
       </form>
     </div>

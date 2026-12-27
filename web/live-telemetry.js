@@ -51,8 +51,8 @@ export function createLiveTelemetry({ onSnapshot, onStatus, shared = false }) {
     const result = await response.json().catch(() => null);
     if (!response.ok || typeof result?.phase !== "string") {
       const closed = shared && [401, 403].includes(response.status);
-      throw new Error(closed ? "Phone sharing ended. Open a new code from your computer." :
-        result?.error || "Could not read background telemetry.");
+      throw Object.assign(new Error(closed ? "Phone sharing ended. Open a new code from your computer." :
+        result?.error || "Could not read background telemetry."), { phase: closed ? "ended" : "offline" });
     }
     return result;
   }
@@ -88,7 +88,11 @@ export function createLiveTelemetry({ onSnapshot, onStatus, shared = false }) {
         }
       }
     } catch (error) {
-      if (request === generation) status(error.message || "Could not reach the companion.", "retry");
+      if (request === generation) {
+        // A failed fetch only carries the browser's own wording.
+        status(error.phase ? error.message : shared ? "Could not reach your computer. Trying again." :
+          "Could not reach Star Map Companion. Check that it is still running.", error.phase ?? "offline");
+      }
     } finally {
       setTimeout(refresh, POLL_INTERVAL_MS);
     }

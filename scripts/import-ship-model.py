@@ -19,6 +19,7 @@ import struct
 import subprocess
 import tempfile
 from pathlib import Path
+from xml.etree import ElementTree
 
 import fast_simplification
 import numpy as np
@@ -52,10 +53,100 @@ SHIPS = {
     "starfarer": ("MISC_Starfarer", {}),
     "starfarer-gemini": ("MISC_Starfarer_Gemini", {}),
     "hermes": ("RSI_Hermes", {}),
+    "idris-p": ("AEGS_Idris_P", {}),
+    "idris-m": ("AEGS_Idris_M", {}),
+    "moth": ("ARGO_MOTH", {}),
+    "starlancer-max": ("MISC_Starlancer_Max", {}),
+    "a2-herc": ("CRUS_Starlifter_A2", {}),
+    "raft": ("ARGO_RAFT", {}),
+    "asgard": ("ANVL_Asgard", {}),
+    "taurus": ("RSI_Constellation_Taurus_GS", {}),
+    "zeus-cl": ("RSI_Zeus_CL", {}),
+    "freelancer-max": ("MISC_Freelancer_MAX", {}),
+    "msr": ("CRUS_Star_Runner", {}),
+    "tyilui": ("GAMA_Tyilui", {}),
+    "starlancer-tac": ("MISC_Starlancer_TAC", {}),
+    "andromeda": ("RSI_Constellation_Andromeda_GS", {}),
+    "aquila": ("RSI_Constellation_Aquila_GS", {}),
+    "perseus": ("RSI_Perseus", {}),
+    "valkyrie": ("ANVL_Valkyrie", {}),
+    "phoenix": ("RSI_Constellation_Phoenix_GS", {}),
+    "retaliator": ("AEGS_Retaliator", {}),
+    "corsair": ("DRAK_Corsair", {}),
+    "freelancer": ("MISC_Freelancer", {}),
+    "hammerhead": ("AEGS_Hammerhead_GS", {}),
+    "tiburon": ("AEGS_Tiburon", {}),
+    "c1-spirit": ("CRUS_Spirit_C1", {}),
+    "golem-ox": ("DRAK_Golem_OX", {}),
+    "galaxy-base": ("RSI_Galaxy", {}),
+    "cutlass-black": ("DRAK_Cutlass_Black", {}),
+    "600i": ("ORIG_600i", {}),
+    "400i": ("ORIG_400i", {}),
+    "freelancer-dur": ("MISC_Freelancer_DUR", {}),
+    "freelancer-mis": ("MISC_Freelancer_MIS", {}),
+    "mole": ("ARGO_MOLE", {}),
+    "prowler-utility": ("ESPR_Prowler_Utility", {}),
+    "hyun": ("GAMA_Hyun", {}),
+    "shiv": ("GLSN_Shiv", {}),
+    "apollo-medivac": ("RSI_Apollo_Medivac", {}),
+    "apollo-triage": ("RSI_Apollo_Triage", {}),
+    "zeus-es": ("RSI_Zeus_ES", {}),
+    "nomad": ("CNOU_Nomad", {}),
+    "600i-touring": ("ORIG_600i_Touring", {}),
+    "mpuv-t": ("ARGO_MPUV_1T", {}),
+    "fortune": ("MISC_Fortune", {}),
+    "srv": ("ARGO_SRV", {}),
+    "clipper": ("DRAK_Clipper", {}),
+    "cutlass-blue": ("DRAK_Cutlass_Blue", {}),
+    "cutlass-red": ("DRAK_Cutlass_Red", {}),
+    "vulture": ("DRAK_Vulture", {}),
+    "315p": ("ORIG_315p", {}),
+    "avenger-titan": ("AEGS_Avenger_Titan", {}),
+    "intrepid": ("CRUS_Intrepid", {}),
+    "300i": ("ORIG_300i", {}),
+    "aurora-2-cargo": ("RSI_Aurora_Mk2", {}),
+    "syulen": ("GAMA_Syulen", {}),
+    "reliant-kore": ("MISC_Reliant", {}),
+    "135c": ("ORIG_135c", {}),
+    "aurora-cl": ("RSI_Aurora_GS_CL", {}),
+    "aurora-se": ("RSI_Aurora_GS_SE", {}),
+    "salvation": ("RSI_Salvation", {}),
+    "c8-pisces": ("ANVL_C8_Pisces", {}),
+    "c8x-pisces": ("ANVL_C8X_Pisces_Expedition", {}),
+    "paladin": ("ANVL_Paladin", {}),
+    "csv-sm": ("ARGO_CSV_Cargo", {}),
+    "mustang-alpha": ("CNOU_Mustang_Alpha", {}),
+    "cutter": ("DRAK_Cutter", {}),
+    "325a": ("ORIG_325a", {}),
+    "350r": ("ORIG_350r", {}),
+    "aurora-es": ("RSI_Aurora_GS_ES", {}),
+    "aurora-ln": ("RSI_Aurora_GS_LN", {}),
+    "aurora-lx": ("RSI_Aurora_GS_LX", {}),
+    "aurora-mr": ("RSI_Aurora_GS_MR", {}),
+    "redeemer": ("AEGS_Redeemer", {}),
+    "f7c-hornet-2": ("ANVL_Hornet_F7C_Mk2", {}),
+    "mpuv-c": ("ARGO_MPUV", {}),
+    "cutter-rambler": ("DRAK_Cutter_Rambler", {}),
+    "cutter-scout": ("DRAK_Cutter_Scout", {}),
+    "greycat-mfc": ("GRIN_MFC", {}),
+    "100i": ("ORIG_100i", {}),
+    "125a": ("ORIG_125a", {}),
+    "m80": ("ORIG_m80", {}),
+    "aurora-2": ("RSI_Aurora_Mk2", {}),
+    "mule": ("DRAK_Mule", {}),
+    "utv": ("GRIN_UTV", {}),
+    "reliant-tana": ("MISC_Reliant_Tana", {}),
+    "cyclone": ("TMBL_Cyclone", {}),
 }
-# Grids that have a mount point and a size but are missing from the ship's loadout: mount point, then grid record.
-UNLISTED = {"890": [("hardpoint_cargogrid_rear", "ORIG_890Jump_CargoGrid_Rear")]}
-# The Idris is left out: its loadout names cargo ports, but nothing in the export says where they are.
+# Cargo modules to fit in place of the default ones, by port. A module without a model of its own needs the port of
+# the part that has one.
+FITTED = {
+    "retaliator": {"hardpoint_front_module": ("AEGS_Retaliator_Module_Front_Cargo", "hardpoint_front_cargo_lift"),
+                   "hardpoint_rear_module": ("AEGS_Retaliator_Module_Rear_Cargo", "hardpoint_lift")},
+    "aurora-2-cargo": {"hardpoint_module": ("RSI_Aurora_Mk2_Module_Cargo", None)},
+    "mpuv-t": {"hardpoint_module": ("ARGO_MPUV_Module_1T_CargoGrid", None)},
+}
+MAY_CARRY = re.compile(r"^(?!controlpanel|.*cargogrid).*(cargo|_lift|elevator|filler|_module|_rack)")
 CELL = 1.25
 GAP = 1.6
 BOXES = {1: (1, 1, 1), 2: (1, 2, 1), 4: (2, 2, 1), 8: (2, 2, 2), 16: (2, 4, 2), 24: (2, 6, 2), 32: (2, 8, 2)}
@@ -108,8 +199,10 @@ class Model:
         if not found:
             raise SystemExit(f'No nodes match the animation {clip["name"]}')
 
-    def place_nodes(self):
-        self.world, stack = {}, [(root, np.eye(4)) for root in self.roots]
+    def place_nodes(self, base=None):
+        """Work out every node's place in the ship. A separate module starts from the mount point it is fitted to."""
+        turn = np.eye(4) if base is None else base @ np.linalg.inv(self.local[self.roots[0]])
+        self.world, stack = {}, [(root, turn) for root in self.roots]
         while stack:
             index, parent = stack.pop()
             self.world[index] = parent @ self.local[index]
@@ -155,36 +248,125 @@ def run(*command):
     return subprocess.run([str(part) for part in command], check=True, capture_output=True, text=True).stdout
 
 
-def records(tool, archive, kind, pattern):
-    text = run(tool, "dcb", "query", kind, "--filter", pattern, "--p4k", archive)
-    decoder, found, at = json.JSONDecoder(), {}, 0
-    while (at := text.find("{", at)) >= 0:
-        record, at = decoder.raw_decode(text, at)
-        found[record["_RecordName_"].split(".")[-1].lower()] = record["_RecordValue_"]
-    return found
+class GameData:
+    """Item records: what is fitted where, how each port attaches to its item, and which items hold cargo."""
+
+    def __init__(self, tool, archive, work):
+        self.tool, self.archive, self.work = tool, archive, work
+        self.loadouts = self.table("SEntityComponentDefaultLoadoutParams", "loadout")
+        self.ports = self.table("SItemPortContainerComponentParams", "Ports")
+        self.containers = self.table("SCItemInventoryContainerComponentParams", "containerParams")
+        # Loadouts refer to records in any letter case, but looking one up needs the exact name.
+        self.names, self.full = self.table(None, "Category", names=True), {}
+        if not (work / "Data").exists():
+            run(tool, "p4k", "extract", "-o", work, "--filter", "**/Scripts/Loadouts/**/*.xml", "--convert", "cryxml", "--p4k", archive)
+        self.files = {str(path.relative_to(work / "Data")).lower(): path for path in (work / "Data").rglob("*.xml")}
+
+    def table(self, component, field, names=False):
+        path = self.work / f"{field}.tsv"
+        if not path.exists():
+            within = f"Components[{component}]." if component else ""
+            path.write_text(run(self.tool, "dcb", "query", f"EntityClassDefinition.{within}{field}", "--p4k", self.archive))
+        found = {}
+        for line in path.read_text().splitlines():
+            record, tab, value = line.partition("\t")
+            name = record.split(".")[-1]
+            if names and tab:
+                found[name.lower()] = name
+            elif tab:
+                found.setdefault(name.lower(), []).append(value)
+        return found
+
+    def record(self, name):
+        """A whole record. The tables leave some out, ships among them."""
+        if name not in self.full:
+            text = run(self.tool, "dcb", "query", "EntityClassDefinition", "--filter", f"*.{self.names[name]}", "--p4k", self.archive)
+            self.full[name] = json.JSONDecoder().raw_decode(text, text.index("{"))[0]["_RecordValue_"]
+        return self.full[name]
+
+    def component(self, name, kind):
+        return next((part for part in self.record(name).get("Components", []) if part and part["_Type_"] == kind), {})
+
+    def loadout(self, name, whole):
+        # The tables write some references out in full, without the name of what they refer to.
+        if name in self.loadouts and '"entityClassReference":{' not in self.loadouts[name][0]:
+            return json.loads(self.loadouts[name][0])
+        return self.component(name, "SEntityComponentDefaultLoadoutParams").get("loadout") if whole else None
+
+    def port(self, name, port, whole):
+        """The node a port hangs from and its offset there, when the item's record gives them."""
+        rows = [json.loads(value) for value in self.ports.get(name, [])]
+        if not rows and whole:
+            rows = self.component(name, "SItemPortContainerComponentParams").get("Ports") or []
+        rows = [row for entry in rows for row in (entry if isinstance(entry, list) else [entry])]
+        found = next((row for row in rows if row["Name"].lower() == port), None)
+        helper = ((found or {}).get("AttachmentImplementation") or {}).get("Helper")
+        if not helper:
+            return port, np.eye(4)
+        offset, matrix = helper["Helper"]["Offset"], np.eye(4)
+        turn = np.radians([offset["Rotation"][axis] for axis in "xyz"])
+        matrix[:3, :3] = np.linalg.multi_dot([
+            rotation(*np.sin(turn[axis] / 2) * np.eye(3)[axis], np.cos(turn[axis] / 2)) for axis in (2, 1, 0)])
+        matrix[:3, 3] = [offset["Position"][axis] for axis in "xyz"]
+        return helper["Helper"]["Name"].lower(), matrix
+
+    def entries(self, loadout):
+        """(port, item, its own loadout) for each fitted item in a record's or a file's loadout."""
+        if not loadout:
+            return
+        if path := loadout.get("loadoutPath"):
+            file = self.files.get(path.lower())
+            items = ElementTree.parse(file).getroot().find("Items") if file else None
+            yield from self.file_entries(items)
+        for entry in loadout.get("entries") or []:
+            item = entry["entityClassName"] or Path(str(entry["entityClassReference"] or "").split("/")[-1]).stem
+            yield entry["itemPortName"].lower(), item.lower(), list(self.entries(entry["loadout"]))
+
+    def file_entries(self, items):
+        for item in items if items is not None else []:
+            name = (item.get("itemName") or "").lower()
+            yield (item.get("portName") or "").lower(), name, list(self.file_entries(item.find("Items")))
+
+    def fitted(self, name, fitted=(), swaps={}, path=(), whole=True):
+        """Every item on a ship with the steps leading to it: (port, node, offset)."""
+        entries = {port: (item, own) for port, item, own in self.entries(self.loadout(name, whole))}
+        entries.update({port: (item, own) for port, item, own in fitted})
+        if not path:
+            entries.update({port: (item.lower(), []) for port, item in swaps.items()})
+        for port, (item, own) in entries.items():
+            if not item or len(path) > 5:
+                continue
+            steps = (*path, (port, *self.port(name, port, whole)))
+            yield item, steps
+            # Reading a whole record is slow, so only do it for items that may carry a grid.
+            yield from self.fitted(item, own, path=steps, whole=port in swaps or bool(MAY_CARRY.search(item)))
+
+    def grid(self, item):
+        """The size of a cargo grid item. Lockers and crafting benches take items under 1 SCU; cargo grids do not."""
+        for value in self.containers.get(item, []):
+            box = json.loads(value) if value.startswith("{") else {}
+            kind = box.get("inventoryType") or {}
+            least, most = (min((kind.get(limit) or {}).get(axis) or 0 for axis in "xyz") for limit in ("minPermittedItemSize", "maxPermittedItemSize"))
+            # Some leave the smallest item at zero.
+            if min(least or (most if kind.get("isExternalContainer") else 0), most) >= CELL - 0.05:
+                return box["interiorDimensions"], kind["maxPermittedItemSize"]
+        return None
 
 
-def mounted_items(loadout, entity):
-    """Each fitted item with the ports leading to it. Ports of the same name repeat under different parents."""
-    listing = loadout[loadout.index(f"EntityClassDefinition.{entity} "):].split("\nEntityClassDefinition.")[0]
-    ports = []
-    for indent, item, port in re.findall(r"^( +)(\S+) \[([^\]]*)\]", listing, re.M):
-        ports[len(indent) // 2 - 1:] = [port.lower()]
-        yield item.lower(), list(ports)
-
-
-def find_mount(model, ports, taken):
-    level = model.roots
-    for port in ports:
-        options = [index for index in model.below(level) if index not in taken]
-        level = [index for index in options if model.names[index] == port][:1]
-        if not level and port == ports[-1]:
-            # The loadout's "Hardpoint_Cargo" and "Hardpoint_Cargo2" are nodes called "hardpoint_cargo_grid" and "..._grid2".
-            level = [index for index in options if model.names[index] == port.replace("_cargo", "_cargo_grid")][:1]
-        if not level:
-            raise SystemExit(f"No node for mount point {'/'.join(ports)}")
-    taken.add(level[0])
-    return model.world[level[0]]
+def find_mount(model, steps, taken):
+    """Follow the ports down the ship's nodes. An item with no model of its own has no nodes either."""
+    level, world = model.roots, np.eye(4)
+    for port, node, offset in steps:
+        options = [index for index in model.below(level) if (index, port) not in taken]
+        found = next((index for name in (node, port) if name for index in options if model.names[index] == name), None)
+        if found is None and node:
+            raise SystemExit(f"No node for mount point {'/'.join(step[0] for step in steps)}")
+        if found is not None:
+            level, world = [found], model.world[found]
+        world = world @ offset
+    if found is not None:
+        taken.add((found, port))
+    return world
 
 
 def largest_box(size):
@@ -212,9 +394,13 @@ def place(mount, size, largest):
 def outer_shell(triangles, detail, faces):
     """Fill everything the outside cannot reach, then wrap what is left in a smooth, light mesh."""
     corners = np.concatenate(list(triangles))
-    voxel = np.ptp(corners, (0, 1)).max() / detail
-    low = corners.min((0, 1)) - 4 * voxel
-    shape = np.ceil((corners.max((0, 1)) - low) / voxel).astype(int) + 5
+    size = np.ptp(corners, (0, 1)).max()
+    voxel = max(size / detail, 0.03)
+    # Block openings narrower than GAP to find the space around the ship. Small vehicles need a smaller one.
+    reach = max(2, round(min(GAP, size * 0.08) / 2 / voxel))
+    margin = reach + 4
+    low = corners.min((0, 1)) - margin * voxel
+    shape = np.ceil((corners.max((0, 1)) - low) / voxel).astype(int) + margin + 1
     filled = np.zeros(shape, bool)
     edges = np.linalg.norm(corners - np.roll(corners, 1, 1), axis=2).max(1)
     steps = 2 ** np.ceil(np.log2(np.maximum(edges / (voxel * 0.6), 1))).astype(int)
@@ -226,9 +412,7 @@ def outer_shell(triangles, detail, faces):
         for start in range(0, len(chosen), batch):
             points = np.einsum("wc,tca->twa", weights, chosen[start:start + batch]).reshape(-1, 3)
             filled[tuple(((points - low) / voxel).astype(int).T)] = True
-    # Block openings narrower than GAP to find the space around the ship, then let it back in just far
-    # enough to touch the hull. Rooms behind a gap or an open door stay filled.
-    reach = max(2, round(GAP / 2 / voxel))
+    # Let the outside back in just far enough to touch the hull. Rooms behind a gap or an open door stay filled.
     near = ndimage.distance_transform_edt(~filled).astype(np.float32) <= reach
     around, _ = ndimage.label(~near)
     outside = ndimage.binary_dilation(around == around[0, 0, 0], iterations=round(reach * 1.5) + 1, mask=~filled)
@@ -239,8 +423,11 @@ def outer_shell(triangles, detail, faces):
     solid = (sizes >= sizes.sum() * 0.002)[pieces]
     field = ndimage.gaussian_filter(solid.astype(np.float32), 1)
     vertices, triangles, _, _ = marching_cubes(field, 0.4)
-    vertices, triangles = fast_simplification.simplify(
-        (low + (vertices + 0.5) * voxel).astype(np.float32), triangles.astype(np.int32), target_count=faces)
+    vertices, triangles = (low + (vertices + 0.5) * voxel).astype(np.float32), triangles.astype(np.int32)
+    # Busy hulls stop short of the target at the usual setting.
+    for effort in (7, 9, 10):
+        if len(triangles) > faces:
+            vertices, triangles = fast_simplification.simplify(vertices, triangles, target_count=faces, agg=effort)
     return vertices, triangles
 
 
@@ -271,45 +458,52 @@ def write(path, vertices, triangles, grids):
                      + text + struct.pack("<I", len(data)) + b"BIN\0" + data)
 
 
-def build(ship, options, work):
+def build(ship, options, work, game):
     entity, rigs = SHIPS[ship]
     build_folder = options.starbreaker / "target/release"
-    tool, raw = build_folder / "starbreaker", work / f"{entity}.glb"
-    if not raw.exists():
-        run(tool, "entity", "export", f"EntityClassDefinition.{entity}", raw, "--p4k", options.archive,
-            "--materials", "none", "--lod", "1", "--no-interior", "--no-lights")
-    model = Model(raw)
+    tool = build_folder / "starbreaker"
+
+    def export(name):
+        raw = work / f"{name}.glb"
+        if not raw.exists():
+            run(tool, "entity", "export", f"EntityClassDefinition.{name}", raw, "--p4k", options.archive,
+                "--materials", "none", "--lod", "1", "--no-interior", "--no-lights")
+        return Model(raw)
+
+    model = export(entity)
     if rigs:
         paths = {SHIP_FILES + rig: clip for rig, clip in rigs.items()}
         clips = json.loads(run(build_folder / "examples/dump_clips", options.archive, *paths))
         for path, name in paths.items():
             model.pose(next(clip for clip in clips[path] if clip["name"] == name))
     model.place_nodes()
+    # The export has the default modules, so the cargo ones are exported on their own and put in the same place.
+    modules, swaps = {}, FITTED.get(ship, {})
+    for port, (item, inner) in swaps.items():
+        steps = [(port, *game.port(entity.lower(), port, True))]
+        if inner:
+            steps.append((inner, *game.port(item.lower(), inner, False)))
+            item = next(game.names[part] for way, part, _ in game.entries(game.loadout(item.lower(), False)) if way == inner)
+        modules[port] = export(item), len(steps)
+        modules[port][0].place_nodes(find_mount(model, steps, set()))
 
-    items = records(tool, options.archive, "EntityClassDefinition", "*argo*rid*")
-    containers = records(tool, options.archive, "InventoryContainer", "*argo*")
-    loadout = run(tool, "entity", "loadout", entity, "--p4k", options.archive)
-    found = [(ports, containers.get(Path(component["containerParams"]).stem.lower()))
-             for item, ports in mounted_items(loadout, entity)
-             for component in items.get(item, {}).get("Components", [])
-             if component["_Type_"] == "SCItemInventoryContainerComponentParams"]
-    found += [([port], containers[record.lower()]) for port, record in UNLISTED.get(ship, [])]
-    grids, taken = [], set()
-    for ports, record in found:
-        # Storage lockers and crafting benches take items smaller than 1 SCU; cargo grids do not.
-        kind = record["inventoryType"] if record else {}
-        if min(kind.get("minPermittedItemSize", {}).get(axis, 0) for axis in "xyz") < CELL - 0.05:
+    parts = [model, *(module for module, _ in modules.values())]
+    grids, taken = [], {part: set() for part in parts}
+    for item, steps in game.fitted(entity.lower(), swaps={port: item for port, (item, _) in swaps.items()}):
+        if not (size := game.grid(item)):
             continue
-        port = ports[-1] if ports[-1].startswith(("hardpoint_cargogrid_", "hardpoint_cargo_")) or len(ports) == 1 else ports[-2]
-        name = re.sub(r"^hardpoint_(cargogrid|cargoplate|cargo)_", "", port)
-        grids.append({"name": name, **place(find_mount(model, ports, taken), record["interiorDimensions"],
-                                            kind["maxPermittedItemSize"])})
+        ports = [port for port, _, _ in steps]
+        part, inside = modules.get(ports[0], (model, 0))
+        port = ports[-1] if ports[-1].startswith(("hardpoint_cargogrid_", "hardpoint_cargo_", "cargogrid_")) or len(ports) == 1 else ports[-2]
+        name = re.sub(r"^(hardpoint_)?(cargogrid|cargoplate|cargo)_", "", port)
+        # Lifts and arms on both sides of a ship each call their own port the same.
+        name = next(way for way in (name, f"{ports[0].removeprefix('hardpoint_')}_{name}", *(f"{name}_{n}" for n in range(2, 99)))
+                    if way not in {grid["name"] for grid in grids})
+        grids.append({"name": name, **place(find_mount(part, steps[inside:], taken[part]), *size)})
     if not grids:
         raise SystemExit(f"No cargo grids found in {entity}'s loadout")
-    if len({grid["name"] for grid in grids}) != len(grids):
-        raise SystemExit(f"{entity} has cargo grids with the same name")
 
-    vertices, triangles = outer_shell(model.triangles(), options.detail, options.faces)
+    vertices, triangles = outer_shell((corners for part in parts for corners in part.triangles()), options.detail, options.faces)
     target = options.out / f"{ship}.glb"
     write(target, vertices, triangles, grids)
     total = sum(grid["width"] * grid["height"] * grid["length"] for grid in grids)
@@ -335,8 +529,9 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         work = options.work or Path(folder)
         work.mkdir(parents=True, exist_ok=True)
+        game = GameData(options.starbreaker / "target/release/starbreaker", options.archive, work)
         for ship in options.ships or SHIPS:
-            build(ship, options, work)
+            build(ship, options, work, game)
 
 
 main()

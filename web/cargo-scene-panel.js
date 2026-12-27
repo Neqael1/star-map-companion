@@ -11,7 +11,7 @@ const commodityPalette = [
   "#6fc6ff", "#f3bd63", "#ce9cff", "#76d696", "#fc8591", "#63e3df",
   "#e49c57", "#b9c96c", "#e993cc", "#8fa7ed", "#fae790", "#b38a75",
 ];
-const cargoStatus = { load: "Load", unload: "Unload", aboard: "Aboard", planned: "Earlier planned load" };
+const cargoStatus = { load: "Load", unload: "Unload", aboard: "Aboard", planned: "Loaded earlier" };
 
 function setText(node, text) {
   if (node.textContent !== text) node.textContent = text;
@@ -93,21 +93,25 @@ export function plottedBox(record, kind, color, frame, missionName, locationName
     dimensions: placement.dimensions,
     label: size + " SCU",
     detail: [
-      cargoStatus[kind] + " · " + size + " SCU " + lot.commodity,
+      cargoStatus[kind] + ": " + size + " SCU " + lot.commodity,
       compartment.name,
       "Columns " + range(column, width) + ", rows " + range(row, length) + ", levels " + range(level, height),
       missionName(lot.mission),
       lot.delivery && "Deliver to " + locationName(lot.delivery),
-    ].filter(Boolean).join(" · "),
+    ].filter(Boolean).join(". "),
   };
 }
 
-export function createCargoScenePanel({ missionName, locationName }) {
+/** "Front bay", "Front bay and Bay 1", or "Front bay, Bay 1 and Bay 2". */
+export function nameList(names) {
+  return names.length < 2 ? names.join("") : names.slice(0, -1).join(", ") + " and " + names.at(-1);
+}
+
+export function createCargoScenePanel({ missionName, locationName, onFocus }) {
   const panel = $("cargo-scene-panel");
   const stagesNode = $("cargo-scene-stages");
   const detail = $("cargo-scene-detail");
   const resources = $("cargo-scene-resources");
-  const baySelect = $("cargo-scene-bay");
   const levelSelect = $("cargo-scene-level");
   const canvas = $("cargo-scene");
   const panButton = $("cargo-scene-pan");
@@ -115,10 +119,12 @@ export function createCargoScenePanel({ missionName, locationName }) {
   const labelsKey = "star-map-companion-show-cargo-box-labels";
   const colors = new Map();
   let selectedBox;
+  let focusedBay = "";
+  let showLabels = true;
   try {
-    labelsToggle.checked = localStorage.getItem(labelsKey) !== "false";
+    showLabels = localStorage.getItem(labelsKey) !== "false";
   } catch {
-    labelsToggle.checked = true;
+    // Labels start on when storage is unavailable.
   }
   const controls = createCargoSceneView(canvas, {
     onSelect: selectBox,
@@ -133,15 +139,35 @@ export function createCargoScenePanel({ missionName, locationName }) {
     }
   }
 
-  controls.setShowLabels(labelsToggle.checked);
-  labelsToggle.addEventListener("change", () => {
-    controls.setShowLabels(labelsToggle.checked);
+  function setShowLabels(show) {
+    showLabels = show;
+    labelsToggle.setAttribute("aria-pressed", String(show));
+    controls.setShowLabels(show);
+  }
+
+  setShowLabels(showLabels);
+  labelsToggle.addEventListener("click", () => {
+    setShowLabels(!showLabels);
     try {
-      localStorage.setItem(labelsKey, String(labelsToggle.checked));
+      localStorage.setItem(labelsKey, String(showLabels));
     } catch {
       // The setting remains active for this page if storage is unavailable.
     }
   });
+
+  // Keep the ship clear of the text and controls floating over the view.
+  const overlays = { top: panel.querySelector(".scene-status"), bottom: panel.querySelector(".scene-key") };
+  const observer = new ResizeObserver(() => {
+    const view = canvas.getBoundingClientRect();
+    if (!view.height) return;
+    const cover = (edge) => Math.min(view.height * 0.3, edge);
+    controls.setInsets?.({
+      top: cover(overlays.top.getBoundingClientRect().bottom - view.top),
+      bottom: cover(view.bottom - overlays.bottom.getBoundingClientRect().top),
+      left: 16, right: 16,
+    });
+  });
+  for (const node of [canvas, overlays.top, overlays.bottom]) observer.observe(node);
 
   function colorFor(commodity) {
     const key = commodityKey(commodity);
@@ -169,10 +195,6 @@ export function createCargoScenePanel({ missionName, locationName }) {
     canvas.classList.toggle("is-panning", enabled);
     controls.setPanMode(enabled);
   });
-  baySelect.addEventListener("change", () => {
-    updateBayFocus();
-    renderScene();
-  });
   levelSelect.addEventListener("change", renderScene);
 
   let currentShip;
@@ -181,16 +203,18 @@ export function createCargoScenePanel({ missionName, locationName }) {
   let stageKey = "";
   let stageIndex = 0;
   let signature = "";
+  // Shown in place of the instructions while there is no plan to describe.
+  let planNote = "";
 
   function updateBayFocus() {
-    const selected = frame.byBay.get(baySelect.value);
+    const selected = frame.byBay.get(focusedBay);
     // A single bay needs no selection to offer its stack levels.
     const bay = selected ?? (frame.byBay.size === 1 ? [...frame.byBay.values()][0] : undefined);
     const levels = new Set(bay?.grids.flatMap(({ offset, height }) =>
       Array.from({ length: height }, (_, index) => (offset?.y ?? 0) + index)));
     $("cargo-scene-level-field").hidden = levels.size < 2;
-    levelSelect.replaceChildren(new Option("All levels", ""), ...[...levels].sort((a, b) => a - b)
-      .map((level) => new Option("Level " + (level + 1), level)));
+    levelSelect.replaceChildren(new Option("All", ""), ...[...levels].sort((a, b) => a - b)
+      .map((level) => new Option(level + 1, level)));
     controls.setFocusedGrids(selected ? frame.grids.filter((grid) => grid.bay === selected.id) : []);
   }
 
@@ -228,7 +252,7 @@ export function createCargoScenePanel({ missionName, locationName }) {
       aboard: stage?.aboard ?? current.aboard,
       planned: stage?.planned ?? [],
     };
-    const bayId = baySelect.value;
+    const bayId = focusedBay;
     const level = levelSelect.value === "" ? null : Number(levelSelect.value);
     const boxes = Object.entries(categories).flatMap(([kind, records]) => records
       .filter(({ bay }) => !bayId || bay === bayId)
@@ -251,31 +275,34 @@ export function createCargoScenePanel({ missionName, locationName }) {
       const count = target.length;
       const amount = target.reduce((sum, record) => sum + sizeOf(record), 0);
       const bays = [...new Set(target.map(({ bay }) => frame.byBay.get(bay)?.name).filter(Boolean))];
-      setText(action, [
-        actionLabel(stage.action), stageIndex < 0 ? "All missions at this stop" : missionName(stage.mission),
-        count && (count + (count === 1 ? " box" : " boxes") + " · " + amount + " SCU"),
-        bays.join(", "),
-        stageIndex > 0 && "Preview after earlier actions at this stop",
-      ].filter(Boolean).join(" · "));
+      const pickup = stage.action === "pickup";
+      const where = bays.length > 4 ? bays.length + " bays" : nameList(bays);
+      setText(action, count ?
+        actionLabel(stage.action) + " " + count + (count === 1 ? " box" : " boxes") + ", " + amount + " SCU, " +
+          (pickup ? "into " : "from ") + where + "." + (stageIndex > 0 ? " Shown after the earlier steps here." : "") :
+        "No boxes to " + actionLabel(stage.action).toLowerCase() + " here have a place on the grid yet.");
       panel.dataset.action = stage.action;
     } else {
-      setText(action, categories.aboard.length ? categories.aboard.length + " boxes with assigned positions" : "Enter box counts at a pickup to see positions.");
+      setText(action, planNote || (categories.aboard.length ?
+        categories.aboard.length + (categories.aboard.length === 1 ? " box" : " boxes") + " on the grid." :
+        "Nothing to load yet. Put a mission on the route to plan its boxes."));
       delete panel.dataset.action;
     }
 
     const notes = [];
-    if ((bayId || level !== null) && !boxes.length && frame.grids.length) notes.push(level === null ? "No positioned boxes in this bay." : "No positioned boxes at this level.");
+    if ((bayId || level !== null) && !boxes.length && frame.grids.length) notes.push(level === null ? "No boxes in this bay at this step." : "No boxes on this level.");
     if (stage && !stage.load.length && !stage.unload.length && !stage.unpositioned.length) {
-      notes.push("Enter box counts for this shipment to show its grid positions.");
+      notes.push("Enter the boxes for this cargo in the flight plan to see where they go.");
     }
     for (const [label, rows] of [
       [stage ? actionLabel(stage.action) : "", stage?.unpositioned ?? []],
       ["Aboard", stage?.unpositionedAboard ?? current.unpositionedAboard],
-      ["Earlier planned load", stage?.unpositionedPlanned ?? []],
+      ["Loaded earlier", stage?.unpositionedPlanned ?? []],
     ]) {
       for (const { lot, spaces } of rows) {
-        const assignment = spaces.map(({ bay, amount }) => frame.byBay.get(bay)?.name + " " + amount + " SCU").join(" / ");
-        notes.push([label, lot.commodity, assignment || "No bay assigned", "Box positions unavailable"].join(" · "));
+        const assignment = spaces.map(({ bay, amount }) => amount + " SCU in " + frame.byBay.get(bay)?.name).join(", ");
+        // Cargo without a bay is already listed with the reason.
+        if (assignment) notes.push([label, lot.commodity].filter(Boolean).join(" ") + ": " + assignment + ". Enter its boxes to see exact positions.");
       }
     }
     $("cargo-scene-notes").replaceChildren(...notes.map((note) => {
@@ -288,19 +315,17 @@ export function createCargoScenePanel({ missionName, locationName }) {
   function renderStages() {
     const { visit, reached, stages, overview } = current;
     setText($("cargo-scene-stop"), visit ?
-      (reached ? "At " : "Next cargo stop · ") + locationName(visit.location) : "Cargo aboard");
+      (reached ? "At " : "Next: ") + locationName(visit.location) : "Cargo aboard");
     panel.dataset.reached = String(reached);
     if (visit) panel.dataset.location = visit.location;
     else delete panel.dataset.location;
     stagesNode.hidden = stages.length < 2;
-    const entries = stages.map(({ action, mission }, index) => ({ index, label: (index + 1) + " · " + actionLabel(action), mission }));
-    if (overview) entries.unshift({ index: -1, label: overview.action === "pickup" ? "All pickups" : "All deliveries" });
-    stagesNode.replaceChildren(...(stagesNode.hidden ? [] : entries.map(({ index, label, mission }) => {
+    const entries = stages.map(({ action, mission }, index) => ({ index, label: actionLabel(action) + " " + missionName(mission) }));
+    if (overview) entries.unshift({ index: -1, label: overview.action === "pickup" ? "Load everything" : "Unload everything" });
+    stagesNode.replaceChildren(...(stagesNode.hidden ? [] : entries.map(({ index, label }) => {
       const control = document.createElement("button");
       control.type = "button";
-      control.className = "button";
-      control.textContent = label;
-      if (mission !== undefined) control.setAttribute("aria-label", label + " " + missionName(mission));
+      control.textContent = control.title = label;
       control.setAttribute("aria-pressed", String(stageIndex === index));
       control.addEventListener("click", () => {
         stageIndex = index;
@@ -342,10 +367,20 @@ export function createCargoScenePanel({ missionName, locationName }) {
   }
 
   return {
+    get focusedBay() { return focusedBay; },
+    /** Close in on one bay, or show the whole ship with "". */
+    focusBay(bay) {
+      if (bay && !frame.byBay.has(bay)) return;
+      focusedBay = bay;
+      updateBayFocus();
+      renderScene();
+      onFocus?.();
+    },
     update(ship, plan, visits, location, lots = []) {
       panel.hidden = !ship;
       if (!ship) {
         currentShip = null;
+        focusedBay = "";
         return;
       }
       const newShip = ship.id !== currentShip;
@@ -354,14 +389,21 @@ export function createCargoScenePanel({ missionName, locationName }) {
         frame = buildShipFrame(ship);
         signature = "";
         stageKey = "";
-        baySelect.replaceChildren(new Option("Whole ship", ""), ...ship.bays.map(({ id, name }) => new Option(name, id)));
-        baySelect.parentElement.hidden = ship.bays.length < 2;
+        focusedBay = "";
         updateBayFocus();
         selectBox(null);
         controls.reset();
       }
-      if (!plan && signature) {
-        setText($("cargo-scene-action"), "Updating cargo plan…");
+      planNote = plan ? "" : location.problem || "Updating the cargo plan…";
+      if (!plan) {
+        if (newShip) {
+          // Nothing of the previous ship may stay on screen while its plan is missing.
+          current = buildCargoSceneState(null, [], location);
+          renderStages();
+          renderScene();
+          if (ship.scene?.model) showModel(ship);
+        }
+        setText($("cargo-scene-action"), planNote);
         return;
       }
       for (const { commodity } of lots) colorFor(commodity);

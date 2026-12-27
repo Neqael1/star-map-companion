@@ -7,7 +7,7 @@ import { cargoForStop, cargoLots } from "/mission-cargo.js";
 import { buildLoadingPlan, loadingForAction, loadingLayoutForAction } from "/loading-plan.js";
 import { createCrateEditor, describeBoxes } from "/crate-editor.js";
 import { containerLimit, createCargoDiagram, shipGroups } from "/cargo-diagram.js";
-import { createCargoScenePanel } from "/cargo-scene-panel.js";
+import { createCargoScenePanel, nameList } from "/cargo-scene-panel.js";
 import { resolveGameLocation } from "/game-location.js";
 import { createLocationPicker } from "/location-picker.js";
 import { bindPhoneSharing, pairedView, planStorageKey, sharePlan } from "/mobile-share.js";
@@ -32,12 +32,21 @@ let requestNumber = 0;
 let snapshot;
 let gameLocationId = null;
 let editingMission;
+let missionEntriesAtOpen;
+let discardWarned = false;
 let telemetryPhase = "idle";
 let currentContract;
 let loggedHauls = [];
 let gameLogRequest;
 let loadPreview;
 let diagramRequest;
+let viewChosen = false;
+let planProblem = "";
+let waypointToCopy = "";
+// Stops the player opened or closed in the flight plan, by location and visit order.
+const stopToggles = new Map();
+// Where cargo was last stowed this session, by ship, so that undoing an action puts it back in the same bay.
+const stowed = new Map();
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -46,11 +55,128 @@ function element(tag, text, className) {
   return node;
 }
 
-function button(text, handler) {
-  const node = element("button", text, "button");
+function icon(id) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", "#i-" + id);
+  svg.append(use);
+  return svg;
+}
+
+function button(text, handler, style = "") {
+  const node = element("button", text, ("button " + style).trim());
   node.type = "button";
   node.addEventListener("click", handler);
   return node;
+}
+
+function iconButton(id, label, handler) {
+  const node = element("button", "", "icon-button");
+  node.type = "button";
+  node.title = label;
+  node.setAttribute("aria-label", label);
+  node.append(icon(id));
+  node.addEventListener("click", handler);
+  return node;
+}
+
+const CONTROLS = "button, input, summary";
+const LISTS = ["stops", "mission-list", "loading-bays"];
+let heldFocus = null;
+
+const controlName = (node) => node.dataset.control ?? node.getAttribute("aria-label") ?? node.textContent;
+
+/** Remember which control of a list has the focus, in terms that survive drawing the list again. */
+function holdFocus(node) {
+  const list = LISTS.map($).find((item) => item.contains(node));
+  const row = list && [...list.children].find((item) => item.contains(node));
+  heldFocus = row ? { list, key: row.dataset.key, index: [...list.children].indexOf(row), name: controlName(node) } : null;
+}
+
+/** Give the focus back to the same control, or to its row or neighbor when the control is gone. */
+function returnFocus() {
+  if (!heldFocus?.list.childElementCount || document.activeElement !== document.body) return;
+  const rows = [...heldFocus.list.children];
+  const own = rows.find(({ dataset }) => dataset.key === heldFocus.key);
+  const controls = [...(own ?? rows[Math.min(heldFocus.index, rows.length - 1)]).querySelectorAll(CONTROLS)];
+  const same = own && controls.find((node) => controlName(node) === heldFocus.name && !node.disabled);
+  (same ?? controls.find((node) => !node.disabled))?.focus({ preventScroll: true });
+}
+
+/** Replace the rows of a list without taking the focus away from someone using the keyboard. */
+function updateList(id, rows) {
+  const list = $(id);
+  if (list.contains(document.activeElement)) holdFocus(document.activeElement);
+  const held = heldFocus?.list === list;
+  list.replaceChildren(...rows);
+  if (held) returnFocus();
+}
+
+document.addEventListener("focusin", ({ target }) => {
+  if (!target.closest("dialog, .toast")) holdFocus(target);
+});
+document.addEventListener("pointerdown", ({ target }) => {
+  if (!target.closest("dialog, .toast") && !target.closest(CONTROLS)) heldFocus = null;
+});
+// A dialog returns the focus to the button that opened it, which may have been drawn again since.
+document.addEventListener("close", returnFocus, true);
+
+const VIEWS = ["plan", "map", "cargo", "missions"];
+const wideLayout = matchMedia("(min-width: 1200px)");
+
+/** Show the view named in the address. The flight plan is always open beside the others on wide screens. */
+function showView() {
+  const requested = VIEWS.find((view) => "#" + view === location.hash);
+  const view = wideLayout.matches && (!requested || requested === "plan") ? "map" : requested ?? "plan";
+  if (document.body.dataset.view === view) return;
+  const apply = () => {
+    document.body.dataset.view = view;
+    for (const link of document.querySelectorAll("[data-nav]")) {
+      if (link.dataset.nav === view) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
+  };
+  const animate = document.body.dataset.view && document.startViewTransition &&
+    !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  // A quick second switch cancels the first animation, which is fine.
+  if (animate) document.startViewTransition(apply).ready.catch(() => {});
+  else apply();
+}
+
+let toastTimer;
+let toastUndo = null;
+
+function hideToast() {
+  clearTimeout(toastTimer);
+  toastUndo = null;
+  $("toast").hidden = true;
+  returnFocus();
+}
+
+function undoLast() {
+  const undo = toastUndo;
+  hideToast();
+  undo?.();
+}
+
+/** Confirm an action briefly, with a way to take it back where there is one. */
+function toast(message, undo) {
+  toastUndo = undo ?? null;
+  $("toast-text").textContent = message;
+  $("toast-action").hidden = !undo;
+  $("toast").hidden = false;
+  startToastTimer();
+}
+
+/** Hide the message after a while, but not while someone is about to use it. */
+function startToastTimer() {
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    if ($("toast").matches(":hover, :focus-within")) startToastTimer();
+    else hideToast();
+  }, toastUndo ? 9000 : 4000);
 }
 
 function missionId() {
@@ -124,17 +250,21 @@ function included(mission) {
   return canRoute(mission) && mission.included !== false;
 }
 
-const draw = createMap($("map"), (id) => {
+const draw = createMap($("star-map"), (id) => {
   state.selected = id;
   renderMap();
 });
 
+draw.setInsets({ top: 60, bottom: 60, left: 12, right: 12 });
+
 function renderMap() {
-  for (const control of document.querySelectorAll("[data-view]")) {
-    control.setAttribute("aria-pressed", String(control.dataset.view === state.view));
+  for (const control of document.querySelectorAll("[data-system]")) {
+    control.setAttribute("aria-pressed", String(control.dataset.system === state.view));
   }
   $("selection").hidden = !state.selected;
   $("selected-name").textContent = name(state.selected);
+  $("selected-system").textContent = locations.get(state.selected)?.system ?? "";
+  $("finish-selected").hidden = !cargoLocations.some(({ id }) => id === state.selected);
   draw({
     view: state.view,
     locations: catalog.locations,
@@ -144,6 +274,14 @@ function renderMap() {
     nextVisit: nextDisplayVisit(state.plan?.visits ?? [])?.number,
     selected: state.selected,
   });
+}
+
+/** Open the chart of the route's system, or all systems when it crosses between them. */
+function chooseMapView() {
+  if (viewChosen || !state.plan) return;
+  const systems = new Set([state.start, ...state.plan.visits.flatMap(({ path }) => path)]
+    .map((id) => locations.get(id).system));
+  state.view = systems.size === 1 ? [...systems][0] : "all";
 }
 
 async function post(path, data) {
@@ -162,8 +300,11 @@ async function replan() {
   persist();
   const request = ++requestNumber;
   state.plan = null;
-  $("route-status").textContent = "Calculating route…";
-  renderRoute();
+  // Keep the last route on screen unless the new one takes long enough to notice.
+  const waiting = setTimeout(() => {
+    $("route-status").textContent = "Calculating route…";
+    renderRoute();
+  }, 300);
   try {
     const selected = state.missions.flatMap((mission, index) => included(mission) ? [{ mission, index }] : []);
     const stopsForRoute = (stops) => stops.map(({ location, completed }) => ({ location, completed }));
@@ -175,13 +316,19 @@ async function replan() {
     for (const stop of plan.stops) stop.mission = selected[stop.mission].index;
     plan.visits = groupVisits(plan.stops, plan.end);
     state.plan = plan;
+    planProblem = "";
+    chooseMapView();
     $("route-status").textContent = plan.visits.length ? "" : plan.end ?
-      "Final destination reached at " + name(plan.end.location) + "." :
-      selected.length ? "All selected mission stops are complete." :
-      state.missions.length ? "Select missions to plot a route." : "Add a mission to plot a route.";
+      "You've arrived at " + name(plan.end.location) + "." :
+      selected.length ? "Every stop on this route is complete." :
+      state.missions.length ? "Tick the missions you want to fly and the route appears here." :
+      "Add a mission and the route appears here.";
   } catch (error) {
     if (request !== requestNumber) return;
-    $("route-status").textContent = error.message;
+    planProblem = error.message;
+    $("route-status").textContent = planProblem;
+  } finally {
+    clearTimeout(waiting);
   }
   renderRoute();
 }
@@ -252,22 +399,31 @@ function finishCargo(visit, actions = visit.actions) {
     setStart(visit.location);
     return;
   }
+  const { start } = state;
+  const finished = [];
   for (const action of actions) {
     const mission = state.missions[action.mission];
-    if (action.action === "pickup") {
-      mission.pickups.find((pickup) => pickup.location === action.location).completed = true;
-    } else if (mission.pickups.every((pickup) => pickup.completed)) {
-      mission.deliveries.find((delivery) => delivery.location === action.location).completed = true;
-    }
+    if (action.action === "delivery" && !mission.pickups.every((pickup) => pickup.completed)) continue;
+    const key = cargoKey(action.action);
+    mission[key].find((stop) => stop.location === action.location).completed = true;
+    finished.push({ id: mission.id, key, location: action.location });
   }
   renderMissions();
   setStart(state.followGame && gameLocationId ? gameLocationId : visit.location);
+  toast(name(visit.location) + (finished.length === visit.actions.length ? " complete" : " updated"), () => {
+    for (const { id, key, location } of finished) {
+      const stop = state.missions.find((mission) => mission.id === id)?.[key].find((stop) => stop.location === location);
+      if (stop) stop.completed = false;
+    }
+    renderMissions();
+    setStart(state.followGame && gameLocationId ? gameLocationId : start);
+  });
 }
 
 function describeCargo({ commodity, amount, unit }) {
   const quantity = amount == null ? "" : [amount, unit].filter(Boolean).join(" ");
   if (quantity && commodity) return quantity + " of " + commodity;
-  return quantity || commodity || "Cargo details unavailable";
+  return quantity || commodity || "Cargo not listed";
 }
 
 function boxSizes(placements) {
@@ -281,7 +437,7 @@ function boxSizes(placements) {
 
 function describeBay(ship, { bay, amount, placements }) {
   const label = ship.bays.find(({ id }) => id === bay).name;
-  return label + " · " + (placements?.length ? describeBoxes(boxSizes(placements)) : amount + " SCU");
+  return label + " (" + (placements?.length ? describeBoxes(boxSizes(placements)) : amount + " SCU") + ")";
 }
 
 const cargoDiagram = createCargoDiagram({
@@ -291,6 +447,7 @@ const cargoDiagram = createCargoDiagram({
 });
 
 const cargoScene = createCargoScenePanel({
+  onFocus: markFocusedBay,
   missionName: (index) => state.missions[index]?.title ?? "",
   locationName: name,
 });
@@ -313,7 +470,7 @@ function onboardLayout(loading) {
 }
 
 function updateCargoDiagram(loading, preferredBay, opening = false) {
-  if (!diagramRequest || !loading) return;
+  if (!diagramRequest || !loading || !state.plan) return;
   const ship = ships.get(state.ship);
   if (!ship) return cargoDiagram.close();
   const { purpose } = diagramRequest;
@@ -329,7 +486,7 @@ function updateCargoDiagram(loading, preferredBay, opening = false) {
     model = {
       ship, purpose,
       title: (purpose === "pickup" ? "Load at " : "Unload at ") + name(location),
-      subtitle: "Stop " + visit.number + " · " + state.missions[index].title,
+      subtitle: "Stop " + visit.number + ", " + state.missions[index].title,
       layout: loadingLayoutForAction(loading, { mission: index, action: purpose, location }),
     };
   }
@@ -358,17 +515,17 @@ const editBoxes = createCrateEditor({
   resources: missionResources,
   recommend(mission, location, entry) {
     const ship = ships.get(state.ship);
-    if (!ship) return "Choose a ship in Cargo loading to get a bay assignment.";
-    if (!included(mission)) return "Include this mission in the route to get a bay assignment.";
+    if (!ship) return "Choose your ship in Cargo to get a bay.";
+    if (!included(mission)) return "Tick this mission to get a bay.";
     if (!state.plan || loadPreview?.ship !== ship.id) return "Waiting for the flight plan.";
     const destination = entry.delivery || (mission.deliveries.length === 1 ? mission.deliveries[0].location : null);
     const lot = loadPreview.lots.find((candidate) => candidate.boxes?.length &&
       candidate.mission === state.missions.indexOf(mission) && candidate.pickup === location &&
       candidate.commodity.toLocaleLowerCase() === entry.commodity.toLocaleLowerCase() && candidate.delivery === destination);
     const spaces = lot && loadPreview.loading.assignments.get(lot.id);
-    if (spaces?.length) return spaces.map((space) => describeBay(ship, space)).join(" / ");
+    if (spaces?.length) return spaces.map((space) => describeBay(ship, space)).join(", ");
     const failure = lot && loadPreview.loading.unassigned.find((problem) => problem.lot.id === lot.id);
-    return failure?.reason ?? (failure ? "Needs " + failure.shortfall + " SCU more free space." : "No pending bay assignment.");
+    return failure?.reason ?? (failure ? "Needs " + failure.shortfall + " SCU more free space." : "No bay needed yet.");
   },
   save(mission, location, boxes) {
     const pickup = state.missions.includes(mission) && mission.pickups.find((stop) => stop.location === location);
@@ -381,25 +538,52 @@ const editBoxes = createCrateEditor({
   },
 });
 
+/** One line per mission and reason, however many of its stops are affected. */
+function missionProblems(unresolved) {
+  const groups = new Map();
+  for (const { mission, location, reason } of unresolved) {
+    const key = mission + "/" + reason;
+    if (!groups.has(key)) groups.set(key, { mission, reason, places: [] });
+    if (location) groups.get(key).places.push(name(location));
+  }
+  return [...groups.values()].map(({ mission, reason, places }) => state.missions[mission].title +
+    (places.length ? " (" + nameList([...new Set(places)]) + ")" : "") + ": " + reason);
+}
+
+function markFocusedBay() {
+  for (const row of $("loading-bays").querySelectorAll(".bay")) {
+    row.setAttribute("aria-pressed", String(row.dataset.bay === cargoScene.focusedBay));
+  }
+}
+
 function renderLoading(visits) {
   const ship = ships.get(state.ship);
   const sceneLocation = { locationId: gameLocationId, followGame: state.followGame };
   const status = $("loading-status");
   const bays = $("loading-bays");
   const warnings = $("loading-warnings");
+  $("cargo-empty").hidden = Boolean(ship);
+  $("bay-panel").hidden = !ship;
+  $("ship-load").hidden = !ship;
   if (!ship || !state.plan) {
-    cargoScene.update(ship, null, visits, sceneLocation);
-    status.textContent = ship ? "Waiting for the flight plan." : "";
-    bays.replaceChildren();
-    warnings.replaceChildren();
+    cargoScene.update(ship, null, visits, { ...sceneLocation, problem: planProblem });
+    status.textContent = ship ? planProblem || "Waiting for the flight plan." : "";
+    if (loadPreview?.ship !== ship?.id) {
+      loadPreview = null;
+      $("ship-load-bar").value = 0;
+      bays.replaceChildren();
+      warnings.replaceChildren();
+    }
     return null;
   }
   const { lots, unresolved } = cargoLots(state.missions.map((mission) => included(mission) ? mission : null));
   const stored = state.placements[ship.id] ?? {};
   const prior = loadPreview?.ship === ship.id ? loadPreview.loading.assignments : null;
   const aboard = lots.filter((lot) => lot.aboard);
+  if (!stowed.has(ship.id)) stowed.set(ship.id, new Map());
+  const seen = stowed.get(ship.id);
   const previous = Object.fromEntries(aboard.flatMap(({ id }) => {
-    const spaces = stored[id] ?? prior?.get(id);
+    const spaces = stored[id] ?? prior?.get(id) ?? seen.get(id);
     return spaces ? [[id, spaces]] : [];
   }));
   const loading = buildLoadingPlan(ship, lots, visits, previous);
@@ -409,47 +593,188 @@ function renderLoading(visits) {
     const spaces = loading.assignments.get(id);
     return spaces ? [[id, spaces]] : [];
   }));
+  for (const [id, spaces] of Object.entries(placements)) seen.set(id, spaces);
   if (JSON.stringify(stored) !== JSON.stringify(placements)) {
     state.placements[ship.id] = placements;
     persist();
   }
   const total = loading.onboard.reduce((sum, bay) => sum + bay.used, 0);
-  status.textContent = total + " SCU assigned aboard · Peak " + loading.peak + " / " + ship.capacity +
-    " SCU. " + ship.orientation + " Enter box sizes for grid-fit checks.";
-  bays.replaceChildren(...ship.bays.map((bay, index) => {
+  $("ship-load-bar").max = ship.capacity;
+  $("ship-load-bar").value = loading.peak;
+  $("ship-load-bar").setAttribute("aria-label", "Fullest point of the route");
+  status.textContent = total + " of " + ship.capacity + " SCU aboard now, " + loading.peak + " at the fullest point";
+  $("bays-title").textContent = ship.bays.length > 1 ? "Bays" : "Cargo grid";
+  $("bay-orientation").textContent = ship.orientation ?? "";
+  const changes = new Map();
+  for (const action of visits[0]?.actions ?? []) {
+    for (const { spaces } of loadingForAction(loading, action)) {
+      for (const { bay, amount } of spaces) {
+        const change = changes.get(bay) ?? { pickup: 0, delivery: 0 };
+        change[action.action] += amount;
+        changes.set(bay, change);
+      }
+    }
+  }
+  const rows = ship.bays.map((bay, index) => {
     const { used, loads } = loading.onboard[index];
-    const card = element("article", "", "loading-bay");
+    const row = element("li");
+    row.dataset.key = bay.id;
+    const focus = element("button", "", "bay");
+    focus.type = "button";
+    focus.dataset.bay = focus.dataset.control = bay.id;
+    focus.addEventListener("click", () => cargoScene.focusBay(cargoScene.focusedBay === bay.id ? "" : bay.id));
     const meter = element("progress");
     meter.max = bay.capacity;
     meter.value = used;
-    meter.setAttribute("aria-label", bay.name + " assigned cargo aboard");
-    const contents = element("ul");
-    for (const { lot, amount, placements: boxes } of loads) {
-      const quantity = boxes?.length ? describeBoxes(boxSizes(boxes)) : amount + " SCU";
-      contents.append(element("li", quantity + " of " + lot.commodity + " · " +
-        state.missions[lot.mission].title + (lot.delivery ? " → " + name(lot.delivery) : "")));
-    }
-    card.append(element("h3", bay.name), element("p", used + " / " + bay.capacity + " SCU aboard"), meter);
+    meter.setAttribute("aria-label", bay.name + " cargo aboard");
+    focus.append(element("strong", bay.name), element("span", used + " / " + bay.capacity + " SCU", "bay-amount"), meter);
+    const { pickup, delivery } = changes.get(bay.id) ?? {};
+    if (delivery) focus.append(element("span", "Unload " + delivery + " SCU next", "bay-change delivery"));
+    if (pickup) focus.append(element("span", "Load " + pickup + " SCU next", "bay-change pickup"));
     const limit = containerLimit(bay);
-    if (limit) card.append(element("p", limit));
-    if (loads.length) card.append(contents);
-    const layout = button("View bay", () => {
+    if (limit) focus.append(element("span", limit, "bay-limit"));
+    const layout = iconButton("grid", "Show the grid of " + bay.name, () => {
       diagramRequest = { purpose: "aboard" };
       updateCargoDiagram(loading, bay.id, true);
     });
-    layout.setAttribute("aria-label", "View " + bay.name + " cargo grid");
-    card.append(layout);
-    return card;
-  }));
+    row.append(focus, layout);
+    if (loads.length) {
+      const contents = element("ul", "", "bay-contents");
+      for (const { lot, amount, placements: boxes } of loads) {
+        const quantity = boxes?.length ? describeBoxes(boxSizes(boxes)) : amount + " SCU";
+        const item = element("li", quantity + " " + lot.commodity);
+        item.append(element("span", state.missions[lot.mission].title + (lot.delivery ? ", to " + name(lot.delivery) : "")));
+        contents.append(item);
+      }
+      row.append(contents);
+    }
+    return row;
+  });
+  updateList("loading-bays", rows);
+  markFocusedBay();
   warnings.replaceChildren(
-    ...unresolved.map(({ mission, location, reason }) => element("li",
-      [state.missions[mission].title, location && name(location), reason].filter(Boolean).join(" · "))),
+    ...missionProblems(unresolved).map((problem) => element("li", problem)),
     ...loading.unassigned.map(({ lot, visit, shortfall, reason }) => element("li",
-      (visit ? "Stop " + visit : "Aboard") + " · " + state.missions[lot.mission].title +
-      " · " + (reason ? lot.commodity + " · " + reason :
-        lot.amount + " SCU of " + lot.commodity + " needs " + shortfall + " SCU more free space."))),
+      state.missions[lot.mission].title + (visit ? ", stop " + visit : ", aboard") + ", " + lot.amount + " SCU " + lot.commodity +
+      ": " + (reason || "needs " + shortfall + " SCU more free space."))),
   );
   return loading;
+}
+
+/** What one stop moves in a direction, such as "Load 184 SCU", with the amount left out when it isn't known. */
+function stopTotal(visit, loading, kind) {
+  const actions = visit.actions.filter(({ action }) => action === kind);
+  if (!actions.length) return null;
+  let total = 0;
+  for (const action of actions) {
+    const lots = loadingForAction(loading, action);
+    const cargo = cargoForStop(state.missions[action.mission], action.action, action.location);
+    const amount = lots.length ? lots.reduce((sum, { lot }) => sum + lot.amount, 0) :
+      cargo.length && cargo.every(({ amount, unit }) => amount && unit === "SCU") ?
+        cargo.reduce((sum, item) => sum + item.amount, 0) : NaN;
+    total += amount;
+  }
+  return element("span", (kind === "pickup" ? "Load" : "Unload") + (total ? " " + total + " SCU" : ""), "amount " + kind);
+}
+
+function renderTask(visit, action, loading, canFinish) {
+  const task = element("li", "", "task " + action.action);
+  const mission = state.missions[action.mission];
+  const isPickup = action.action === "pickup";
+  const ship = ships.get(state.ship);
+  const lots = loadingForAction(loading, action);
+  const listed = new Set(lots.map(({ lot }) => lot.commodity.toLocaleLowerCase()));
+  const cargo = cargoForStop(mission, action.action, action.location)
+    .filter(({ commodity }) => !commodity || !listed.has(commodity.toLocaleLowerCase()));
+  const body = element("div", "", "task-body");
+  body.append(element("p", (isPickup ? "Load for " : "Unload for ") + mission.title, "task-title"));
+  for (const { lot, spaces, drop } of lots) {
+    const line = element("p", "", "task-cargo");
+    line.append(element("strong", lot.amount + " SCU " + lot.commodity));
+    line.append(element("span", spaces.length ? (isPickup ? "into " : "from ") +
+      spaces.map((space) => describeBay(ship, space)).join(", ") : "No bay assigned", spaces.length ? "" : "warning"));
+    if (isPickup && lot.delivery) line.append(element("span", "for " + (drop ? "stop " + drop + ", " : "") + name(lot.delivery)));
+    body.append(line);
+  }
+  for (const item of cargo) {
+    const line = element("p", "", "task-cargo");
+    line.append(element("strong", describeCargo(item)));
+    body.append(line);
+  }
+  if (!lots.length && !cargo.length) {
+    body.append(element("p", isPickup ? "Cargo not listed. Enter its boxes to plan where they go." : "Cargo not listed.", "task-cargo note"));
+  }
+  const controls = element("div", "", "task-controls");
+  if (canFinish) {
+    const done = button("Done", () => finishCargo(visit, [action]));
+    done.disabled = !isPickup && mission.pickups.some(({ completed }) => !completed);
+    done.setAttribute("aria-label", (isPickup ? "Loading" : "Unloading") + " done for " + mission.title);
+    controls.append(done);
+  }
+  if (loading) {
+    const layout = button("Box layout", () => {
+      diagramRequest = { purpose: action.action, missionId: mission.id, location: action.location };
+      updateCargoDiagram(loading, undefined, true);
+    }, "quiet");
+    layout.setAttribute("aria-label", "Box layout at " + name(action.location) + " for " + mission.title);
+    controls.append(layout);
+  }
+  if (isPickup) {
+    const pickup = mission.pickups.find(({ location }) => location === action.location);
+    controls.append(boxesButton(mission, pickup));
+  }
+  if (controls.childElementCount) body.append(controls);
+  task.append(body);
+  return task;
+}
+
+function boxesButton(mission, pickup) {
+  const boxes = button(pickup.boxes?.length ? "Edit boxes" : "Enter boxes", () => editBoxes(mission, pickup), "quiet");
+  boxes.dataset.control = "boxes/" + mission.id + "/" + pickup.location;
+  boxes.setAttribute("aria-label", boxes.textContent + " at " + name(pickup.location) + " for " + mission.title);
+  return boxes;
+}
+
+function renderStop(visit, first, loading, navigation) {
+  const row = element("li", "", "stop" + (visit === first ? " next" : ""));
+  row.dataset.key = visit.location;
+  const site = locations.get(visit.location);
+  const details = element("details");
+  const key = visit.location + "/" + visit.actions.map(({ mission, action }) => state.missions[mission].id + action).join();
+  details.open = stopToggles.get(key) ?? visit === first;
+  const summary = element("summary");
+  summary.dataset.control = "stop";
+  const totals = element("span", "", "stop-totals");
+  totals.append(...["delivery", "pickup"].map((kind) => stopTotal(visit, loading, kind)).filter(Boolean));
+  if (visit.final) totals.append(element("span", "Final destination"));
+  summary.append(element("span", String(visit.number), "stop-number"), element("strong", site.name), icon("chevron"), totals);
+  // The browser opens the row after this event, so its state is about to flip.
+  summary.addEventListener("click", () => stopToggles.set(key, !details.open));
+  const body = element("div", "", "stop-body");
+  for (const { departure, arrival } of jumpLegs(visit.path)) {
+    body.append(element("p", "Jump to " + locations.get(arrival).system + " through " + name(departure), "via jump"));
+  }
+  if (visit.approach) body.append(element("p", "Approach from " + name(visit.approach), "via"));
+  if (visit.actions.length) {
+    const tasks = element("ul", "", "tasks");
+    tasks.append(...visit.actions.map((action) =>
+      renderTask(visit, action, loading, visit === first && !navigation && visit.actions.length > 1)));
+    body.append(tasks);
+  }
+  const show = button("Show on map", () => {
+    viewChosen = true;
+    state.view = site.system;
+    state.selected = visit.location;
+    location.hash = "map";
+    showView();
+    renderMap();
+    draw.focus(visit.location);
+  }, "quiet");
+  show.setAttribute("aria-label", "Show " + site.name + " on the map");
+  body.append(show);
+  details.append(summary, body);
+  row.append(details);
+  return row;
 }
 
 function renderRoute() {
@@ -457,106 +782,39 @@ function renderRoute() {
   const loading = renderLoading(visits);
   const first = visits[0];
   const atStop = atCargoStop(first);
-  const displayVisit = nextDisplayVisit(visits);
-  const preview = first !== displayVisit;
-  $("route-count").textContent = state.plan ?
-    plural(visits.length, "visit") + " · " + plural(state.plan.stops.length, "action") : "—";
-  $("route-cost").textContent = state.plan ? state.plan.total_cost + " estimated route points" +
-    (state.plan.total_jumps ? " · " + plural(state.plan.total_jumps, "jump") : "") +
-    (state.plan.exact === false ? " · Approximate order" : "") : "";
-  $("next-step").hidden = !first;
   const navigation = nextNavigation(first);
-  const previewNavigation = preview ? nextNavigation(displayVisit) : null;
-  const waypoint = preview ? displayVisit.location : navigation?.waypoint ?? first?.location;
+  const following = atStop ? visits[1] : null;
+  const onward = nextNavigation(following);
   const isJump = navigation?.kind === "jump";
   const isApproach = navigation?.kind === "approach";
-  $("arrival-status").hidden = !atStop;
-  $("arrival-status").textContent = atStop ? "At " + name(first.location) + " · Cargo actions pending" : "";
-  $("waypoint-label").textContent = preview ? (displayVisit.actions.length ? "Next cargo stop after this visit" : "Final destination after this visit") :
-    isJump ? "Next jump gate" : isApproach ? "Next approach waypoint" : atStop ? "Current cargo stop" :
-    first?.actions.length ? "Next cargo stop" : "Final destination";
-  $("waypoint-name").textContent = name(waypoint);
-  $("goal-name").textContent = preview ?
-    (previewNavigation ? "Via " + name(previewNavigation.waypoint) : "") : isJump ?
-    locations.get(navigation.waypoint).system + " → " + locations.get(navigation.arrival).system +
-    (first.actions.length ? " · Cargo stop at " : " · Final destination ") + name(first.location) :
-    isApproach ? "Then continue to " + name(first.location) :
-    first?.actions.length > 1 ? plural(first.actions.length, "cargo action") + " at this stop" : "";
+  $("route-count").textContent = visits.length ? plural(visits.length, "stop") : "";
+  $("route-cost").textContent = visits.length ? [
+    state.plan.total_jumps && plural(state.plan.total_jumps, "jump"),
+    state.plan.total_cost + " route points",
+    state.plan.exact === false && "approximate order",
+  ].filter(Boolean).join(", ") : "";
+  $("next-step").hidden = !first;
+  $("next-step").dataset.kind = navigation?.kind ?? (atStop ? "here" : "stop");
+  $("waypoint-label").textContent = atStop ? "You're at" : isJump ? "Next, jump from" : isApproach ? "Next, fly to" :
+    first?.actions.length ? "Next stop" : "Final destination";
+  $("waypoint-name").textContent = name(navigation?.waypoint ?? first?.location);
+  $("goal-name").textContent = following ? onward ? (onward.kind === "jump" ? "Then jump from " : "Then fly to ") + name(onward.waypoint) +
+      ", on the way to " + name(following.location) : "Then on to " + name(following.location) :
+    isJump ? "To " + locations.get(navigation.arrival).system + ", on the way to " + name(first.location) :
+    isApproach ? "On the way to " + name(first.location) :
+    first?.actions.length > 1 ? plural(first.actions.length, "cargo job") + " here" : "";
+  // Once there, the place to search for in game is the one after this.
+  waypointToCopy = atStop ? name(onward?.waypoint ?? following?.location) : name(navigation?.waypoint ?? first?.location);
+  $("copy-waypoint").hidden = !waypointToCopy;
+  $("copy-waypoint").textContent = atStop ? "Copy next name" : "Copy name";
   $("complete-jump").hidden = !isJump;
   $("complete-approach").hidden = !isApproach;
   $("complete-stop").hidden = Boolean(navigation);
-  $("complete-stop").textContent = atStop ? "Complete current stop" :
-    first?.actions.length > 1 ? "Complete visit" : first?.actions.length ? "Mark stop complete" : "Confirm arrival";
-  $("waypoint-feedback").textContent = "";
-  const entries = visits.map((visit) => {
-    const row = element("li", "", "stop");
-    const detail = element("div", "", "stop-detail");
-    const site = locations.get(visit.location);
-    const heading = element("div", "", "visit-heading");
-    const show = button("Locate", () => {
-      state.view = site.system;
-      state.selected = visit.location;
-      renderMap();
-      draw.focus(visit.location);
-    });
-    show.setAttribute("aria-label", "Show " + site.name + " on map");
-    heading.append(element("strong", site.name), show);
-    detail.append(heading);
-    if (visit.final) detail.append(element("p", "Final destination", "visit-finish"));
-    for (const { departure, arrival } of jumpLegs(visit.path)) {
-      detail.append(element("p", "Jump via " + name(departure) + " → " + locations.get(arrival).system, "visit-jump"));
-    }
-    if (visit.approach) {
-      detail.append(element("p", "Approach via " + name(visit.approach), "visit-approach"));
-    }
-    const checklist = element("ul", "", "visit-actions");
-    for (const action of visit.actions) {
-      const task = element("li", "", "visit-task");
-      const mission = state.missions[action.mission];
-      const isPickup = action.action === "pickup";
-      const actionName = isPickup ? "Pick up" : "Deliver";
-      const description = element("div", "", "task-title");
-      description.append(element("span", mission.title));
-      const cargo = cargoForStop(mission, action.action, action.location);
-      description.append(element("p", cargo.length ? cargo.map(describeCargo).join(" · ") :
-        "Cargo details unavailable", "task-cargo"));
-      const ship = ships.get(state.ship);
-      for (const { lot, spaces, drop } of loadingForAction(loading, action)) {
-        const labels = spaces.map((space) => describeBay(ship, space)).join(" / ");
-        const destination = isPickup && lot.delivery ? " → " + (drop ? "Stop " + drop + " · " : "") + name(lot.delivery) : "";
-        description.append(element("p", lot.commodity + " · " + (labels || "No bay assigned") + destination, "task-bays"));
-      }
-      const cargoControls = element("div", "", "cargo-task-controls");
-      if (isPickup) {
-        const pickup = mission.pickups.find(({ location }) => location === action.location);
-        const boxes = button(pickup.boxes?.length ? "Edit boxes" : "Enter boxes", () => editBoxes(mission, pickup));
-        boxes.classList.add("pickup-boxes-action");
-        boxes.setAttribute("aria-label", boxes.textContent + " at " + name(action.location) + " for " + mission.title);
-        cargoControls.append(boxes);
-      }
-      if (loading) {
-        const layout = button(isPickup ? "Show load map" : "Show unload map", () => {
-          diagramRequest = { purpose: action.action, missionId: mission.id, location: action.location };
-          updateCargoDiagram(loading, undefined, true);
-        });
-        layout.setAttribute("aria-label", layout.textContent + " at " + name(action.location) + " for " + mission.title);
-        cargoControls.append(layout);
-      }
-      if (cargoControls.childElementCount) description.append(cargoControls);
-      task.append(element("span", actionName, "task-kind " + action.action), description);
-      if (visit === first && !navigation && visit.actions.length > 1) {
-        const done = button("Done", () => finishCargo(visit, [action]));
-        done.disabled = !isPickup && mission.pickups.some(({ completed }) => !completed);
-        done.setAttribute("aria-label", "Complete " + actionName.toLowerCase() + " for " + mission.title);
-        task.append(done);
-      }
-      checklist.append(task);
-    }
-    detail.append(checklist);
-    row.append(element("span", String(visit.number), "stop-number"), detail);
-    return row;
-  });
-  $("stops").replaceChildren(...entries);
+  $("complete-stop").textContent = first && !first.actions.length ? "Confirm arrival" : "Mark stop complete";
+  $("plan-empty").hidden = Boolean(first);
+  $("plan-empty-action").hidden = !state.plan || Boolean(state.plan.end);
+  $("plan-empty-action").textContent = state.missions.length ? "Choose missions" : "Add a mission";
+  updateList("stops", visits.map((visit) => renderStop(visit, first, loading, navigation)));
   renderMap();
   updateCargoDiagram(loading);
 }
@@ -564,67 +822,109 @@ function renderRoute() {
 function renderSelection() {
   const selectable = state.missions.filter(canRoute);
   const count = selectable.filter(included).length;
-  $("mission-count").textContent = count + " selected";
-  $("select-missions").disabled = count === selectable.length;
+  const all = $("select-missions");
+  $("select-all-row").hidden = !state.missions.length;
+  $("missions-empty").hidden = Boolean(state.missions.length);
+  $("mission-count").textContent = count + " of " + plural(state.missions.length, "mission") + " on the route";
+  all.checked = count > 0 && count === selectable.length;
+  all.indeterminate = count > 0 && count < selectable.length;
+  all.disabled = !selectable.length;
+  $("mission-badge").hidden = !state.missions.length;
+  $("mission-badge").textContent = state.missions.length;
   const removed = loggedHauls.filter(({ id }) => state.dismissedHauls.has(id)).length;
   $("restore-hauls").hidden = !removed;
-  $("restore-hauls").textContent = "Restore removed (" + removed + ")";
-  $("clear-missions").disabled = count === 0 && !state.missions.some((mission) => mission.included === true);
+  $("restore-hauls").textContent = "Restore " + plural(removed, "removed mission");
+  $("mission-menu-button").hidden = !removed && $("open-recent-missions").hidden;
+}
+
+/** What still needs the player's attention on a mission, if anything. */
+function missionNote(mission) {
+  if (mission.log?.ended) return mission.log.ended === "complete" ? "Completed in game." :
+    "This contract ended in game before it was finished. Remove it when you no longer need it.";
+  if (mission.log?.needsReview) {
+    const missing = [
+      [mission.log.unresolvedPickups ?? mission.log.unresolved, "pickup", "pickups"],
+      [mission.log.unresolvedDeliveries, "delivery", "deliveries"],
+    ].filter(([count]) => count).map(([count, one, many]) => count + " " + (count === 1 ? one : many));
+    return (missing.length ? "The planner couldn't place " + missing.join(" and ") + ". " : "") +
+      "Review the stops to put this mission on the route.";
+  }
+  if (!hasStops(mission)) return replayView ? "No stops were found in the log. Edit the stops to add them." :
+    "The planner doesn't know where this goes yet. Edit the stops to add them.";
+  if (mission.followObjective && !mission.pickups.length) {
+    return "Pickup location missing. Edit the stops if you still need to collect the cargo.";
+  }
+  return "";
+}
+
+function removeMission(mission) {
+  if (mission === editingMission) $("mission-dialog").close();
+  const index = state.missions.indexOf(mission);
+  if (index < 0) return;
+  const { dismissedContract } = state;
+  const tracked = mission.telemetry?.key;
+  if (tracked && (currentContract === undefined || tracked === currentContract)) state.dismissedContract = tracked;
+  const logged = mission.log?.id && !mission.log.ended ? mission.log.id : null;
+  if (logged) state.dismissedHauls.add(logged);
+  state.missions.splice(index, 1);
+  renderMissions();
+  replan();
+  toast(mission.title + " removed", () => {
+    if (logged) state.dismissedHauls.delete(logged);
+    if (state.dismissedContract === tracked) state.dismissedContract = dismissedContract;
+    // The game log may already have brought it back.
+    const returned = state.missions.some((other) => other.id === mission.id || (logged && other.log?.id === logged));
+    if (!returned) state.missions.splice(Math.min(index, state.missions.length), 0, mission);
+    renderMissions();
+    replan();
+  });
 }
 
 function renderMissions() {
-  const entries = state.missions.map((mission, index) => {
+  const entries = state.missions.map((mission) => {
     const row = element("li", "", "mission");
-    const check = element("input", "", "mission-check");
+    row.dataset.key = mission.id;
+    const check = element("input");
     check.type = "checkbox";
     check.checked = included(mission);
     check.disabled = !canRoute(mission);
-    check.setAttribute("aria-label", "Include " + mission.title + " in route");
+    check.id = "route-" + mission.id;
+    check.dataset.control = "route";
+    check.setAttribute("aria-label", "Put " + mission.title + " on the route");
+    const target = element("label", "", "mission-check");
+    target.append(check);
     check.addEventListener("change", () => {
       mission.included = check.checked;
       renderSelection();
       replan();
     });
     const detail = element("div", "", "mission-detail");
-    detail.append(element("strong", mission.title));
-    if (mission.telemetry?.objective) {
-      detail.append(element("p", mission.telemetry.objective + progressText(mission.telemetry)));
-    } else if (mission.log?.objective) {
-      detail.append(element("p", mission.log.objective));
+    const heading = element("h3");
+    const title = element("label", mission.title);
+    title.htmlFor = check.id;
+    heading.append(title);
+    detail.append(heading);
+    const objective = mission.telemetry?.objective ? mission.telemetry.objective + progressText(mission.telemetry) :
+      mission.log?.objective;
+    if (objective) detail.append(element("p", objective, "note"));
+    const note = missionNote(mission);
+    if (note) detail.append(element("p", note, mission.log?.ended ? "note" : "warning"));
+    const legs = element("ul", "", "legs");
+    for (const role of CARGO_ROLES) {
+      for (const stop of mission[cargoKey(role)]) {
+        const leg = element("li", "", role + (stop.completed ? " done" : ""));
+        const place = element("p");
+        place.append(element("span", stop.completed ? role === "pickup" ? "Picked up" : "Delivered" :
+          role === "pickup" ? "Pick up" : "Deliver", "leg-kind"), element("strong", name(stop.location)));
+        leg.append(place);
+        const cargo = cargoForStop(mission, role, stop.location).map(describeCargo).join(", ");
+        if (cargo) leg.append(element("p", cargo, "note"));
+        if (role === "pickup") leg.append(boxesButton(mission, stop));
+        legs.append(leg);
+      }
     }
-    if (mission.log?.ended) {
-      detail.append(element("p", mission.log.ended === "complete" ? "Contract completed in game." :
-        "This contract ended in game before it was completed. Remove it when you no longer need it."));
-    } else if (mission.log?.needsReview) {
-      const missing = [
-        [mission.log.unresolvedPickups ?? mission.log.unresolved, "pickup"],
-        [mission.log.unresolvedDeliveries, "delivery"],
-      ].filter(([count]) => count).map(([count, role]) => count + " unmapped " +
-        (role === "delivery" && count !== 1 ? "deliveries" : role === "pickup" && count !== 1 ? "pickups" : role));
-      detail.append(element("p", (missing.length ? "Game.log has " + missing.join(" and ") + ". " : "") +
-        "Review the stops to include this haul."));
-    } else if (!hasStops(mission) && replayView) {
-      detail.append(element("p", "No cargo stops could be recovered. Use Edit stops to add them for the test."));
-    } else if (!hasStops(mission)) {
-      detail.append(element("p", "Use Edit stops to choose the station or outpost in the correct system."));
-    } else if (mission.followObjective && !mission.pickups.length) {
-      detail.append(element("p", "Pickup location missing. Use Edit stops if the cargo still needs collecting."));
-    }
-    for (const pickup of mission.pickups) {
-      const cargo = cargoForStop(mission, "pickup", pickup.location).map(describeCargo);
-      const line = element("p", [pickup.completed ? "Picked up" : "Pickup", name(pickup.location), ...cargo].join(" · "));
-      const boxes = button(pickup.boxes?.length ? "Edit boxes" : "Enter boxes", () => editBoxes(mission, pickup));
-      boxes.classList.add("pickup-boxes-action");
-      boxes.setAttribute("aria-label", boxes.textContent + " at " + name(pickup.location) + " for " + mission.title);
-      line.append(boxes);
-      detail.append(line);
-    }
-    for (const delivery of mission.deliveries) {
-      const cargo = cargoForStop(mission, "delivery", delivery.location).map(describeCargo);
-      detail.append(element("p", [delivery.completed ? "Delivered" : "Delivery", name(delivery.location), ...cargo].join(" · ")));
-    }
-    const actions = element("div", "", "buttons");
-    actions.append(button(mission.log?.needsReview ? "Review stops" : "Edit stops", () => editMission(mission)));
+    if (legs.childElementCount) detail.append(legs);
+    const actions = element("div", "", "mission-actions");
     const completedStop = mission.deliveries.findLast(({ completed }) => completed) ??
       mission.pickups.findLast(({ completed }) => completed);
     if (completedStop && !mission.log?.ended) {
@@ -632,23 +932,16 @@ function renderMissions() {
         completedStop.completed = false;
         renderMissions();
         replan();
-      }));
+      }, "quiet"));
     }
-    const remove = button("Remove", () => {
-      if (mission === editingMission) resetMissionForm();
-      const tracked = mission.telemetry?.key;
-      if (tracked && (currentContract === undefined || tracked === currentContract)) state.dismissedContract = tracked;
-      if (mission.log?.id && !mission.log.ended) state.dismissedHauls.add(mission.log.id);
-      state.missions.splice(index, 1);
-      renderMissions();
-      replan();
-    });
-    remove.setAttribute("aria-label", "Remove " + mission.title);
-    actions.append(remove);
-    row.append(check, detail, actions);
+    const edit = button(mission.log?.needsReview ? "Review stops" : "Edit stops", () => editMission(mission));
+    edit.dataset.control = "edit";
+    actions.append(edit,
+      iconButton("trash", "Remove " + mission.title, () => removeMission(mission)));
+    row.append(target, detail, actions);
     return row;
   });
-  $("missions").replaceChildren(...entries);
+  updateList("mission-list", entries);
   renderSelection();
 }
 
@@ -678,8 +971,7 @@ function renderLocationFollow() {
   $("follow-game-location").disabled = false;
   const status = $("location-follow-status");
   status.hidden = !state.followGame || (!gameLocationId && telemetryPhase === "idle");
-  const message = gameLocationId ? "Live location · " + name(gameLocationId) :
-    "Waiting for a mapped game location.";
+  const message = gameLocationId ? "You're at " + name(gameLocationId) + "." : "Waiting for your location in game.";
   if (status.textContent !== message) status.textContent = message;
 }
 
@@ -691,8 +983,8 @@ function describeReplayQueue() {
   const total = state.missions.length;
   const routable = state.missions.filter(canRoute).length;
   $("recent-mission-status").textContent = total ?
-    "Test queue · " + plural(total, "mission") + " · " + routable + " ready to route." :
-    "No recent contract acceptances were found in Game.log.";
+    "Trying out " + plural(total, "recent mission") + ", " + routable + " ready to route. Your own missions are untouched." :
+    "No recently accepted contracts were found in Game.log.";
 }
 
 async function loadRecentMissions() {
@@ -728,10 +1020,12 @@ async function loadRecentMissions() {
   }
 }
 
-function showLogStatus(message) {
+function showLogStatus(message, missing = false) {
   const status = $("log-mission-status");
   if (status.textContent !== message) status.textContent = message;
-  status.hidden = false;
+  $("log-set-location").hidden = !missing || pairedView;
+  $("log-banner").dataset.missing = String(missing);
+  $("log-banner").hidden = false;
 }
 
 function applyGameLog(log) {
@@ -748,15 +1042,15 @@ async function syncGameLog(refresh = false) {
   gameLogRequest?.abort();
   if (refresh) {
     loggedHauls = [];
-    $("log-mission-status").hidden = true;
+    $("log-banner").hidden = true;
   }
   const request = new AbortController();
   gameLogRequest = request;
   try {
     const response = await fetch("/api/logged-hauls", { signal: request.signal });
     if (response.status === 404) {
-      showLogStatus(pairedView ? "Game.log was not found on your computer, so hauls are not being imported." :
-        "Game.log was not found, so hauls are not being imported. Start Star Citizen once, or set its location under Game telemetry.");
+      showLogStatus(pairedView ? "Game.log wasn't found on your computer, so contracts aren't added automatically." :
+        "Game.log wasn't found, so contracts aren't added automatically. Start Star Citizen once, or set its location.", true);
       return;
     }
     if (!response.ok) return;
@@ -764,8 +1058,8 @@ async function syncGameLog(refresh = false) {
     if (request.signal.aborted) return;
     loggedHauls = log.hauls;
     showLogStatus(loggedHauls.length ?
-      plural(loggedHauls.length, "hauling contract") + " found in Game.log. Import updates automatically." :
-      "Watching Game.log for hauling contracts.");
+      plural(loggedHauls.length, "hauling contract") + " found in game. New ones appear here automatically." :
+      "Watching for hauling contracts. New ones appear here automatically.");
     applyGameLog(log);
   } catch {
     // Telemetry and manual planning remain available without the game log.
@@ -807,10 +1101,10 @@ function syncTrackedMission() {
 function renderSnapshot() {
   $("snapshot").hidden = !snapshot;
   if (!snapshot) return;
-  $("game-location").textContent = snapshot.location.join(" / ") || "Location unavailable";
+  $("game-location").textContent = snapshot.location.join(", ") || "Location not available";
   $("use-game-start").disabled = !gameLocationId;
-  $("game-contract").textContent = snapshot.title || "No tracked contract details";
-  $("game-objective").textContent = (snapshot.objective || "No visible current objective") + progressText(snapshot);
+  $("game-contract").textContent = snapshot.title || "No contract tracked";
+  $("game-objective").textContent = (snapshot.objective || "No objective showing") + progressText(snapshot);
   $("prefill-objective").disabled = !currentContract;
 }
 
@@ -827,7 +1121,7 @@ const live = createLiveTelemetry({
   },
   onStatus(message, phase) {
     telemetryPhase = phase;
-    if (["idle", "blocked", "retry"].includes(phase) && gameLocationId) {
+    if (["idle", "blocked", "retry", "offline", "ended"].includes(phase) && gameLocationId) {
       gameLocationId = null;
       renderRoute();
       renderSnapshot();
@@ -839,15 +1133,17 @@ const live = createLiveTelemetry({
 
 function renderTelemetryControls(message) {
   const { configured, remembered } = live.settings();
-  const active = ["polling", "connected", "retry"].includes(telemetryPhase);
+  const active = ["polling", "connected", "retry", "offline"].includes(telemetryPhase);
   $("pause-telemetry").hidden = pairedView || !active;
   $("resume-telemetry").hidden = pairedView || active || !configured || telemetryPhase === "blocked";
   $("forget-telemetry").hidden = pairedView || (!configured && !remembered);
   if (message) $("telemetry-feedback").textContent = message;
-  const liveStatus = $("live-mission-status");
-  liveStatus.hidden = !active;
-  liveStatus.textContent = telemetryPhase === "connected" ?
-    "Telemetry connected. It adds details for the currently tracked contract." : message;
+  $("telemetry-feedback").dataset.phase = telemetryPhase;
+  $("open-telemetry").dataset.phase = telemetryPhase;
+  $("connection-label").textContent = {
+    connected: "Game connected", polling: "Connecting to game", retry: "Waiting for game", restoring: "Connecting to game",
+    blocked: "Connection problem", offline: pairedView ? "Computer not reachable" : "App not running", ended: "Sharing ended",
+  }[telemetryPhase] ?? (pairedView ? "Follows computer" : configured ? "Updates paused" : "Connect game");
 }
 
 function renderGameInstallSettings(result, confirmation = "") {
@@ -900,18 +1196,19 @@ async function saveGameInstallSettings(path) {
 
 function resetMissionForm() {
   editingMission = null;
+  discardWarned = false;
   $("mission-form").reset();
   for (const role of CARGO_ROLES) setCargoField($(role).locationPicker);
   for (const role of CARGO_ROLES) $("additional-" + cargoKey(role)).replaceChildren();
+  $("mission-dialog-title").textContent = "Add mission";
   $("add-mission").textContent = "Add mission";
-  $("cancel-edit").hidden = true;
   $("contract-text").value = "";
   $("contract-import").open = false;
   $("mission-feedback").textContent = "";
 }
 
 function attachCargoEditor(picker, role) {
-  const label = element("label", role === "pickup" ? "Cargo to collect" : "Cargo to deliver", "field cargo-field");
+  const label = element("label", "Cargo, if you know it", "field cargo-field");
   const field = element("textarea");
   field.rows = 1;
   field.maxLength = 1000;
@@ -938,18 +1235,16 @@ function manualCargo(text) {
 }
 
 function addCargoField(role, stop) {
-  const row = element("div", "", "pickup-row");
-  const fields = element("div", "", "stop-entry-fields");
-  const label = element("label", "Additional " + role, "field");
+  const row = element("div", "", "leg-row");
+  const field = element("div", "", "field");
   const mount = element("div");
+  field.append(mount);
   const picker = createLocationPicker(mount, cargoLocations, {
     label: "Additional " + role + " location",
     placeholder: "Search locations",
   });
   picker.root.locationPicker = picker;
-  label.append(picker.root);
-  fields.append(label);
-  row.append(fields, button("Remove", () => row.remove()));
+  row.append(field, iconButton("close", "Remove this " + role, () => row.remove()));
   $("additional-" + cargoKey(role)).append(row);
   attachCargoEditor(picker, role);
   setCargoField(picker, stop);
@@ -959,6 +1254,18 @@ function addCargoField(role, stop) {
 function cargoFields(role) {
   return [$(role), ...$("additional-" + cargoKey(role)).querySelectorAll(".location-picker")]
     .map((mount) => mount.locationPicker);
+}
+
+/** Everything entered in the mission form, to tell whether closing it would lose something. */
+function missionEntries() {
+  return JSON.stringify([$("mission-title").value, $("contract-text").value,
+    ...CARGO_ROLES.map((role) => cargoFields(role).map(({ root, cargoField }) => [root.querySelector("input").value, cargoField.value]))]);
+}
+
+function openMissionDialog() {
+  missionEntriesAtOpen = missionEntries();
+  $("mission-dialog").showModal();
+  $("mission-title").focus();
 }
 
 function editMission(mission) {
@@ -975,21 +1282,32 @@ function editMission(mission) {
       for (let index = Math.max(1, stops.length); index < minimum; index += 1) addCargoField(role);
     }
   }
+  $("mission-dialog-title").textContent = "Edit stops";
   $("add-mission").textContent = "Save mission";
-  $("cancel-edit").hidden = false;
   $("contract-text").value = "";
   $("contract-import").open = Boolean(mission.telemetry && !mission.pickups.length);
   $("mission-feedback").textContent = mission.log?.needsReview ?
-    "Compare the stops with the mobiGlas itinerary and fill in any missing sites." : mission.telemetry ?
-    "Saving these stops keeps your route choices when the game objective changes." : "";
-  $("mission-title").focus();
+    "Compare these with the itinerary in mobiGlas and fill in what's missing." : mission.telemetry ?
+    "Once saved, these stops stay as you set them when the game's objective changes." : "";
+  openMissionDialog();
 }
 
 function bind() {
+  $("toast-action").addEventListener("click", undoLast);
+  document.addEventListener("keydown", (event) => {
+    if (!toastUndo || event.key.toLowerCase() !== "z" || !(event.ctrlKey || event.metaKey) || event.shiftKey) return;
+    if (event.target.closest("dialog, textarea, input:not([type=checkbox])")) return;
+    event.preventDefault();
+    undoLast();
+  });
+  const menu = $("mission-menu");
+  if (!CSS.supports("top: anchor(bottom)")) menu.addEventListener("beforetoggle", () => {
+    const { bottom, right } = $("mission-menu-button").getBoundingClientRect();
+    menu.style.top = bottom + 6 + "px";
+    menu.style.right = document.documentElement.clientWidth - right + "px";
+  });
   $("open-recent-missions").hidden = pairedView || replayView;
-  $("return-live-missions").hidden = !replayView;
-  $("reload-recent-missions").hidden = !replayView;
-  $("recent-mission-status").hidden = !replayView;
+  $("replay-banner").hidden = !replayView;
   if (replayView) {
     $("reload-recent-missions").addEventListener("click", loadRecentMissions);
     $("open-mobile").hidden = true;
@@ -999,9 +1317,10 @@ function bind() {
   $("zoom-in").addEventListener("click", () => draw.zoom(1.2));
   $("zoom-out").addEventListener("click", () => draw.zoom(1 / 1.2));
   $("fit-map").addEventListener("click", () => draw.resetView());
-  for (const control of document.querySelectorAll("[data-view]")) {
+  for (const control of document.querySelectorAll("[data-system]")) {
     control.addEventListener("click", () => {
-      state.view = control.dataset.view;
+      viewChosen = true;
+      state.view = control.dataset.system;
       if (state.view !== "all" && state.view !== locations.get(state.selected)?.system) state.selected = null;
       renderMap();
     });
@@ -1016,7 +1335,19 @@ function bind() {
     persist();
     renderRoute();
   });
+  $("choose-ship").addEventListener("click", () => {
+    $("cargo-ship").focus();
+    try {
+      $("cargo-ship").showPicker();
+    } catch {
+      // Older browsers can't open the list from here, but the field has focus.
+    }
+  });
   $("use-selected").addEventListener("click", () => setManualStart(state.selected));
+  $("finish-selected").addEventListener("click", () => {
+    state.end = $("end-location").value = state.selected;
+    replan();
+  });
   $("follow-game-location").addEventListener("change", () => {
     state.followGame = $("follow-game-location").checked;
     renderLocationFollow();
@@ -1025,7 +1356,23 @@ function bind() {
       renderRoute();
     }
   });
-  $("cancel-edit").addEventListener("click", resetMissionForm);
+  const missionDialog = $("mission-dialog");
+  $("new-mission").addEventListener("click", () => {
+    resetMissionForm();
+    openMissionDialog();
+  });
+  for (const id of ["cancel-edit", "close-mission"]) $(id).addEventListener("click", () => missionDialog.close());
+  missionDialog.addEventListener("close", resetMissionForm);
+  missionDialog.addEventListener("cancel", (event) => {
+    if (discardWarned || missionEntries() === missionEntriesAtOpen) return;
+    event.preventDefault();
+    discardWarned = true;
+    $("mission-feedback").textContent = "This isn't saved yet. Press Esc again to discard it.";
+  });
+  missionDialog.addEventListener("input", () => {
+    if (discardWarned) $("mission-feedback").textContent = "";
+    discardWarned = false;
+  });
   for (const role of CARGO_ROLES) {
     $("add-" + role).addEventListener("click", () => addCargoField(role).focus());
   }
@@ -1044,8 +1391,8 @@ function bind() {
       }
     }
     $("mission-feedback").textContent = found ?
-      "Review the suggested stops, then save the mission." :
-      "No pickup or delivery matched the map. Choose the locations from the menus.";
+      "Check the stops below, then save the mission." :
+      "Nothing in that text matched a place on the map. Search for the locations below.";
   });
   function selectMissions(selected) {
     for (const mission of state.missions) {
@@ -1054,9 +1401,11 @@ function bind() {
     renderMissions();
     replan();
   }
-  $("select-missions").addEventListener("click", () => selectMissions(true));
-  $("restore-hauls").addEventListener("click", restoreRemovedHauls);
-  $("clear-missions").addEventListener("click", () => selectMissions(false));
+  $("select-missions").addEventListener("change", () => selectMissions($("select-missions").checked));
+  $("restore-hauls").addEventListener("click", () => {
+    $("mission-menu").hidePopover();
+    restoreRemovedHauls();
+  });
   $("mission-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const title = $("mission-title").value.trim();
@@ -1105,16 +1454,17 @@ function bind() {
     } else {
       state.missions.push({ id: missionId(), title, pickups, deliveries });
     }
-    resetMissionForm();
+    toast(title + (editingMission ? " saved" : " added"));
+    missionDialog.close();
     renderMissions();
     replan();
   });
   $("copy-waypoint").addEventListener("click", async () => {
     try {
-      await navigator.clipboard.writeText($("waypoint-name").textContent);
-      $("waypoint-feedback").textContent = "Copied for the in-game map search.";
+      await navigator.clipboard.writeText(waypointToCopy);
+      toast("Copied. Paste it into the map search in game.");
     } catch {
-      $("waypoint-feedback").textContent = "Clipboard unavailable. Use the waypoint name in the game map search.";
+      toast("The browser blocked copying. Type the name into the map search in game.");
     }
   });
   $("complete-stop").addEventListener("click", () => {
@@ -1134,12 +1484,12 @@ function bind() {
   if (pairedView) {
     $("telemetry-form").hidden = true;
     $("game-install-settings").hidden = true;
-    $("telemetry-instructions").textContent = "This device follows the telemetry connection on your computer.";
+    $("telemetry-instructions").textContent = "This device follows the game connection on your computer.";
   } else if (!replayView) {
     $("game-install-settings").hidden = false;
     loadGameInstallSettings();
   }
-  $("open-telemetry").addEventListener("click", () => dialog.showModal());
+  for (const id of ["open-telemetry", "log-set-location"]) $(id).addEventListener("click", () => dialog.showModal());
   $("close-telemetry").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => { $("passphrase").value = ""; });
   $("telemetry-form").addEventListener("submit", (event) => {
@@ -1180,6 +1530,9 @@ function bind() {
   });
 }
 
+window.addEventListener("hashchange", showView);
+wideLayout.addEventListener("change", showView);
+
 try {
   const responses = await Promise.all([fetch("/api/map"), fetch("/api/cargo-ships")]);
   if (responses.some((response) => !response.ok)) throw new Error();
@@ -1190,7 +1543,7 @@ try {
   cargoLocations = catalog.locations.filter(({ kind }) => kind !== "body");
   missionSync = createMissionSync({ cargoLocations, newId: missionId });
   fillSelect($("start"), "", catalog.locations);
-  fillSelect($("end-location"), "Finish at the last cargo stop");
+  fillSelect($("end-location"), "At the last cargo stop");
   for (const { manufacturer, options } of shipGroups(ships.values())) {
     const group = document.createElement("optgroup");
     group.label = manufacturer;
@@ -1209,6 +1562,7 @@ try {
   const initialPlan = pairedView && !stored ? await fetch("/api/mobile-plan")
     .then((response) => response.ok ? response.json() : null).catch(() => null) : null;
   restore(stored ?? (replayView ? { start: state.start, ...savedPlan(), missions: [], placements: {}, followGame: false } : initialPlan));
+  showView();
   $("start").value = state.start;
   $("end-location").value = state.end;
   $("cargo-ship").value = state.ship;
@@ -1226,6 +1580,11 @@ try {
       setInterval(syncGameLog, 6000);
     }
   }
-} catch {
-  $("route-status").textContent = "Could not load the location catalog. Restart the companion and refresh this page.";
+} catch (error) {
+  console.error(error);
+  if (!wideLayout.matches) history.replaceState(null, "", "#plan");
+  showView();
+  $("plan-empty").hidden = false;
+  $("plan-empty-action").hidden = true;
+  $("route-status").textContent = "The planner couldn't load its map. Restart Star Map Companion, then refresh this page.";
 }

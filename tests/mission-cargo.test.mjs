@@ -31,7 +31,7 @@ test("does not broadcast an unknown load to multiple stops", () => {
   };
   assert.deepEqual(cargoForStop(mission, "pickup", "pickup-a"), []);
   assert.deepEqual(cargoLots([mission]).lots, []);
-  assert.match(cargoLots([mission]).unresolved[0].reason, /ambiguous|unavailable|matching/i);
+  assert.match(cargoLots([mission]).unresolved[0].reason, /ambiguous|unknown|matching/i);
 });
 
 test("keeps selected mission holes and separates onboard cargo from pickup cargo", () => {
@@ -202,7 +202,7 @@ test("plans known box counts to one delivery despite incomplete other pickups", 
   assert.equal(result.lots.length, 1);
   assert.deepEqual([result.lots[0].amount, result.lots[0].delivery, result.lots[0].boxes], [40, "Ruin Station", [{ size: 8, count: 5 }]]);
   assert.ok(result.unresolved.some(({ reason }) => /Entered 40 SCU.*known delivery amount is 449 SCU/.test(reason)));
-  assert.ok(result.unresolved.some(({ reason }) => /unavailable/.test(reason)));
+  assert.ok(result.unresolved.some(({ reason }) => /unknown/.test(reason)));
 });
 
 test("requires an explicit destination for boxes when a mission has multiple drops", () => {
@@ -252,4 +252,17 @@ test("merges explicit and automatic box destinations into one pickup lot", () =>
   assert.equal(result.lots[0].amount, 40);
   assert.equal(result.lots[0].delivery, "Ruin Station");
   assert.deepEqual(result.lots[0].boxes, [{ size: 4, count: 2 }, { size: 16, count: 2 }]);
+});
+
+test("boxes entered at the pickup describe the delivery that receives them", () => {
+  const mission = {
+    id: "boxed",
+    pickups: [{ location: "a", completed: false, boxes: [{ commodity: "Titanium", delivery: "b", counts: { 8: 2 } }] }],
+    deliveries: [{ location: "b", completed: false }],
+  };
+  const { lots, unresolved } = cargoLots([mission]);
+  assert.deepEqual(lots.map(({ amount, delivery }) => [amount, delivery]), [[16, "b"]]);
+  assert.deepEqual(unresolved, []);
+  mission.deliveries.push({ location: "c", completed: false });
+  assert.deepEqual(cargoLots([mission]).unresolved.map(({ location }) => location), ["c"]);
 });

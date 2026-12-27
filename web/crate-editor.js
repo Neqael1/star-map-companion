@@ -69,7 +69,7 @@ export function createCrateEditor({ locationName, resources, recommend, save }) 
   function entryButton(label, description, handler) {
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "button";
+    button.className = "button quiet";
     button.textContent = label;
     button.setAttribute("aria-label", label + " " + description + " boxes");
     button.addEventListener("click", handler);
@@ -82,7 +82,7 @@ export function createCrateEditor({ locationName, resources, recommend, save }) 
       const row = document.createElement("li");
       const description = document.createElement("div");
       const label = document.createElement("strong");
-      label.textContent = entry.commodity + (entry.delivery ? " → " + locationName(entry.delivery) : "");
+      label.textContent = entry.commodity + (entry.delivery ? " to " + locationName(entry.delivery) : "");
       const quantity = document.createElement("p");
       quantity.textContent = describeBoxes(Object.entries(entry.counts).map(([size, count]) => ({ size, count })));
       const result = document.createElement("p");
@@ -139,7 +139,7 @@ export function createCrateEditor({ locationName, resources, recommend, save }) 
   return function open(mission, pickup) {
     context = { mission, location: pickup.location };
     records = (pickup.boxes ?? []).map((entry) => ({ ...entry, counts: normalizeBoxCounts(entry.counts) }));
-    byId("crate-context").textContent = locationName(pickup.location) + " · " + mission.title;
+    byId("crate-context").textContent = locationName(pickup.location) + ", " + mission.title;
     byId("crate-resource-options").replaceChildren(
       ...resources(mission).map((name) => new Option(name, name)),
     );

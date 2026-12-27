@@ -2,7 +2,7 @@
 # Change the lines marked CHANGE.
 services:
   star-map-server:
-    image: ghcr.io/neqael1/star-map-server:0.1.0
+    image: ghcr.io/neqael1/star-map-server:0.2.0
     container_name: star-map-server
     restart: unless-stopped
     ports:
@@ -19,6 +19,9 @@ services:
       DISCORD_CLIENT_SECRET_FILE: /run/secrets/discord
       # CHANGE: the name players see.
       SERVER_NAME: "My community"
+      # Members can also sign in with a browser at the address above. Take the #
+      # away to turn that off.
+      # WEB_PORTAL: "off"
       # CHANGE: the address your reverse proxy connects from. If it is wrong, the
       # log names the right one. README.md says what to write if the proxy runs
       # on this machine.

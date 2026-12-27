@@ -1,8 +1,8 @@
 # Community server for Star Map Companion
 
-A small server that lets the players you invite sign in from Star Map Companion
-with their Discord account. You run it yourself; there is no central one. The app
-works as before without it.
+A small server that lets the players you invite sign in with their Discord account,
+from Star Map Companion or in a browser. You run it yourself; there is no central
+one. The app works as before without it.
 
 You need:
 
@@ -153,26 +153,32 @@ address then, for example `CLIENT_IP_HEADER: CF-Connecting-IP`, and make sure
 nobody can reach your proxy except through Cloudflare, or they could write
 anything into that header.
 
-Open `https://starmap.example.org/v1/status`. It should show the name of your
-community.
+Open `https://starmap.example.org`. It should show the name of your community and
+**Sign in with Discord**.
 
 ## 5. Become the owner and invite people
 
 1. Open the app's log on TrueNAS (**Apps → star-map-server → Workloads**, the
    logs button). It has a link like
    `https://starmap.example.org/invite/ABCDEFGHJKMN`.
-2. In Star Map Companion, choose **Community**, paste the link and sign in with
-   Discord.
+2. Open it in your browser and sign in with Discord. Or choose **Community** in
+   Star Map Companion and paste it there.
 
 **Whoever uses that link first owns the community**, so use it yourself before
 you show anyone the log. It works once and for 7 days. As long as there is no
 owner, each start of the server makes a new link and ends the old one.
 
-As the owner you can make invite links in the app, each for 1 to 50 people and
+As the owner you can make invite links in the browser or in the app, each for 1 to 50 people and
 for 1 to 30 days. Send them only to the people they are meant for: anyone who
 has a link can use it. You can delete a link, and you can remove a player, which
 also keeps their Discord account from joining again. Removed players are listed
-below the members. **Let back in** lifts that; they then need a new invite.
+too. **Let back in** lifts that; they then need a new invite. You can let others
+help with all of this, see [Ranks](#6-ranks-and-the-activity-log).
+
+Whoever opens an invite link in a browser sees whose community it is and can join
+right there with Discord, also on a phone. After that the page shows how to get the
+app and connect it. Opening the link alone joins nothing, and the page looks the same
+whether or not the link still works. Pasting it in the app works too.
 
 **When you remove somebody, also delete the invite links they could still have**,
 and make new ones for the others. They can't use one with the same Discord
@@ -182,15 +188,92 @@ link that still works lets them back in. If they do come back, remove them.
 
 ### If you lose your Discord account
 
-Make a new owner's link in the shell of the machine:
+Another owner can make you one again. Without another owner, make a new owner's
+link in the shell of the machine:
 
 ```sh
 sudo docker exec star-map-server /star-map-server owner-invite
 ```
 
 Sign in with it as somebody new, or as an existing member, who then becomes an
-owner. After that, remove the lost account in the app. Such a link also lets in
-somebody who was removed.
+owner. If the browser is already signed in, sign out there first. Such a link also
+lets in somebody who was removed.
+
+Then take the ownership from the lost account. Owners can't do that to each other
+themselves, only whoever runs the server can. List the owners, and use the ID in
+front of the lost one:
+
+```sh
+sudo docker exec star-map-server /star-map-server owners
+sudo docker exec star-map-server /star-map-server end-owner THE-ID
+```
+
+It is now a member with the lowest rank, and you can remove it like any other. Do
+this at once if somebody else got into an owner's account.
+
+## 6. Ranks and the activity log
+
+An **owner** may do everything. A community can have several. Owners can make other
+owners, but can't remove them or take the ownership from them, so choose them with
+care. An owner can step down as long as there is another one.
+
+Everyone else is a member with a **rank**. The server starts with two, **Officer**
+and **Member**, and nobody is an officer until you say so. Owners can make up to 20
+ranks, rename and order them, and choose what each allows:
+
+| Permission | What it allows |
+| --- | --- |
+| Invite people | Make invite links, and see and delete one's own. Owners see all of them. |
+| Remove members | Remove members with a lower rank, at most 20 a day. See removed players, and let those back in whom no owner removed. See on which day members were last there. |
+| Give ranks | Give members with a lower rank another one, as long as that is also below one's own and allows nothing one's own doesn't. |
+| Read activity | See what was done, by whom and to whom. |
+
+The order matters: nobody can act on a member with the same rank or a higher one,
+or on themselves. A permission on the lowest rank to remove members or give ranks
+therefore does little, as there is nobody below.
+
+Players choose their own names at Discord, so two can have the same one. Then both
+are shown with a few letters of their account's ID, such as "Ada (k3F9x)". So is anyone
+whose own name ends in brackets.
+
+New members get the lowest rank. It can be renamed and given permissions, but not
+deleted or moved. When you delete another rank, its members get the lowest one.
+
+When somebody may no longer invite people, because their rank changed or they
+stepped down as an owner, the invite links they made stop working.
+
+The **activity log** says who joined and with whose invite, who was removed or let
+back in, which invites were made and deleted, and what changed about ranks and
+owners. Entries are kept for 90 days, and only the newest 20,000. A member can
+cause at most 300 of them a day, which makes it hard to push out what they did.
+Owners have no such limit. Joining and leaving don't count, but only the newest
+5,000 of those are kept, so they can't push out the rest. When somebody
+deletes their account or is let back in after a removal, their name disappears from
+all entries. If somebody with a higher rank than the lowest deletes their account, the
+log says which rank they had.
+
+## 7. The page for browsers
+
+At the address of your server, members can sign in with Discord in any browser and do
+what their rank allows, without the app:
+
+- everyone: see the members and ranks, sign out, and delete their own account
+- with the permission for it: make invites, remove members, give ranks, read the
+  activity
+- owners: all of that, and change ranks and owners
+
+A browser stays signed in for 7 days and then asks for Discord again. **Sign out on
+all devices** ends that everywhere, in browsers and apps.
+
+This page is open to the whole internet, and **an owner's Discord account is the key to
+it**. Everyone who can manage something, and owners above all, should turn on two-factor
+sign-in at Discord (**User Settings → My Account**), and sign out on computers that
+others use.
+
+If you don't want the page, set `WEB_PORTAL: "off"` in the compose file and start the
+app again. Then nobody can sign in or manage anything in a browser, and browsers that
+were signed in no longer are. Invite links then only say how to use them in the app,
+where everything works as before.
 
 ## Updating
 
@@ -218,14 +301,14 @@ incomplete. The files in `backups` are always whole.
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.1.0 restore
+     ghcr.io/neqael1/star-map-server:0.2.0 restore
    ```
 
 3. Run the same command again with the name of the one you want at the end:
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.1.0 restore community-2026-12-27-001500.db
+     ghcr.io/neqael1/star-map-server:0.2.0 restore community-2026-12-27-001500.db
    ```
 
 4. **Start** the app.
@@ -249,8 +332,15 @@ After a restore:
   that one is missing or too damaged to read, this isn't possible, and the command
   says so. Players who joined and were removed after the backup was made are then
   no longer blocked. They still need an invite, so be careful with new links, and
-  remove them again if they turn up.
+  remove them again if they turn up. Only an owner can let blocked players back in then,
+  also those an officer removed.
 - Players who joined after the backup need a new invite.
+- **Ranks and owners are as they were when the backup was made.** Somebody whose rank
+  you lowered, or who stepped down as an owner, has the old one again. Look through
+  the members and the permissions of the ranks before you make new invites. With a
+  backup from before there were ranks, everyone but the owners has the lowest one.
+- The activity log is that of the backup too. What was done since is missing from it,
+  and so is the restore.
 
 ## What is stored about players
 
@@ -258,13 +348,21 @@ After a restore:
 | --- | --- | --- |
 | Discord ID | to recognise the player at the next sign-in | the account is deleted |
 | Discord display name, as of the last sign-in | to show who is in the community | the account is deleted |
-| A random account ID and the role (owner or member) | | the account is deleted |
-| When the player joined | shown to owners | the account is deleted |
-| The day the player was last seen, without a time | shown to owners | the account is deleted |
-| Per signed-in device: a hash of its key, what kind of device it is (such as "Windows PC") and the day it was last used | to keep it signed in | signing out, or 90 days without use |
-| Invites: the code, how many uses are left, when it ends and which owner made it | | it is used up, deleted or has ended |
-| For removed players: the Discord ID, the display name, the random account ID and the day they were removed | to keep them from joining again, and to list them for owners | an owner lets them back in |
+| A random account ID, the rank and whether the player is an owner | to know what they may do | the account is deleted |
+| When the player joined | shown to all members | the account is deleted |
+| The day the player was last seen, without a time | shown to owners and to members who may remove others | the account is deleted |
+| Per signed-in browser: a hash of the secret in its cookie, that it is a browser, the day it was last used and when its session ends | to keep it signed in | signing out, or 7 days after signing in |
+| Per signed-in app: a hash of its key, what kind of device it is (such as "Windows PC") and the day it was last used | to keep it signed in | signing out, or 90 days without use |
+| Invites: the code, how many uses are left, when it ends and who made it | shown to owners and to who made it | it is used up, deleted or has ended, or whoever made it is gone or may no longer invite people |
+| For removed players: the Discord ID, the display name, the random account ID and the day they were removed | to keep them from joining again, and to list them for owners and members who may remove others | they are let back in |
+| Activity log: what was done and when, with the random account IDs of who did it and to whom | shown with names to owners and to members who may see the log | 90 days, or 20,000 newer entries. The ID of a player who deletes their account or is let back in is wiped at once |
 | For deleted accounts: the random account ID, whether the player was removed and whether they were let back in | to delete them again after a restore | you delete `removed-accounts.txt` |
+
+All members see each other's name, rank and when they joined, and who is an owner.
+
+The page for browsers sets two cookies, both only for signing in: one for the way to
+Discord and back, which lasts 10 minutes, and one that keeps the browser signed in for
+7 days. It loads nothing from anywhere else.
 
 What is deleted is overwritten in the database file within an hour. Backups hold
 the same as the database, so what is deleted is gone from them after 14 more backups,
@@ -281,8 +379,8 @@ another matter**: most write down each player's IP address and the address of ea
 page, including invite links. Turn its access log off for this host if you don't
 want that.
 
-Players can delete their account in the app at any time. The only owner can do so
-once nobody else has an account.
+Players can delete their account at any time, in the app or in a browser. The only owner can do so
+after making somebody else an owner, or once nobody else has an account.
 
 ## Settings
 
@@ -292,7 +390,8 @@ once nobody else has an account.
 | `DISCORD_CLIENT_ID` | Required. In quotes. |
 | `DISCORD_CLIENT_SECRET_FILE` | A file with the client secret. |
 | `DISCORD_CLIENT_SECRET` | The client secret itself, instead of a file. TrueNAS then shows it in the app's settings. |
-| `SERVER_NAME` | The name players see. |
+| `SERVER_NAME` | The name players see. Invite links also show it to who doesn't belong to the community. |
+| `WEB_PORTAL` | `"on"` or `"off"`, in quotes: whether members can use [a browser](#7-the-page-for-browsers) too. Default `on`. |
 | `TRUSTED_PROXIES` | Addresses or ranges of your reverse proxies, separated by commas. See [Which proxy to trust](#which-proxy-to-trust). Default: all private and loopback addresses. |
 | `CLIENT_IP_HEADER` | The header with the player's address, if it isn't the last one in `X-Forwarded-For`. |
 | `LISTEN` | Default `0.0.0.0:8080`. |
@@ -307,6 +406,9 @@ cargo clippy --locked --all-targets --features test-discord -- -D warnings
 cargo test --locked
 cargo test --locked --features test-discord
 ```
+
+`src/portal/` has the page for browsers, which becomes part of the program.
+`community-panel.js` there is a copy of the one in the app's `web/`.
 
 The tests use a stand-in for Discord on 127.0.0.1, ports 5100 to 5149. The feature
 `test-discord` lets the program itself use one, at the address in

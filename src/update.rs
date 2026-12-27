@@ -1527,16 +1527,28 @@ mod tests {
         fs::copy(&this, &program).unwrap();
         let place = Installation::at(program.clone()).unwrap();
         let run = || {
-            let mut child = Command::new(&program)
+            let mut command = Command::new(&program);
+            command
                 .args([
                     "--exact",
                     "update::tests::stays_running",
                     "--ignored",
                     "--nocapture",
                 ])
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
+                .stdout(Stdio::piped());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut child = loop {
+                match command.spawn() {
+                    // As in `version_of`: another test may be starting a program.
+                    Err(error)
+                        if error.kind() == io::ErrorKind::ExecutableFileBusy
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    child => break child.unwrap(),
+                }
+            };
             // Wait until it is really running.
             let mut output = child.stdout.take().unwrap();
             let mut seen = Vec::new();

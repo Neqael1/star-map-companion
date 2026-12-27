@@ -19,6 +19,27 @@ pub fn clean(text: &str, limit: usize) -> String {
     cut.trim_end().to_owned()
 }
 
+/// How cleaned text looks, to compare it with other text: without a difference
+/// in case, and without what `clean` leaves although it may show nothing.
+pub fn look(text: &str) -> String {
+    let shown = |character: &char| {
+        !matches!(
+            character,
+            '\u{34f}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{200c}'
+                | '\u{200d}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}'
+        )
+    };
+    let text: String = text.chars().filter(shown).collect();
+    let words: Vec<_> = text.split_whitespace().collect();
+    words.join(" ").to_lowercase()
+}
+
 /// Characters that change the direction of text or take up no space. The
 /// joiners U+200C and U+200D stay, because scripts and emoji need them.
 fn is_invisible(character: char) -> bool {
@@ -66,6 +87,14 @@ mod tests {
         assert_eq!(clean("\u{200b}\u{feff}\u{7f}", 32), "");
         assert_eq!(clean("👩\u{200d}🚀", 32), "👩\u{200d}🚀");
         assert_eq!(clean("ab cd", 3), "ab");
+    }
+
+    #[test]
+    fn text_that_looks_the_same_is_the_same() {
+        assert_eq!(look("Own\u{200d}er\u{3164}"), "owner");
+        assert_eq!(look("RED \u{2800} Équipe"), "red équipe");
+        assert_eq!(look("\u{200c}\u{fe0f} "), "");
+        assert_ne!(look("Red Team"), look("Redteam"));
     }
 
     #[test]

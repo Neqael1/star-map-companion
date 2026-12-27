@@ -65,10 +65,10 @@ fn user(number: u32) -> Value {
 
 impl Community {
     async fn new() -> Self {
-        Self::called("Test <Org> & \"Friends\"").await
+        Self::with("Test <Org> & \"Friends\"", "on").await
     }
 
-    async fn called(name: &str) -> Self {
+    async fn with(name: &str, portal: &str) -> Self {
         let discord = FakeDiscord::start().await;
         let folder = Folder::new();
         let config = |setting: &str| {
@@ -77,6 +77,7 @@ impl Community {
                 "DISCORD_CLIENT_ID" => CLIENT_ID,
                 "DISCORD_CLIENT_SECRET" => CLIENT_SECRET,
                 "SERVER_NAME" => name,
+                "WEB_PORTAL" => portal,
                 _ => return None,
             };
             Some(value.to_owned())
@@ -121,20 +122,24 @@ impl Community {
         let answer = Answer {
             status: response.status(),
             headers: response.headers().clone(),
-            text: String::from_utf8(
-                to_bytes(response.into_body(), usize::MAX)
-                    .await
-                    .unwrap()
-                    .to_vec(),
+            // Fonts aren't text, but no test looks into them.
+            text: String::from_utf8_lossy(
+                &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
             )
-            .unwrap(),
+            .into_owned(),
         };
         // True of every single answer in these tests.
-        assert_eq!(answer.header("cache-control"), "no-store");
+        let is_file = answer.headers.contains_key("etag");
+        assert_eq!(answer.header("cache-control") == "no-store", !is_file);
         assert_eq!(answer.header("x-content-type-options"), "nosniff");
         assert_eq!(answer.header("referrer-policy"), "no-referrer");
         let policy = answer.header("content-security-policy");
-        assert!(policy.starts_with("default-src 'none'; style-src 'sha256-"));
+        let start = if is_file || answer.headers.contains_key("permissions-policy") {
+            "default-src 'none'; script-src 'self'; "
+        } else {
+            "default-src 'none'; style-src 'sha256-"
+        };
+        assert!(policy.starts_with(start) && policy.contains("frame-ancestors 'none'"));
         assert!(!answer.headers.contains_key("access-control-allow-origin"));
         answer
     }
@@ -243,7 +248,9 @@ async fn the_first_owner_signs_in() {
     let account = &body["account"];
     assert_eq!(account["name"], "player0");
     assert_eq!(account["role"], "owner");
-    assert_eq!(account.as_object().unwrap().len(), 3);
+    assert_eq!(account["rank"], Value::Null);
+    assert_eq!(account["permissions"].as_array().unwrap().len(), 4);
+    assert_eq!(account.as_object().unwrap().len(), 5);
     assert!(!answer.text.contains("90000"), "shows the Discord ID");
     assert_eq!(community.discord.access(), (0, 1));
 
@@ -497,7 +504,8 @@ async fn an_owner_can_let_a_removed_player_back_in() {
     assert!(!list.text.contains("90001"), "shows the Discord ID");
     let blocked = list.json()["blocked"].clone();
     assert_eq!(blocked.as_array().unwrap().len(), 1);
-    assert_eq!(blocked[0].as_object().unwrap().len(), 3);
+    assert_eq!(blocked[0].as_object().unwrap().len(), 4);
+    assert_eq!(blocked[0]["can"], json!(["let_back_in"]));
     assert_eq!(blocked[0]["name"], "player1");
     assert_eq!(blocked[0]["blocked_at"].as_u64().unwrap() % DAY, 0);
 
@@ -531,14 +539,23 @@ async fn members_and_strangers_cannot_do_what_owners_can() {
     let invite_id = invites.json()["invites"][0]["id"].clone();
     let invite = format!("/v1/invites/{}", invite_id.as_str().unwrap());
     let account = format!("/v1/accounts/{owner_id}");
+    let (rank, role) = (format!("{account}/rank"), format!("{account}/role"));
+    let new_rank = json!({ "name": "Mine", "permissions": ["invite"] });
 
     for (method, path, body) in [
         ("GET", "/v1/invites", None),
         ("POST", "/v1/invites", Some(json!({ "uses": 1, "days": 1 }))),
         ("POST", "/v1/invites", Some(json!("nonsense"))),
         ("DELETE", &invite, None),
-        ("GET", "/v1/accounts", None),
         ("DELETE", &account, None),
+        ("PUT", &rank, Some(json!({ "rank": "member" }))),
+        ("PUT", &role, Some(json!({ "role": "member" }))),
+        ("PUT", &role, Some(json!("nonsense"))),
+        ("POST", "/v1/ranks", Some(new_rank.clone())),
+        ("PUT", "/v1/ranks", Some(json!({ "order": ["officer"] }))),
+        ("PUT", "/v1/ranks/member", Some(new_rank)),
+        ("DELETE", "/v1/ranks/officer", None),
+        ("GET", "/v1/log", None),
         ("DELETE", "/v1/accounts/nobody", None),
         ("GET", "/v1/blocked", None),
         ("DELETE", "/v1/blocked/nobody", None),
@@ -552,6 +569,8 @@ async fn members_and_strangers_cannot_do_what_owners_can() {
     }
     for (method, path) in [
         ("GET", "/v1/me"),
+        ("GET", "/v1/accounts"),
+        ("GET", "/v1/ranks"),
         ("DELETE", "/v1/me"),
         ("DELETE", "/v1/session"),
         ("DELETE", "/v1/sessions"),
@@ -587,6 +606,7 @@ async fn the_app_must_speak_a_known_version() {
         "name": "Test <Org> & \"Friends\"",
         "version": env!("CARGO_PKG_VERSION"),
         "api": { "min": 1, "max": 1 },
+        "portal": true,
     });
     assert_eq!(status.json(), expected);
     let health = community.send("GET", "/healthz", &[], None).await;
@@ -692,7 +712,8 @@ async fn owners_manage_invites() {
         .api("POST", "/v1/invites", &owner, Some(body))
         .await;
     let invite = answer.json();
-    assert_eq!(invite.as_object().unwrap().len(), 4);
+    assert_eq!(invite["by"], "player0");
+    assert_eq!(invite.as_object().unwrap().len(), 5);
     assert_eq!(invite["uses_left"], 2);
     let expires_at = invite["expires_at"].as_u64().unwrap();
     assert!((now + 3 * DAY..now + 3 * DAY + 60_000).contains(&expires_at));
@@ -771,7 +792,7 @@ async fn sessions_end_after_ninety_unused_days() {
     let last_seen = async |token: &str| {
         let answer = community.api("GET", "/v1/accounts", token, None).await;
         let account = answer.json()["accounts"][0].clone();
-        assert_eq!(account.as_object().unwrap().len(), 5);
+        assert_eq!(account.as_object().unwrap().len(), 7);
         assert!(account["joined_at"].as_u64().unwrap() <= community.app.now());
         account["last_seen_at"].as_u64().unwrap()
     };
@@ -812,7 +833,7 @@ async fn too_many_requests_are_refused_by_client() {
     let wait: u64 = answer.header("retry-after").parse().unwrap();
     assert!((1..=3).contains(&wait));
     // Everything else has its own limit, also for guessing at tokens.
-    for _ in 0..120 {
+    for _ in 0..OTHER_CLIENT.burst as u32 {
         let answer = community
             .send_from("7.7.7.7", "GET", "/v1/me", &api, None)
             .await;
@@ -831,8 +852,11 @@ async fn too_many_requests_are_refused_by_client() {
     assert_eq!(answer.status, StatusCode::SEE_OTHER);
 
     // Docker's check comes from the container itself, and only that is exempt.
-    for (from, refused) in [("", false), ("7.7.7.7", true)] {
-        for _ in 0..150 {
+    for (from, count, refused) in [
+        ("7.7.7.7", 3, true),
+        ("", OTHER_CLIENT.burst as u32 + 10, false),
+    ] {
+        for _ in 0..count {
             let answer = community.send_from(from, "GET", "/healthz", &[], None);
             assert_eq!(
                 answer.await.status == StatusCode::TOO_MANY_REQUESTS,
@@ -1028,8 +1052,8 @@ async fn sign_in_addresses_are_checked() {
 }
 
 #[tokio::test]
-async fn the_invite_page_is_the_same_for_every_code() {
-    let community = Community::new().await;
+async fn the_invite_page_without_the_portal_is_the_same_for_every_code() {
+    let community = Community::with("Test <Org> & \"Friends\"", "off").await;
     let path = community.owner_link.strip_prefix(PUBLIC_URL).unwrap();
     let page = community.send("GET", path, &[], None).await;
     page.is_page(200);
@@ -1051,7 +1075,8 @@ async fn the_invite_page_is_the_same_for_every_code() {
 async fn other_requests_get_a_plain_error() {
     let community = Community::new().await;
     for (method, path) in [
-        ("GET", "/"),
+        ("POST", "/"),
+        ("GET", "/portal"),
         ("GET", "/v1"),
         ("GET", "/v1/session"),
         ("POST", "/v1/status"),
@@ -1113,3 +1138,8 @@ async fn nothing_secret_is_written_down() {
         assert!(!contains(CLIENT_SECRET));
     }
 }
+
+#[path = "web_portal_tests.rs"]
+mod portal;
+#[path = "web_rank_tests.rs"]
+mod ranks;

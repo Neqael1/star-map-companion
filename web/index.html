@@ -372,6 +372,13 @@
     <div class="dialog-head">
       <h2 id="community-title">Community</h2>
       <button type="button" id="close-community" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      <div id="community-tabs" class="segmented community-tabs" role="group" aria-label="Community sections" hidden>
+        <button type="button" data-section="account" aria-pressed="true">Account</button>
+        <button type="button" data-section="members">Members</button>
+        <button type="button" data-section="invites">Invites</button>
+        <button type="button" data-section="ranks">Ranks</button>
+        <button type="button" data-section="activity">Activity</button>
+      </div>
     </div>
     <div class="dialog-body">
       <p id="community-status" class="connection-state" role="status"></p>
@@ -382,7 +389,7 @@
           <p id="community-host" class="note"></p>
           <div class="telemetry-controls"><button type="submit" id="community-continue" class="button primary" aria-describedby="community-host">Sign in with Discord</button></div>
         </form>
-        <p id="community-privacy" class="note">That community's server stores your Discord name and ID. It gets no email address or password, and nothing from the game is sent.</p>
+        <p id="community-privacy" class="note">That community's server stores your Discord name and ID. It gets no email address or password, and nothing from the game is sent. Other members see your name, rank and when you joined, and the community's activity log keeps what was done for 90 days.</p>
       </div>
       <div class="telemetry-controls">
         <a id="community-open-link" class="button" target="_blank" rel="noopener noreferrer" hidden>Open the sign-in page</a>
@@ -394,7 +401,7 @@
         <dl class="community-account">
           <dt>Name</dt><dd id="community-name"></dd>
           <dt>Community</dt><dd id="community-server"></dd>
-          <dt>Role</dt><dd id="community-role"></dd>
+          <dt id="community-role-label">Role</dt><dd id="community-role"></dd>
         </dl>
         <p id="community-session-note" class="warning" hidden>Your system keyring wouldn't store the sign-in, so it ends when the app closes.</p>
         <div class="telemetry-controls">
@@ -410,8 +417,8 @@
           </div>
         </div>
       </div>
-      <div id="community-owner" class="community-block" hidden>
-        <section class="setting" aria-labelledby="community-invites-title">
+      <div id="community-panels" class="community-block" hidden>
+        <section id="community-invites-section" class="setting" aria-labelledby="community-invites-title">
           <h3 id="community-invites-title">Invites</h3>
           <form id="community-invite-form" class="community-invite-form">
             <label class="field">Uses<input id="community-uses" type="number" min="1" max="50" value="1" required></label>
@@ -420,15 +427,29 @@
           </form>
           <ul id="community-invites" class="community-list" aria-labelledby="community-invites-title"></ul>
         </section>
-        <p id="community-owner-status" class="note" role="status"></p>
-        <section class="setting" aria-labelledby="community-members-title">
+        <section id="community-members-section" class="setting" aria-labelledby="community-members-title">
           <h3 id="community-members-title" tabindex="-1">Members</h3>
+          <label id="community-filter-field" class="field" hidden>Find a member<input id="community-filter" type="search" autocomplete="off" spellcheck="false"></label>
+          <p id="community-filter-count" class="note" role="status"></p>
           <ul id="community-members" class="community-list" aria-labelledby="community-members-title"></ul>
         </section>
         <section id="community-removed-section" class="setting" aria-labelledby="community-removed-title" hidden>
           <h3 id="community-removed-title">Removed players</h3>
           <ul id="community-removed" class="community-list" aria-labelledby="community-removed-title"></ul>
         </section>
+        <section id="community-ranks-section" class="setting" aria-labelledby="community-ranks-title">
+          <h3 id="community-ranks-title" tabindex="-1">Ranks</h3>
+          <p>Owners stand above every rank and may do everything. Ranks are for members, and each rank stands above the ones listed below it.</p>
+          <ol id="community-ranks" class="community-list" aria-labelledby="community-ranks-title"></ol>
+          <div id="community-rank-new"></div>
+          <div class="telemetry-controls"><button type="button" id="community-rank-add" class="button" hidden>Add a rank</button></div>
+        </section>
+        <section id="community-activity-section" class="setting" aria-labelledby="community-activity-title">
+          <h3 id="community-activity-title" tabindex="-1">Activity</h3>
+          <div id="community-log" class="community-log"></div>
+          <div class="telemetry-controls"><button type="button" id="community-log-more" class="button" hidden>Show older</button></div>
+        </section>
+        <p id="community-owner-status" class="community-says" role="status"></p>
       </div>
     </div>
   </dialog>

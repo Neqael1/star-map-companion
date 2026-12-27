@@ -12,7 +12,7 @@ test("every element id is unique", () => {
 });
 
 test("the scripts only look up elements the page has", () => {
-  for (const file of ["app.js", "cargo-scene-panel.js", "cargo-diagram.js", "crate-editor.js", "mobile-share.js", "community.js"]) {
+  for (const file of ["app.js", "cargo-scene-panel.js", "cargo-diagram.js", "crate-editor.js", "mobile-share.js", "community.js", "community-panel.js"]) {
     const wanted = [...read(file).matchAll(/(?:\$|byId|getElementById)\("([^"]+)"\)/g)].map(([, id]) => id);
     assert.deepEqual([...new Set(wanted)].filter((id) => !ids.includes(id)), [], file);
   }
@@ -35,7 +35,7 @@ test("every script the page loads is served by the app", async () => {
   const web = new URL("../web/", import.meta.url);
   const server = readFileSync(new URL("../src/main.rs", import.meta.url), "utf8");
   for (const file of readdirSync(web).filter((name) => name.endsWith(".js"))) {
-    for (const [, path] of readFileSync(new URL(file, web), "utf8").matchAll(/from "\/([\w-]+\.js)"/g)) {
+    for (const [, path] of readFileSync(new URL(file, web), "utf8").matchAll(/from "\.?\/([\w-]+\.js)"/g)) {
       assert.ok(server.includes(`include_str!("../web/${path}")`), path + ", loaded by " + file + ", has a route");
     }
   }

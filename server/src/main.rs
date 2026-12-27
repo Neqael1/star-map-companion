@@ -1,10 +1,12 @@
 //! The community server for Star Map Companion: who belongs to a community,
 //! and which of their devices are signed in.
 
+mod caller;
 mod config;
 mod discord;
 mod limits;
 mod pending;
+mod portal;
 mod problem;
 mod secrets;
 mod serve;
@@ -38,6 +40,7 @@ use tokio::{
 
 use crate::{
     config::{Config, environment},
+    problem::Problem,
     store::{Database, Invite, Lock},
     web::{App, unix_time},
 };
@@ -45,6 +48,8 @@ use crate::{
 const USAGE: &str = "\
 Usage: star-map-server             run the server
        star-map-server owner-invite    make a new invite link for an owner
+       star-map-server owners          list the owners and their IDs
+       star-map-server end-owner <id>  make an owner a plain member
        star-map-server restore         list the backups
        star-map-server restore <name>  go back to a backup
        star-map-server healthcheck     ask the running server if it is well
@@ -58,6 +63,8 @@ fn main() -> ExitCode {
     let result = match arguments[..] {
         [] => run(),
         ["owner-invite"] => owner_invite(),
+        ["owners"] => list_owners(),
+        ["end-owner", id] => end_owner(id),
         ["restore"] => list_backups(),
         ["restore", name] => restore(name),
         ["healthcheck"] => healthcheck(),
@@ -102,6 +109,9 @@ async fn run_until_stopped(config: Config) -> Result<(), String> {
         let invite = database.owner_invite(unix_time()).map_err(unreadable)?;
         println!("This community has no owner yet.");
         print_owner_invite(&config.public_url, &invite);
+    }
+    if !config.portal {
+        database.end_web_sessions().map_err(unreadable)?;
     }
     let data = config.data.clone();
     let app = Arc::new(App::new(config, database));
@@ -152,14 +162,14 @@ async fn upkeep(app: Arc<App>, data: std::path::PathBuf) {
     }
 }
 
-fn unreadable(_: problem::Problem) -> String {
+fn unreadable(_: Problem) -> String {
     "The server can't start, because its database doesn't work.".into()
 }
 
 fn print_owner_invite(public_url: &str, invite: &Invite) {
     println!(
-        "Whoever uses this link in Star Map Companion becomes an owner. It works once, for 7 \
-         days, so keep it to yourself:\n{}",
+        "Whoever opens this link, or pastes it in Star Map Companion, and signs in becomes an \
+         owner. It works once, for 7 days, so keep it to yourself:\n{}",
         web::invite_link(public_url, invite)
     );
 }
@@ -171,6 +181,31 @@ fn owner_invite() -> Result<(), String> {
         .owner_invite(now)
         .map_err(|_| "No invite could be made.")?;
     print_owner_invite(&public_url, &invite);
+    Ok(())
+}
+
+fn list_owners() -> Result<(), String> {
+    let database = Database::open(&config::data(&environment), unix_time())?;
+    let owners = database.owners().map_err(|_| "The owners can't be read.")?;
+    if owners.is_empty() {
+        println!("There is no owner yet.");
+    }
+    for (id, name) in owners {
+        println!("{id}  {name}");
+    }
+    Ok(())
+}
+
+fn end_owner(id: &str) -> Result<(), String> {
+    let now = unix_time();
+    Database::open(&config::data(&environment), now)?
+        .end_owner(id, now)
+        .map_err(|problem| match problem {
+            Problem::NotFound => "There is no owner with this ID.",
+            Problem::NotAllowed(reason) => reason,
+            _ => "Nothing was changed.",
+        })?;
+    println!("They are a plain member now. The other owners can remove them in the app.");
     Ok(())
 }
 

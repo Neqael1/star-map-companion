@@ -1,4 +1,5 @@
-//! Accounts, sessions and invites in one SQLite file, and its backups.
+//! Accounts, sessions and invites in one SQLite file, and its backups. Ranks and
+//! the activity log, in the same file, have modules of their own.
 //!
 //! `DATA_DIR` holds `community.db`, a folder `backups`, and
 //! `removed-accounts.txt`. The last one stays out of the backups on purpose: it
@@ -6,7 +7,12 @@
 //! in place loses them again at the next start. It also notes which removed
 //! players were let back in, so that such a database doesn't block them again.
 
+mod activity;
+mod ranks;
+
 use std::{
+    cmp::Reverse,
+    collections::HashMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -18,16 +24,25 @@ use std::{
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use self::{
+    activity::Event,
+    ranks::{ACCOUNTS, Act, DEFAULT_RANK, RankName, account, check, find, reader},
+};
+pub use self::{
+    activity::Page,
+    ranks::{Permission, Permissions, ShownRank},
+};
 use crate::{
     discord::Player,
     problem::Problem,
     secrets::{self, Hash},
+    text,
 };
 
 /// Never change one that has been released: add another.
-const MIGRATIONS: &[&str] = &[include_str!("schema.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("schema.sql"), include_str!("schema-2.sql")];
 
 const DATABASE: &str = "community.db";
 const REMOVED: &str = "removed-accounts.txt";
@@ -38,13 +53,19 @@ pub const DAY: u64 = 24 * 60 * 60 * 1000;
 const SESSION_DAYS: u64 = 90;
 /// More devices than anyone has. The ones used longest ago are signed out.
 const SESSIONS_EACH: u32 = 20;
+/// The same for browsers.
+const WEB_SESSIONS_EACH: u32 = 5;
+/// How long a browser stays signed in, however much it is used.
+pub const WEB_SESSION_DAYS: u64 = 7;
+/// More than anyone needs at once, or a single member could fill the disk.
+const INVITES_EACH: u32 = 100;
 const OWNER_INVITE_DAYS: u64 = 7;
 
 /// Crockford's base32: no I, L, O or U, which are easily misread.
 const INVITE_DIGITS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const INVITE_LENGTH: usize = 12;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Owner,
@@ -56,14 +77,25 @@ pub struct Account {
     pub id: String,
     pub name: String,
     pub role: Role,
+    /// An owner's isn't told, because it has no effect.
+    pub rank: Option<RankName>,
+    pub permissions: Permissions,
+    /// Only those further down can be acted on.
+    #[serde(skip)]
+    level: u32,
 }
 
+/// An account as another one sees it.
 #[derive(Serialize)]
 pub struct Member {
-    #[serde(flatten)]
-    account: Account,
+    id: String,
+    name: String,
+    role: Role,
+    rank: Option<RankName>,
     joined_at: u64,
-    last_seen_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_seen_at: Option<u64>,
+    can: Vec<Act>,
 }
 
 #[derive(Serialize)]
@@ -71,6 +103,7 @@ pub struct Blocked {
     id: String,
     name: String,
     blocked_at: u64,
+    can: &'static [&'static str],
 }
 
 pub struct Invite {
@@ -78,6 +111,8 @@ pub struct Invite {
     pub code: String,
     pub uses_left: u32,
     pub expires_at: u64,
+    /// The name of who made it, unless the server itself did.
+    pub by: Option<String>,
 }
 
 /// The one connection, shared by all requests. Its work blocks, so it runs on
@@ -173,7 +208,7 @@ impl Database {
     /// database that still has them.
     fn remove_again(&mut self, now: u64) -> Result<(), Box<dyn std::error::Error>> {
         let list = match fs::read_to_string(self.folder.join(REMOVED)) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
             list => list?,
         };
         let change = begin(&mut self.connection)?;
@@ -183,7 +218,8 @@ impl Database {
             let (id, what) = line.split_once(' ').unwrap_or((line, ""));
             match what {
                 "blocked" => {
-                    block(&change, id, now)?;
+                    // The list doesn't say whose decision it was.
+                    block(&change, id, true, now)?;
                 }
                 "unblocked" => {
                     change.execute("DELETE FROM blocked WHERE id = ?1", [id])?;
@@ -192,6 +228,7 @@ impl Database {
             }
             removed += change.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
         }
+        activity::forget_strangers(&change)?;
         change.commit()?;
         if removed > 0 {
             println!("Deleted {removed} account(s) again that an older database still had.");
@@ -234,20 +271,49 @@ impl Database {
         device: &str,
         now: u64,
     ) -> Result<(String, Account), Problem> {
+        let (token, account, _) = self.enter(player, invite, device, None, now)?;
+        Ok((token, account))
+    }
+
+    /// The same in a browser, instead of the session it had. Returns the secret
+    /// for its cookie, and whether this made a new account.
+    pub fn sign_in_on_web(
+        &mut self,
+        player: &Player,
+        invite: Option<&str>,
+        replaces: Option<Hash>,
+        now: u64,
+    ) -> Result<(String, bool), Problem> {
+        let web = Some(replaces);
+        let (secret, _, joined) = self.enter(player, invite, "Web browser", web, now)?;
+        Ok((secret, joined))
+    }
+
+    /// `web` is there for a browser, with the session this one replaces.
+    fn enter(
+        &mut self,
+        player: &Player,
+        invite: Option<&str>,
+        device: &str,
+        web: Option<Option<Hash>>,
+        now: u64,
+    ) -> Result<(String, Account, bool), Problem> {
         let change = begin(&mut self.connection)?;
         let usable = invite
             .and_then(read_invite_code)
             .map(|code| {
-                let query = "SELECT id, role FROM invites WHERE code = ?1 AND expires_at > ?2";
+                let query = "SELECT id, role, created_by FROM invites
+                             WHERE code = ?1 AND expires_at > ?2";
                 change
                     .query_row(query, params![code, now], |row| {
-                        Ok((row.get::<_, String>(0)?, role(row, 1)?))
+                        let maker: Option<String> = row.get(2)?;
+                        Ok((row.get::<_, String>(0)?, role(row, 1)?, maker))
                     })
                     .optional()
             })
             .transpose()?
             .flatten();
-        let for_owner = matches!(usable, Some((_, Role::Owner)));
+        let for_owner = matches!(usable, Some((_, Role::Owner, _)));
 
         let blocked: bool = change.query_row(
             "SELECT EXISTS (SELECT 1 FROM blocked WHERE discord_id = ?1)",
@@ -266,95 +332,125 @@ impl Database {
                 |row| row.get(0),
             )
             .optional()?;
+        if unblocked.is_some() {
+            // Not written down: it would tell that the account made next is of
+            // the player whose ID is wiped here.
+            activity::forget_strangers(&change)?;
+        }
 
         let known = change
             .query_row(
-                "SELECT id, name, role FROM accounts WHERE discord_id = ?1",
+                "SELECT id, role FROM accounts WHERE discord_id = ?1",
                 [&player.id],
-                account,
+                |row| Ok((row.get::<_, String>(0)?, role(row, 1)?)),
             )
             .optional()?;
-        let account = match known {
-            Some(known) => {
+        let joined = known.is_none();
+        let id = match known {
+            Some((id, old_role)) => {
                 let role = match usable {
                     // Also for somebody who is an owner already: they believe
                     // it is used, so nobody else may find it still working.
-                    Some((invite, Role::Owner)) => {
+                    Some((invite, Role::Owner, _)) => {
                         use_up(&change, &invite)?;
                         Role::Owner
                     }
-                    _ => known.role,
+                    _ => old_role,
                 };
+                if role != old_role {
+                    activity::record(&change, now, Event::OwnerMade, None, Some(&id))?;
+                }
                 change.execute(
                     "UPDATE accounts SET name = ?2, role = ?3, last_seen_at = ?4 WHERE id = ?1",
-                    params![known.id, player.name, role_name(role), day(now)],
+                    params![id, player.name, role_name(role), day(now)],
                 )?;
-                Account {
-                    id: known.id,
-                    name: player.name.clone(),
-                    role,
-                }
+                id
             }
             None => {
-                let (invite, role) = match (invite, usable) {
+                let (invite, role, maker) = match (invite, usable) {
                     (None, _) => return Err(Problem::InviteRequired),
                     (_, None) => return Err(Problem::InviteInvalid),
                     (_, Some(usable)) => usable,
                 };
                 use_up(&change, &invite)?;
-                let account = Account {
-                    id: secrets::public_id(),
-                    name: player.name.clone(),
-                    role,
-                };
+                let id = secrets::public_id();
                 change.execute(
-                    "INSERT INTO accounts (id, discord_id, name, role, joined_at, last_seen_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO accounts
+                         (id, discord_id, name, role, joined_at, last_seen_at, rank)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
-                        account.id,
+                        id,
                         player.id,
-                        account.name,
+                        player.name,
                         role_name(role),
                         now,
-                        day(now)
+                        day(now),
+                        DEFAULT_RANK
                     ],
                 )?;
-                account
+                activity::record(&change, now, Event::Joined, maker.as_deref(), Some(&id))?;
+                if role == Role::Owner {
+                    activity::record(&change, now, Event::OwnerMade, None, Some(&id))?;
+                }
+                id
             }
         };
 
         let token = secrets::secret();
+        if let Some(replaced) = web.flatten() {
+            change.execute(
+                "DELETE FROM sessions WHERE token_hash = ?1 AND web_until IS NOT NULL",
+                [replaced],
+            )?;
+        }
+        let (web_until, most) = match web {
+            Some(_) => (Some(now + WEB_SESSION_DAYS * DAY), WEB_SESSIONS_EACH),
+            None => (None, SESSIONS_EACH),
+        };
         change.execute(
             "DELETE FROM sessions WHERE token_hash IN (
-                 SELECT token_hash FROM sessions WHERE account = ?1
-                 ORDER BY last_used_at DESC LIMIT -1 OFFSET ?2)",
-            params![account.id, SESSIONS_EACH - 1],
+                 SELECT token_hash FROM sessions
+                 WHERE account = ?1 AND (web_until IS NOT NULL) = ?2
+                 ORDER BY last_used_at DESC, web_until DESC LIMIT -1 OFFSET ?3)",
+            params![id, web.is_some(), most - 1],
         )?;
         change.execute(
-            "INSERT INTO sessions (token_hash, account, device, last_used_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![secrets::hash(&token), account.id, device, day(now)],
+            "INSERT INTO sessions (token_hash, account, device, last_used_at, web_until)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![secrets::hash(&token), id, device, day(now), web_until],
         )?;
+        let account = reader(&change, &id)?;
         if let Some(id) = unblocked {
             remember(&self.folder, &id, "unblocked")?;
         }
         change.commit()?;
-        Ok((token, account))
+        Ok((token, account, joined))
     }
 
-    /// Whose session this is.
+    /// Whose session this is, if it is one of an app.
     pub fn session(&mut self, token: &Hash, now: u64) -> Result<Account, Problem> {
+        self.find_session(token, false, now)
+    }
+
+    /// Whose session this is, if it is one of a browser.
+    pub fn web_session(&mut self, secret: &Hash, now: u64) -> Result<Account, Problem> {
+        self.find_session(secret, true, now)
+    }
+
+    fn find_session(&mut self, token: &Hash, web: bool, now: u64) -> Result<Account, Problem> {
         let today = day(now);
         let found = self
             .connection
             .query_row(
-                "SELECT id, name, role, last_used_at FROM sessions JOIN accounts ON id = account
-                 WHERE token_hash = ?1 AND last_used_at >= ?2",
-                params![token, oldest_session(now)],
-                |row| Ok((account(row)?, row.get::<_, u64>(3)?)),
+                "SELECT account, last_used_at FROM sessions
+                 WHERE token_hash = ?1 AND last_used_at >= ?2
+                 AND (web_until IS NOT NULL) = ?3 AND coalesce(web_until > ?4, TRUE)",
+                params![token, oldest_session(now), web, now],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
             )
             .optional()?;
-        let (account, last_used) = found.ok_or(Problem::SignedOut)?;
+        let (id, last_used) = found.ok_or(Problem::SignedOut)?;
+        let account = find(&self.connection, &id)?.ok_or(Problem::SignedOut)?;
         if last_used < today {
             let change = begin(&mut self.connection)?;
             change.execute(
@@ -382,123 +478,197 @@ impl Database {
         Ok(())
     }
 
+    /// Sign every browser out, because the page for them was turned off.
+    pub fn end_web_sessions(&mut self) -> Result<(), Problem> {
+        self.connection
+            .execute("DELETE FROM sessions WHERE web_until IS NOT NULL", [])?;
+        Ok(())
+    }
+
     /// Delete a player's own account and all that belongs to it.
-    pub fn delete_own_account(&mut self, account: &Account) -> Result<(), Problem> {
+    pub fn delete_own_account(&mut self, id: &str, now: u64) -> Result<(), Problem> {
         let change = begin(&mut self.connection)?;
+        let account = reader(&change, id)?;
         let accounts: u32 =
             change.query_row("SELECT count(*) FROM accounts", [], |row| row.get(0))?;
         if account.role == Role::Owner && owners(&change)? == 1 && accounts > 1 {
             return Err(Problem::NotAllowed(
                 "You are the only owner, so you can't delete your account while others still have \
-                 one. Remove them first, or have whoever runs the server make another owner.",
+                 one. Make somebody else an owner first.",
             ));
         }
-        delete_account(change, &self.folder, &account.id, "")
+        change.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
+        activity::forget_strangers(&change)?;
+        let rank = account.rank.as_ref();
+        let rank = match rank.filter(|rank| rank.id != DEFAULT_RANK) {
+            _ if account.role == Role::Owner => Some("Owner"),
+            rank => rank.map(|rank| &*rank.name),
+        };
+        activity::record(&change, now, Event::Left { rank }, None, None)?;
+        // Before the commit: an account that can't be listed isn't deleted either.
+        remember(&self.folder, id, "")?;
+        Ok(change.commit()?)
     }
 
     /// Delete somebody's account and keep that Discord user from coming back.
-    pub fn remove_account(&mut self, id: &str, now: u64) -> Result<(), Problem> {
+    pub fn remove_account(&mut self, by: &str, id: &str, now: u64) -> Result<(), Problem> {
         let change = begin(&mut self.connection)?;
-        if !block(&change, id, now)? {
-            return Err(Problem::NotFound);
-        }
-        delete_account(change, &self.folder, id, "blocked")
+        let (by, removed) = check(&change, by, Act::Remove, id)?;
+        activity::record_by(&change, now, Event::Removed, &by, Some(&removed.id))?;
+        block(&change, &removed.id, by.role == Role::Owner, now)?;
+        change.execute("DELETE FROM accounts WHERE id = ?1", [&removed.id])?;
+        // Before the commit, like a deletion.
+        remember(&self.folder, &removed.id, "blocked")?;
+        Ok(change.commit()?)
     }
 
     /// The removed players who are still kept out.
-    pub fn blocked(&self) -> Result<Vec<Blocked>, Problem> {
-        let mut query = self
-            .connection
-            .prepare("SELECT id, name, blocked_at FROM blocked ORDER BY blocked_at, name, id")?;
+    pub fn blocked(&mut self, by: &str) -> Result<Vec<Blocked>, Problem> {
+        let change = self.connection.transaction()?;
+        let by = reader(&change, by)?;
+        by.need(Permission::RemoveMembers)?;
+        let names = names(&change)?;
+        let mut query = change.prepare(
+            "SELECT id, name, blocked_at, by_owner FROM blocked ORDER BY blocked_at, name, id",
+        )?;
         let blocked = query.query_map([], |row| {
+            let (id, name): (String, String) = (row.get(0)?, row.get(1)?);
+            let may = may_let_back_in(&by, row.get(3)?).is_ok();
             Ok(Blocked {
-                id: row.get(0)?,
-                name: row.get(1)?,
+                name: names.get(&id).cloned().unwrap_or(name),
+                id,
                 blocked_at: row.get(2)?,
+                can: if may { &["let_back_in"] } else { &[] },
             })
         })?;
         Ok(blocked.collect::<Result<_, _>>()?)
     }
 
     /// Let a removed player join again. They still need an invite.
-    pub fn unblock(&mut self, id: &str) -> Result<(), Problem> {
+    pub fn unblock(&mut self, by: &str, id: &str, now: u64) -> Result<(), Problem> {
         let change = begin(&mut self.connection)?;
-        if change.execute("DELETE FROM blocked WHERE id = ?1", [id])? == 0 {
-            return Err(Problem::NotFound);
-        }
+        let by = reader(&change, by)?;
+        by.need(Permission::RemoveMembers)?;
+        let query = "SELECT by_owner FROM blocked WHERE id = ?1";
+        let by_owner = change.query_row(query, [id], |row| row.get(0)).optional()?;
+        may_let_back_in(&by, by_owner.ok_or(Problem::NotFound)?)?;
+        activity::record_by(&change, now, Event::LetBackIn, &by, None)?;
+        change.execute("DELETE FROM blocked WHERE id = ?1", [id])?;
+        // Who it was is forgotten with the block.
+        activity::forget_strangers(&change)?;
         // Before the commit, like a removal.
         remember(&self.folder, id, "unblocked")?;
         Ok(change.commit()?)
     }
 
-    pub fn accounts(&self) -> Result<Vec<Member>, Problem> {
-        let mut query = self.connection.prepare(
-            "SELECT id, name, role, joined_at, last_seen_at FROM accounts ORDER BY joined_at, id",
-        )?;
+    /// Everybody, as the account `by` sees them: owners first, then by rank.
+    pub fn accounts(&mut self, by: &str) -> Result<Vec<Member>, Problem> {
+        let change = self.connection.transaction()?;
+        let by = reader(&change, by)?;
+        let owners = owners(&change)?;
+        let sees_last_day = by.need(Permission::RemoveMembers).is_ok();
+        let names = names(&change)?;
+        let mut query = change.prepare(ACCOUNTS)?;
         let accounts = query.query_map([], |row| {
-            Ok(Member {
-                account: account(row)?,
-                joined_at: row.get(3)?,
-                last_seen_at: row.get(4)?,
-            })
+            let last_seen_at: u64 = row.get(8)?;
+            Ok((account(row)?, row.get(7)?, last_seen_at))
         })?;
-        Ok(accounts.collect::<Result<_, _>>()?)
+        let mut accounts: Vec<(Account, u64, u64)> = accounts.collect::<Result<_, _>>()?;
+        accounts.sort_by_cached_key(|(account, ..)| {
+            let name = account.name.to_lowercase();
+            (Reverse(account.level), name, account.id.clone())
+        });
+        let shown = accounts
+            .into_iter()
+            .map(|(account, joined_at, last_seen_at)| Member {
+                can: by.can(&account, owners),
+                name: names.get(&account.id).cloned().unwrap_or(account.name),
+                id: account.id,
+                role: account.role,
+                rank: account.rank,
+                joined_at,
+                last_seen_at: sees_last_day.then_some(last_seen_at),
+            });
+        Ok(shown.collect())
     }
 
-    /// Invites that still work. Those for an owner stay out of the list, so
-    /// that nobody hands out the ownership by mistake.
-    pub fn invites(&self, now: u64) -> Result<Vec<Invite>, Problem> {
-        let mut query = self.connection.prepare(
-            "SELECT id, code, uses_left, expires_at FROM invites
-             WHERE role = 'member' AND expires_at > ?1 ORDER BY expires_at, id",
+    /// Invites that still work: all of them for an owner, else one's own. Those
+    /// for an owner stay out of the list, so that nobody hands out the
+    /// ownership by mistake.
+    pub fn invites(&mut self, by: &str, now: u64) -> Result<Vec<Invite>, Problem> {
+        let change = self.connection.transaction()?;
+        let by = reader(&change, by)?;
+        by.need(Permission::Invite)?;
+        let mut query = change.prepare(
+            "SELECT id, code, uses_left, expires_at, created_by FROM invites
+             WHERE role = 'member' AND expires_at > ?1 AND (?2 OR created_by = ?3)
+             ORDER BY expires_at, id",
         )?;
-        let invites = query.query_map([now], |row| {
+        let names = names(&change)?;
+        let all = by.role == Role::Owner;
+        let invites = query.query_map(params![now, all, by.id], |row| {
             Ok(Invite {
                 id: row.get(0)?,
                 code: row.get(1)?,
                 uses_left: row.get(2)?,
                 expires_at: row.get(3)?,
+                by: row
+                    .get::<_, Option<String>>(4)?
+                    .and_then(|id| names.get(&id).cloned()),
             })
         })?;
         Ok(invites.collect::<Result<_, _>>()?)
     }
 
-    pub fn invite(
-        &mut self,
-        creator: &str,
-        uses: u32,
-        days: u32,
-        now: u64,
-    ) -> Result<Invite, Problem> {
+    pub fn invite(&mut self, by: &str, uses: u32, days: u32, now: u64) -> Result<Invite, Problem> {
+        let change = begin(&mut self.connection)?;
+        let by = reader(&change, by)?;
+        by.need(Permission::Invite)?;
+        let made: u32 = change.query_row(
+            "SELECT count(*) FROM invites WHERE created_by = ?1 AND expires_at > ?2",
+            params![by.id, now],
+            |row| row.get(0),
+        )?;
+        if made >= INVITES_EACH {
+            return Err(Problem::NotAllowed(
+                "You already have 100 invites. Delete some of them first.",
+            ));
+        }
         let expires_at = now + u64::from(days) * DAY;
-        insert_invite(
-            &self.connection,
-            Role::Member,
-            uses,
-            expires_at,
-            Some(creator),
-        )
+        let event = Event::InviteMade { uses, days };
+        activity::record_by(&change, now, event, &by, None)?;
+        let invite = insert_invite(&change, Role::Member, uses, expires_at, Some(&by))?;
+        change.commit()?;
+        Ok(invite)
     }
 
-    pub fn delete_invite(&mut self, id: &str) -> Result<(), Problem> {
-        let deleted = self.connection.execute(
-            "DELETE FROM invites WHERE id = ?1 AND role = 'member'",
-            [id],
+    pub fn delete_invite(&mut self, by: &str, id: &str, now: u64) -> Result<(), Problem> {
+        let change = begin(&mut self.connection)?;
+        let by = reader(&change, by)?;
+        by.need(Permission::Invite)?;
+        let theirs: bool = change.query_row(
+            "SELECT EXISTS (SELECT 1 FROM invites
+             WHERE id = ?1 AND role = 'member' AND (?2 OR created_by = ?3))",
+            params![id, by.role == Role::Owner, by.id],
+            |row| row.get(0),
         )?;
-        if deleted == 0 {
+        if !theirs {
             return Err(Problem::NotFound);
         }
-        Ok(())
+        activity::record_by(&change, now, Event::InviteDeleted, &by, None)?;
+        change.execute("DELETE FROM invites WHERE id = ?1", [id])?;
+        Ok(change.commit()?)
     }
 
-    /// Forget sessions and invites that have run out.
+    /// Forget sessions, invites and what was done, once they have run out.
     pub fn tidy(&mut self, now: u64) -> Result<(), Problem> {
         self.connection.execute(
-            "DELETE FROM sessions WHERE last_used_at < ?1",
-            [oldest_session(now)],
+            "DELETE FROM sessions WHERE last_used_at < ?1 OR web_until <= ?2",
+            [oldest_session(now), now],
         )?;
         self.connection
             .execute("DELETE FROM invites WHERE expires_at <= ?1", [now])?;
+        activity::tidy(&self.connection, now)?;
         // What was deleted can still be read in SQLite's log until it is emptied.
         let empty_log = "PRAGMA wal_checkpoint(TRUNCATE)";
         self.connection.query_row(empty_log, [], |_| Ok(()))?;
@@ -533,6 +703,56 @@ fn day(now: u64) -> u64 {
     now - now % DAY
 }
 
+/// A name without the parts in brackets at its end.
+fn without_tags(mut name: &str) -> &str {
+    while let Some((start, _)) = name
+        .strip_suffix([')', '）'])
+        .and_then(|name| name.rsplit_once(['(', '（']))
+    {
+        name = start.trim_end();
+    }
+    name
+}
+
+/// Officers can take back what officers did, but not what an owner decided.
+fn may_let_back_in(by: &Account, by_owner: bool) -> Result<(), Problem> {
+    if by_owner && by.role != Role::Owner {
+        return Err(Problem::NotAllowed(
+            "An owner removed this player, so only an owner can let them back in.",
+        ));
+    }
+    Ok(())
+}
+
+/// The names of members and removed players by ID, as others see them. Players
+/// choose their own, so those that look the same get a part of the ID as well.
+/// Otherwise somebody could do things in another's name. A name that already
+/// ends like that always gets the real one too.
+fn names(connection: &Connection) -> rusqlite::Result<HashMap<String, String>> {
+    let mut query = connection
+        .prepare("SELECT id, name FROM accounts UNION ALL SELECT id, name FROM blocked")?;
+    let rows = query.query_map([], |row| row.try_into())?;
+    let rows: Vec<(String, String)> = rows.collect::<Result<_, _>>()?;
+    let mut alike: HashMap<String, u32> = HashMap::new();
+    for (_, name) in &rows {
+        *alike
+            .entry(without_tags(&text::look(name)).into())
+            .or_default() += 1;
+    }
+    let shown = rows.into_iter().map(|(id, name)| {
+        let look = text::look(&name);
+        let plain = without_tags(&look);
+        let name = if plain != look || alike[plain] > 1 {
+            let part: String = id.chars().take(5).collect();
+            format!("{name} ({part})")
+        } else {
+            name
+        };
+        (id, name)
+    });
+    Ok(shown.collect())
+}
+
 /// The last day of use that still counts.
 fn oldest_session(now: u64) -> u64 {
     day(now).saturating_sub(SESSION_DAYS * DAY)
@@ -550,37 +770,19 @@ fn role(row: &Row, column: usize) -> rusqlite::Result<Role> {
     Ok(if owner { Role::Owner } else { Role::Member })
 }
 
-/// Reads the columns `id, name, role`.
-fn account(row: &Row) -> rusqlite::Result<Account> {
-    Ok(Account {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        role: role(row, 2)?,
-    })
-}
-
 fn owners(connection: &Connection) -> rusqlite::Result<u32> {
     let query = "SELECT count(*) FROM accounts WHERE role = 'owner'";
     connection.query_row(query, [], |row| row.get(0))
 }
 
-/// Returns false if there is no such account.
-fn block(change: &Transaction, id: &str, now: u64) -> rusqlite::Result<bool> {
-    let blocked = change.execute(
-        "INSERT OR REPLACE INTO blocked (discord_id, id, name, blocked_at)
-         SELECT discord_id, id, name, ?2 FROM accounts WHERE id = ?1",
-        params![id, day(now)],
+/// Keep the player with this account out, if there is one.
+fn block(change: &Transaction, id: &str, by_owner: bool, now: u64) -> rusqlite::Result<()> {
+    change.execute(
+        "INSERT OR REPLACE INTO blocked (discord_id, id, name, blocked_at, by_owner)
+         SELECT discord_id, id, name, ?2, ?3 FROM accounts WHERE id = ?1",
+        params![id, day(now), by_owner],
     )?;
-    Ok(blocked > 0)
-}
-
-/// Its sessions and invites go with it. `what` is `blocked` for a removed
-/// player, else empty.
-fn delete_account(change: Transaction, folder: &Path, id: &str, what: &str) -> Result<(), Problem> {
-    change.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
-    // Before the commit: an account that can't be listed isn't deleted either.
-    remember(folder, id, what)?;
-    Ok(change.commit()?)
+    Ok(())
 }
 
 /// Add a line to the list that a restored database is brought up to date from.
@@ -606,7 +808,7 @@ fn insert_invite(
     role: Role,
     uses: u32,
     expires_at: u64,
-    creator: Option<&str>,
+    creator: Option<&Account>,
 ) -> Result<Invite, Problem> {
     let invite = Invite {
         id: secrets::public_id(),
@@ -616,6 +818,7 @@ fn insert_invite(
             .collect(),
         uses_left: uses,
         expires_at,
+        by: creator.map(|creator| creator.name.clone()),
     };
     connection.execute(
         "INSERT INTO invites (id, code, role, uses_left, expires_at, created_by)
@@ -626,7 +829,7 @@ fn insert_invite(
             role_name(role),
             invite.uses_left,
             invite.expires_at,
-            creator
+            creator.map(|creator| &creator.id)
         ],
     )?;
     Ok(invite)
@@ -709,6 +912,16 @@ impl Lock {
 
 type Failure = Box<dyn std::error::Error>;
 
+/// Take out of a copy what would let somebody in who gets hold of it. Restoring
+/// it leaves these out anyway.
+fn forget_secrets(copy: &Path) -> Result<(), Failure> {
+    let connection = Connection::open(copy)?;
+    connection.pragma_update(None, "secure_delete", true)?;
+    connection.pragma_update(None, "journal_mode", "memory")?;
+    connection.execute_batch("DELETE FROM sessions; DELETE FROM invites;")?;
+    connection.close().map_err(|(_, error)| error.into())
+}
+
 /// Copy the database in `folder` into its backups, whether or not it is in use.
 /// Returns the new file's name.
 fn back_up(folder: &Path, now: u64, reason: &str) -> Result<String, Failure> {
@@ -738,7 +951,8 @@ fn back_up(folder: &Path, now: u64, reason: &str) -> Result<String, Failure> {
         .ok_or("the path of the data folder isn't plain text")
         .map_err(Failure::from)
         .and_then(|path| Ok(connection.execute("VACUUM INTO ?1", [path])?))
-        .and_then(|_| Ok(File::open(&unfinished)?.sync_all()?))
+        .and_then(|_| forget_secrets(&unfinished))
+        .and_then(|()| Ok(File::open(&unfinished)?.sync_all()?))
         .and_then(|()| Ok(fs::rename(&unfinished, backups.join(&name))?));
     if let Err(error) = copied {
         let _ = fs::remove_file(&unfinished);

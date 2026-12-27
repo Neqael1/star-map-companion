@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const source = readFileSync(new URL("../web/community.js", import.meta.url), "utf8");
-const { describe, hostOf, isSignInUrl, inviteSummary, memberSummary, removedSummary } = await import("data:text/javascript," + encodeURIComponent(source));
+const read = (file) => readFileSync(new URL("../web/" + file, import.meta.url), "utf8");
+const panel = read("community-panel.js");
+const source = read("community.js") + panel;
+const module = (text) => "data:text/javascript," + encodeURIComponent(text);
+const { describe, hostOf, isSignInUrl, inviteSummary, memberSummary, removedSummary, rankSummary, permissionNames, movedOrder, logParts, logSentence, logDays, sectionsFor, may, PERMISSIONS } = await import(module(read("community.js").replaceAll('"./community-panel.js"', JSON.stringify(module(panel)))));
 
 const server = { name: "Hauliers", host: "club.example.org" };
 const account = { id: "a1", name: "Ada", role: "member" };
@@ -82,4 +85,86 @@ test("a removed player is listed with the day, and the owner is told what lettin
 test("names from the server are never read as markup, and the token never reaches the page", () => {
   assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
   assert.doesNotMatch(source, /token|localStorage|toast/i);
+});
+
+const ranked = (permissions, extra) => ({ ...account, rank: "Officer", permissions, ...extra });
+
+test("the sections follow what the reader may do", () => {
+  assert.deepEqual(sectionsFor(ranked([])), ["account", "members", "ranks"]);
+  assert.deepEqual(sectionsFor(ranked(["invite"])), ["account", "members", "invites", "ranks"]);
+  assert.deepEqual(sectionsFor(ranked(["view_log"])), ["account", "members", "ranks", "activity"]);
+  assert.deepEqual(sectionsFor(ranked(["remove_members", "assign_ranks"])), ["account", "members", "ranks"]);
+  const all = ["account", "members", "invites", "ranks", "activity"];
+  assert.deepEqual(sectionsFor(ranked([], { role: "owner", rank: null })), all);
+  assert.equal(may(ranked([]), "remove_members"), false);
+  const view = describe(status("signed_in", { account: ranked(["invite"]) }));
+  assert.deepEqual([view.account.role, view.owner, view.sections.includes("invites")], ["Officer", false, true]);
+  for (const state of ["unreachable", "signed_out", "update_required"]) assert.deepEqual(describe(status(state, { account: ranked(["invite"]) })).sections, [], state);
+});
+
+test("a server without ranks has no sections: the owner sees what 0.7.0 showed, a member only the account", () => {
+  for (const permissions of [null, undefined]) {
+    const owner = describe(status("signed_in", { account: { ...account, role: "owner", rank: null, permissions } }));
+    assert.deepEqual([owner.sections, owner.owner, owner.account.role], [[], true, "Owner"]);
+    const member = describe(status("signed_in", { account: { ...account, rank: null, permissions } }));
+    assert.deepEqual([member.sections, member.owner, member.account.role], [[], false, "Member"]);
+  }
+});
+
+test("members, invites and ranks are summed up with their rank", () => {
+  assert.match(memberSummary({ role: "member", rank: { id: "officer", name: "Officer" }, joined_at: 1e12 }, false), /^Officer · joined [^·]*$/);
+  assert.match(inviteSummary({ uses_left: 2, expires_at: 1e12, by: "Bo" }), / · made by Bo$/);
+  assert.equal(rankSummary({ members: 0, default: false }), "No members");
+  assert.equal(rankSummary({ members: 1, default: true }), "1 member · New players get this rank");
+  assert.equal(permissionNames({ permissions: [] }), "No extra permissions");
+  assert.equal(permissionNames({ permissions: ["view_log", "invite", "unheard_of"] }), "May: invite people, read activity");
+  assert.deepEqual(PERMISSIONS.map(([key]) => key), ["invite", "remove_members", "assign_ranks", "view_log"]);
+});
+
+test("a rank moves one step, and never past the default", () => {
+  const ranks = [{ id: "a" }, { id: "b" }, { id: "member", default: true }];
+  assert.deepEqual(movedOrder(ranks, "b", -1), ["b", "a"]);
+  assert.deepEqual(movedOrder(ranks, "a", 1), ["b", "a"]);
+  for (const [id, step] of [["a", -1], ["b", 1], ["member", -1], ["gone", 1]]) assert.equal(movedOrder(ranks, id, step), null, id);
+});
+
+test("the activity log reads as sentences, also about players who have left", () => {
+  const say = (kind, actor, subject, detail) => logSentence({ kind, actor, subject, detail });
+  assert.equal(say("rank_given", "Andy", "Bo", { from: "Member", to: "Officer" }), "Andy gave Bo the rank Officer (was Member).");
+  assert.equal(say("removed", "Andy", null), "Andy removed a player.");
+  assert.equal(say("removed", null, null), "A former member removed a player.");
+  assert.equal(say("let_back_in", "Andy", null), "Andy let a removed player back in.");
+  assert.equal(say("joined", "Andy", "Bo"), "Bo joined with an invite from Andy.");
+  assert.equal(say("joined", null, null), "A former member joined.");
+  assert.equal(say("left", null, null), "Someone left the community.");
+  assert.equal(say("left", null, null, { rank: "Officer" }), "Someone with the rank Officer left the community.");
+  assert.equal(say("left", null, null, { rank: "Owner" }), "An owner left the community.");
+  // A name can't pass for a part of the sentence.
+  assert.deepEqual(logParts({ kind: "removed", actor: "Ada removed Bob. Bo", subject: "Cy" }), [{ name: "Ada removed Bob. Bo" }, " removed ", { name: "Cy" }, "."]);
+  assert.equal(say("invite_made", "Andy", null, { uses: 1, days: 7 }), "Andy made an invite for 1 use, valid for 7 days.");
+  assert.equal(say("rank_changed", "Andy", null, { name: "Chief", was: "Officer" }), "Andy renamed the rank Officer to Chief.");
+  assert.equal(say("rank_changed", "Andy", null, { name: "Chief" }), "Andy changed the rank Chief.");
+  assert.equal(say("owner_made", null, "Bo"), "Bo became an owner.");
+  assert.equal(say("owner_made", "Andy", "Bo"), "Andy made Bo an owner.");
+  assert.equal(say("owner_stepped_down", "Andy", null), "Andy stepped down as owner.");
+  for (const kind of ["invite_deleted", "rank_made", "rank_deleted", "ranks_ordered"]) assert.match(say(kind, "Andy", null, { name: "Chief" }), /^Andy .+\.$/, kind);
+  assert.match(say("something_new", "Andy", "Bo"), /can't describe/);
+});
+
+test("the log is grouped under the day", () => {
+  const now = new Date(2026, 11, 28, 12).getTime();
+  const at = (day, hour) => new Date(2026, 11, day, hour).getTime();
+  const days = logDays([{ id: 4, at: at(28, 9) }, { id: 3, at: at(28, 1) }, { id: 2, at: at(27, 23) }, { id: 1, at: at(20, 8) }], now);
+  assert.deepEqual(days.map((day) => [day.heading, day.entries.map((entry) => entry.id)]).slice(0, 2), [["Today", [4, 3]], ["Yesterday", [2]]]);
+  assert.equal(days[2].heading, new Date(2026, 11, 20).toLocaleDateString(undefined, { dateStyle: "long" }));
+});
+
+test("what can be done to somebody comes from the server, and the risky things ask first", () => {
+  assert.match(source, /member\.can \?\?/);
+  assert.match(source, /rank\.assignable/);
+  for (const words of [/Make " \+ member\.name \+ " an owner\? /, /Step down as owner\? /, /Delete the rank " \+ rank\.name \+ "\? /]) assert.match(source, words);
+  const page = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+  for (const name of ["account", "members", "invites", "ranks", "activity"]) assert.match(page, new RegExp('data-section="' + name + '"'));
+  assert.match(page, /see your name, rank and when you joined/);
+  assert.match(page, /activity log keeps what was done for 90 days/);
 });

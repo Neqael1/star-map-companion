@@ -6,6 +6,7 @@ import { cargoForStop, cargoLots } from "/mission-cargo.js";
 import { buildLoadingPlan, loadingForAction, loadingLayoutForAction } from "/loading-plan.js";
 import { createCrateEditor, describeBoxes } from "/crate-editor.js";
 import { createCargoDiagram } from "/cargo-diagram.js";
+import { createCargoScenePanel } from "/cargo-scene-panel.js";
 import { resolveGameLocation } from "/game-location.js";
 import { createLocationPicker } from "/location-picker.js";
 import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
@@ -308,6 +309,11 @@ const cargoDiagram = createCargoDiagram({
   onClose() { diagramRequest = null; },
 });
 
+const cargoScene = createCargoScenePanel({
+  missionName: (index) => state.missions[index]?.title ?? "",
+  locationName: name,
+});
+
 function onboardLayout(loading) {
   const target = [];
   const unpositioned = new Map();
@@ -396,10 +402,12 @@ const editBoxes = createCrateEditor({
 
 function renderLoading(visits) {
   const ship = ships.get(state.ship);
+  const sceneLocation = { locationId: gameLocationId, followGame: state.followGame };
   const status = $("loading-status");
   const bays = $("loading-bays");
   const warnings = $("loading-warnings");
   if (!ship || !state.plan) {
+    cargoScene.update(ship, null, visits, sceneLocation);
     status.textContent = ship ? "Waiting for the flight plan." : "";
     bays.replaceChildren();
     warnings.replaceChildren();
@@ -415,6 +423,7 @@ function renderLoading(visits) {
   }));
   const loading = buildLoadingPlan(ship, lots, visits, previous);
   loadPreview = { ship: ship.id, lots, loading };
+  cargoScene.update(ship, loading, visits, sceneLocation, lots);
   const placements = Object.fromEntries(aboard.flatMap(({ id }) => {
     const spaces = loading.assignments.get(id);
     return spaces ? [[id, spaces]] : [];

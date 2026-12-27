@@ -27,29 +27,78 @@
   </nav>
 
   <main class="dashboard">
-    <section class="panel chart" aria-labelledby="chart-title">
-      <div class="panel-header chart-header">
-        <h2 id="chart-title">Starmap</h2>
-        <div class="views" role="group" aria-label="Map view">
-          <button type="button" data-view="all" aria-pressed="true">Overview</button>
-          <button type="button" data-view="Stanton" aria-pressed="false">Stanton</button>
-          <button type="button" data-view="Pyro" aria-pressed="false">Pyro</button>
-          <button type="button" data-view="Nyx" aria-pressed="false">Nyx</button>
+    <div class="dashboard-left">
+      <section class="panel chart" aria-labelledby="chart-title">
+        <div class="panel-header chart-header">
+          <h2 id="chart-title">Starmap</h2>
+          <div class="views" role="group" aria-label="Map view">
+            <button type="button" data-view="all" aria-pressed="true">Overview</button>
+            <button type="button" data-view="Stanton" aria-pressed="false">Stanton</button>
+            <button type="button" data-view="Pyro" aria-pressed="false">Pyro</button>
+            <button type="button" data-view="Nyx" aria-pressed="false">Nyx</button>
+          </div>
         </div>
-      </div>
-      <div class="map-frame">
-        <canvas id="map" aria-label="Schematic star map. All destinations are also available in the mission and starting location menus."></canvas>
-        <div class="map-controls" role="group" aria-label="Map zoom">
-          <button type="button" id="zoom-out" class="button" title="Zoom out" aria-label="Zoom out">−</button>
-          <button type="button" id="zoom-in" class="button" title="Zoom in" aria-label="Zoom in">+</button>
-          <button type="button" id="fit-map" class="button" title="Fit map">Fit</button>
+        <div class="map-frame">
+          <canvas id="map" aria-label="Schematic star map. All destinations are also available in the mission and starting location menus."></canvas>
+          <div class="map-controls" role="group" aria-label="Map zoom">
+            <button type="button" id="zoom-out" class="button" title="Zoom out" aria-label="Zoom out">−</button>
+            <button type="button" id="zoom-in" class="button" title="Zoom in" aria-label="Zoom in">+</button>
+            <button type="button" id="fit-map" class="button" title="Fit map">Fit</button>
+          </div>
         </div>
-      </div>
-      <div class="chart-footer">
-        <div class="legend"><span><i class="route-key"></i>Cargo route</span><span><i class="jump-key"></i>Jump gate</span><span>Schematic · not to scale</span></div>
-        <div class="selection" id="selection" hidden><span id="selected-name"></span><button type="button" id="use-selected" class="button">Set as start</button></div>
-      </div>
-    </section>
+        <div class="chart-footer">
+          <div class="legend"><span><i class="route-key"></i>Cargo route</span><span><i class="jump-key"></i>Jump gate</span><span>Schematic · not to scale</span></div>
+          <div class="selection" id="selection" hidden><span id="selected-name"></span><button type="button" id="use-selected" class="button">Set as start</button></div>
+        </div>
+      </section>
+
+      <section class="panel loading-panel" id="cargo-loading" aria-labelledby="loading-title">
+        <div class="panel-header">
+          <h2 id="loading-title">Cargo loading</h2>
+          <label class="field ship-field" for="cargo-ship">Ship
+            <select id="cargo-ship"><option value="">Choose a ship</option></select>
+          </label>
+        </div>
+        <div class="loading-content">
+          <div id="cargo-scene-panel" class="cargo-scene-panel" hidden>
+            <div class="cargo-scene-status">
+              <h3 id="cargo-scene-stop" aria-live="polite">Cargo aboard</h3>
+              <p id="cargo-scene-action"></p>
+            </div>
+            <div id="cargo-scene-stages" class="cargo-scene-stages" role="group" aria-label="Cargo actions at this stop" hidden></div>
+            <div class="cargo-scene-filters">
+              <label class="field">Bay<select id="cargo-scene-bay"></select></label>
+              <label class="field" id="cargo-scene-level-field" hidden>Stack level<select id="cargo-scene-level"></select></label>
+              <label class="cargo-scene-label-toggle"><input type="checkbox" id="cargo-scene-show-labels" checked> Show box labels</label>
+            </div>
+            <div class="cargo-scene-viewport">
+              <canvas id="cargo-scene" tabindex="0" role="img" aria-label="Interactive 3D ship and cargo diagram" aria-describedby="cargo-scene-help">
+                <p>The cargo assignments are listed below.</p>
+              </canvas>
+              <div class="cargo-scene-controls" role="group" aria-label="3D camera controls">
+                <button type="button" id="cargo-scene-left" class="button" title="Rotate left" aria-label="Rotate ship left">↶</button>
+                <button type="button" id="cargo-scene-right" class="button" title="Rotate right" aria-label="Rotate ship right">↷</button>
+                <button type="button" id="cargo-scene-pan" class="button" aria-pressed="false" title="Pan by dragging">Pan</button>
+                <button type="button" id="cargo-scene-zoom-out" class="button" title="Zoom out" aria-label="Zoom the ship out">−</button>
+                <button type="button" id="cargo-scene-zoom-in" class="button" title="Zoom in" aria-label="Zoom the ship in">+</button>
+                <button type="button" id="cargo-scene-reset" class="button" title="Reset the 3D camera">Reset</button>
+              </div>
+            </div>
+            <ul id="cargo-scene-resources" class="cargo-scene-resources" aria-label="Select cargo by resource" hidden></ul>
+            <div class="cargo-scene-legend" aria-label="Cargo status by outline">
+              <span data-kind="load">Load</span><span data-kind="unload">Unload</span><span data-kind="aboard">Aboard</span>
+              <span data-kind="planned" id="cargo-scene-planned-legend" hidden>Earlier planned load</span>
+            </div>
+            <p id="cargo-scene-help" class="cargo-scene-help">Choose a bay or stack level for a closer look. Select a crate or resource to highlight it. Drag to rotate, or choose Pan and drag to move. Two fingers pan and pinch to zoom.</p>
+            <p id="cargo-scene-detail" class="cargo-scene-detail" role="status"></p>
+            <ul id="cargo-scene-notes" class="cargo-scene-notes" aria-label="Cargo details without grid positions"></ul>
+          </div>
+          <p id="loading-status" class="message" role="status">Choose your ship to plan cargo bay assignments.</p>
+          <div id="loading-bays" class="loading-bays"></div>
+          <ul id="loading-warnings" class="loading-warnings" aria-label="Cargo loading notes"></ul>
+        </div>
+      </section>
+    </div>
 
     <aside class="panel itinerary" id="flight-plan" aria-labelledby="route-title">
       <div class="panel-header route-header">
@@ -78,20 +127,6 @@
         <ol id="stops" class="stops"></ol>
       </div>
     </aside>
-
-    <section class="panel loading-panel" id="cargo-loading" aria-labelledby="loading-title">
-      <div class="panel-header">
-        <h2 id="loading-title">Cargo loading</h2>
-        <label class="field ship-field" for="cargo-ship">Ship
-          <select id="cargo-ship"><option value="">Choose a ship</option></select>
-        </label>
-      </div>
-      <div class="loading-content">
-        <p id="loading-status" class="message" role="status">Choose your ship to plan cargo bay assignments.</p>
-        <div id="loading-bays" class="loading-bays"></div>
-        <ul id="loading-warnings" class="loading-warnings" aria-label="Cargo loading notes"></ul>
-      </div>
-    </section>
 
     <section class="panel queue" id="mission-queue" aria-labelledby="missions-title">
       <div class="panel-header">

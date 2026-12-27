@@ -715,6 +715,33 @@ fn common_routes() -> Router<Arc<Catalog>> {
             }),
         )
         .route(
+            "/cargo-scene-panel.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/cargo-scene-panel.js"),
+                )
+            }),
+        )
+        .route(
+            "/cargo-scene-state.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/cargo-scene-state.js"),
+                )
+            }),
+        )
+        .route(
+            "/cargo-scene-view.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/cargo-scene-view.js"),
+                )
+            }),
+        )
+        .route(
             "/map.js",
             get(|| async {
                 (

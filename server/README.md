@@ -119,6 +119,13 @@ http:
           - url: http://192.168.1.10:30480
 ```
 
+**Pangolin** sends them too. Add an HTTPS resource with the target `http`, your
+machine's address and port `30480`. Then turn off **Use Platform SSO** under the
+resource's **Authentication**: a proxy that shows its own sign-in page first locks
+the app out. Players still need an invite and a Discord sign-in. If its connector
+(Newt) runs in Docker on the same machine, see the note on that
+[below](#which-proxy-to-trust).
+
 Only the proxy should reach port 30480. Don't forward it in your router, and keep
 the machine's own address in front of it in the `ports:` line: with only
 `30480:8080`, Docker opens the port on every network the machine is in.

@@ -27,6 +27,7 @@ use crate::{
     config::Config,
     discord::Player,
     limits::{Crowding, Limiter, Rate, Shared, client_key},
+    live,
     pending::{Attempt, FIRST_USE, Goal, Kept, PATIENCE, Pending, Ticket},
     portal,
     problem::Problem,
@@ -141,7 +142,7 @@ impl App {
     }
 
     /// Do `work` for the account the request is signed in to.
-    async fn signed_in<T: Send + 'static>(
+    pub async fn signed_in<T: Send + 'static>(
         &self,
         caller: Caller,
         work: impl FnOnce(&mut Database, Account, Hash) -> Result<T, Problem> + Send + 'static,
@@ -166,7 +167,7 @@ impl App {
 
     /// Check who asks before waiting for the rest of a request. What they ask
     /// for checks it again, because it may have changed by then.
-    async fn may_ask(
+    pub async fn may_ask(
         &self,
         caller: Caller,
         check: impl FnOnce(&Account) -> Result<(), Problem> + Send + 'static,
@@ -199,6 +200,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/log", get(activity))
         .route("/v1/blocked", get(blocked))
         .route("/v1/blocked/{id}", delete(unblock))
+        .merge(live::routes())
         .route_layer(middleware::from_fn(check_version));
     let pages = if app.config.portal {
         let sign_in = Router::new()
@@ -272,7 +274,8 @@ async fn guard(
         Ok(None)
     } else {
         limiter.check(client, Instant::now()).and_then(|()| {
-            // Kept until the answer is there.
+            // Kept until the answer is there. The live connection has limits
+            // of its own, because many players can share one address.
             app.crowding.enter(client).map(Some).ok_or(1)
         })
     };
@@ -632,7 +635,7 @@ struct Session {
 
 /// Read what the app sent. Check first whatever can be checked without it:
 /// until it is all there, the request takes up a connection.
-async fn body<T: DeserializeOwned>(request: Request) -> Result<T, Problem> {
+pub async fn body<T: DeserializeOwned>(request: Request) -> Result<T, Problem> {
     let Json(body) = timeout(BODY_TIME, Json::from_request(request, &()))
         .await
         .map_err(|_| Problem::BadRequest("The rest of this request didn't arrive in time."))?
@@ -723,7 +726,7 @@ async fn delete_me(State(app): State<Arc<App>>, caller: Caller) -> Result<Respon
 // same turn as it does what they ask.
 
 /// The ID in an address. One that can't be read belongs to nothing.
-struct Id(String);
+pub struct Id(pub String);
 
 impl<S: Send + Sync> FromRequestParts<S> for Id {
     type Rejection = Problem;

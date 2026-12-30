@@ -1139,6 +1139,8 @@ async fn nothing_secret_is_written_down() {
     }
 }
 
+#[path = "web_live_tests.rs"]
+mod live;
 #[path = "web_portal_tests.rs"]
 mod portal;
 #[path = "web_rank_tests.rs"]

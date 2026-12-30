@@ -8,6 +8,7 @@
 //! players were let back in, so that such a database doesn't block them again.
 
 mod activity;
+mod presence;
 mod ranks;
 
 use std::{
@@ -36,13 +37,18 @@ pub use self::{
 };
 use crate::{
     discord::Player,
+    live::Live,
     problem::Problem,
     secrets::{self, Hash},
     text,
 };
 
 /// Never change one that has been released: add another.
-const MIGRATIONS: &[&str] = &[include_str!("schema.sql"), include_str!("schema-2.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema.sql"),
+    include_str!("schema-2.sql"),
+    include_str!("schema-4.sql"),
+];
 
 const DATABASE: &str = "community.db";
 const REMOVED: &str = "removed-accounts.txt";
@@ -118,11 +124,23 @@ pub struct Invite {
 /// The one connection, shared by all requests. Its work blocks, so it runs on
 /// threads of its own.
 #[derive(Clone)]
-pub struct Store(Arc<Mutex<Database>>);
+pub struct Store {
+    database: Arc<Mutex<Database>>,
+    live: Arc<Live>,
+}
 
 impl Store {
     pub fn new(database: Database) -> Self {
-        Self(Arc::new(Mutex::new(database)))
+        Self {
+            database: Arc::new(Mutex::new(database)),
+            live: Arc::default(),
+        }
+    }
+
+    /// Who is online. It hears of every change to the database before anything
+    /// else can happen there, so nobody stays online whose session has ended.
+    pub fn live(&self) -> &Arc<Live> {
+        &self.live
     }
 
     /// Nothing else touches the database while `work` runs. Once started it is
@@ -131,9 +149,15 @@ impl Store {
         &self,
         work: impl FnOnce(&mut Database) -> Result<T, Problem> + Send + 'static,
     ) -> Result<T, Problem> {
-        let database = self.0.clone();
+        let Self { database, live } = self.clone();
         tokio::task::spawn_blocking(move || {
-            work(&mut database.lock().unwrap_or_else(PoisonError::into_inner))
+            let mut database = database.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = database.connection.total_changes();
+            let result = work(&mut database);
+            if database.connection.total_changes() != before {
+                live.follow_changes(&database);
+            }
+            result
         })
         .await
         .unwrap_or(Err(Problem::Unavailable))
@@ -812,10 +836,7 @@ fn insert_invite(
 ) -> Result<Invite, Problem> {
     let invite = Invite {
         id: secrets::public_id(),
-        code: secrets::random::<INVITE_LENGTH>()
-            .map(|byte| char::from(INVITE_DIGITS[usize::from(byte % 32)]))
-            .iter()
-            .collect(),
+        code: new_code::<INVITE_LENGTH>(),
         uses_left: uses,
         expires_at,
         by: creator.map(|creator| creator.name.clone()),
@@ -852,22 +873,29 @@ fn use_up(change: &Transaction, invite: &str) -> rusqlite::Result<()> {
 /// The code from an invite as typed or pasted: in lower case, with dashes, with
 /// letters that look like digits, or as the whole link.
 fn read_invite_code(text: &str) -> Option<String> {
+    read_code(text.trim().rsplit('/').next()?, INVITE_LENGTH)
+}
+
+pub fn read_code(text: &str, length: usize) -> Option<String> {
     let code: String = text
-        .trim()
-        .rsplit('/')
-        .next()?
         .chars()
         .filter(|character| *character != '-')
-        .take(INVITE_LENGTH + 1)
+        .take(length + 1)
         .map(|character| match character.to_ascii_uppercase() {
             'O' => '0',
             'I' | 'L' => '1',
             other => other,
         })
         .collect();
-    let valid =
-        code.len() == INVITE_LENGTH && code.bytes().all(|byte| INVITE_DIGITS.contains(&byte));
+    let valid = code.len() == length && code.bytes().all(|byte| INVITE_DIGITS.contains(&byte));
     valid.then_some(code)
+}
+
+pub fn new_code<const LENGTH: usize>() -> String {
+    secrets::random::<LENGTH>()
+        .map(|byte| char::from(INVITE_DIGITS[usize::from(byte % 32)]))
+        .iter()
+        .collect()
 }
 
 /// Make sure a file exists that only this user can read.

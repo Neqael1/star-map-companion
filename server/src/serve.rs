@@ -1,7 +1,7 @@
 //! Takes connections from the reverse proxy, with limits on how many and how
 //! long, and lets the running requests finish when the server stops.
 
-use std::{future::Future, net::IpAddr, pin::pin, sync::Arc, time::Duration};
+use std::{convert::Infallible, future::Future, net::IpAddr, pin::pin, sync::Arc, time::Duration};
 
 use axum::{Extension, Router};
 use hyper::server::conn::http1;
@@ -12,7 +12,7 @@ use hyper_util::{
 use tokio::{
     net::TcpListener,
     select,
-    sync::Semaphore,
+    sync::{Semaphore, mpsc, oneshot},
     time::{sleep, timeout},
 };
 
@@ -22,10 +22,25 @@ const HEADER_SIZE: usize = 16 * 1024;
 /// For one request from the first byte to the last, whatever it does.
 const CONNECTION_TIME: Duration = Duration::from_secs(40);
 const STOP_TIME: Duration = Duration::from_secs(4);
+/// For the last bytes of an answer that was allowed to take longer.
+const CLOSE_TIME: Duration = Duration::from_secs(5);
 
 /// Who opened the connection: normally the reverse proxy.
 #[derive(Clone, Copy)]
 pub struct Peer(pub IpAddr);
+
+/// Lets a request keep its connection until an answer that never ends by itself
+/// is over. The connection doesn't count among the others from then on, so
+/// whoever uses this needs a limit of their own.
+#[derive(Clone)]
+pub struct Stay(mpsc::Sender<oneshot::Receiver<Infallible>>);
+
+impl Stay {
+    /// The answer is over as soon as the sender of `over` is dropped.
+    pub fn until(&self, over: oneshot::Receiver<Infallible>) {
+        let _ = self.0.try_send(over);
+    }
+}
 
 /// Answer requests until `stop`, at most `connections` at once, and then finish
 /// those already being worked on.
@@ -36,6 +51,8 @@ pub async fn serve(
     stop: impl Future<Output = ()>,
 ) {
     let slots = Arc::new(Semaphore::new(connections as usize));
+    // Every connection holds a copy, so the last one to end is noticed.
+    let (open, mut all_closed) = mpsc::channel::<Infallible>(1);
     let mut stop = pin!(stop);
     loop {
         // Further connections wait in the system's queue for a free slot.
@@ -52,8 +69,14 @@ pub async fn serve(
             sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let app = app.clone().layer(Extension(Peer(peer.ip())));
+        let (stay, mut asked) = mpsc::channel(1);
+        let app = app
+            .clone()
+            .layer(Extension(Peer(peer.ip())))
+            .layer(Extension(Stay(stay)));
+        let open = open.clone();
         tokio::spawn(async move {
+            let _open = open;
             // One request each: the proxy is close by, and reusing connections
             // would make it send requests into ones that are just closing.
             let connection = http1::Builder::new()
@@ -62,12 +85,26 @@ pub async fn serve(
                 .max_buf_size(HEADER_SIZE)
                 .keep_alive(false)
                 .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app));
-            let _ = timeout(CONNECTION_TIME, connection).await;
+            let mut connection = pin!(connection);
+            let over = select! {
+                _ = &mut connection => return,
+                () = sleep(CONNECTION_TIME) => return,
+                Some(over) = asked.recv() => over,
+            };
             drop(slot);
+            // Whoever doesn't read isn't waited for when it is over.
+            let cut_off = async {
+                let _ = over.await;
+                sleep(CLOSE_TIME).await;
+            };
+            select! {
+                _ = connection => {}
+                () = cut_off => {}
+            }
         });
     }
-    drop(listener);
-    let _ = timeout(STOP_TIME, slots.acquire_many(connections)).await;
+    drop((listener, open));
+    let _ = timeout(STOP_TIME, all_closed.recv()).await;
 }
 
 #[cfg(test)]

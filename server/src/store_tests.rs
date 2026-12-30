@@ -95,10 +95,9 @@ fn an_update_backs_up_first_and_happens_whole_or_not_at_all() {
     let good = "ALTER TABLE accounts ADD COLUMN extra TEXT;";
     let database = Database::open_with(&folder.0, NOW, &with(good)).unwrap();
     assert_eq!(names(&database), ["player0"]);
-    assert_eq!(
-        backups(&folder),
-        ["community-2026-12-27-120000-before-v3.db"]
-    );
+    let version = MIGRATIONS.len() + 1;
+    let backup = format!("community-2026-12-27-120000-before-v{version}.db");
+    assert_eq!(backups(&folder), [backup]);
     drop(database);
     Database::open_with(&folder.0, NOW + 1000, &with(good)).unwrap();
     assert_eq!(backups(&folder).len(), 1);
@@ -142,7 +141,9 @@ fn a_community_from_before_there_were_ranks_goes_on() {
     let token = first_version(&folder);
     let mut database = open(&folder);
     let before = backups(&folder);
-    assert_eq!(before, ["community-2026-12-27-120000-before-v2.db"]);
+    let version = MIGRATIONS.len();
+    let backup = format!("community-2026-12-27-120000-before-v{version}.db");
+    assert_eq!(before, [backup]);
 
     let owner = database.session(&secrets::hash(token), NOW).unwrap();
     assert_eq!(

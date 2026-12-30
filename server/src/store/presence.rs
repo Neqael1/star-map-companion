@@ -1,0 +1,40 @@
+//! What the live connection needs to know from the database.
+
+use std::collections::HashMap;
+
+use super::{Database, names};
+use crate::{problem::Problem, secrets::Hash};
+
+impl Database {
+    /// Whether others may see that this account is online.
+    pub fn is_visible(&self, id: &str) -> Result<bool, Problem> {
+        let query = "SELECT visible FROM accounts WHERE id = ?1";
+        Ok(self.connection.query_row(query, [id], |row| row.get(0))?)
+    }
+
+    pub fn set_visible(&mut self, id: &str, visible: bool) -> Result<(), Problem> {
+        let query = "UPDATE accounts SET visible = ?2 WHERE id = ?1 AND visible <> ?2";
+        self.connection
+            .execute(query, rusqlite::params![id, visible])?;
+        Ok(())
+    }
+
+    /// The names of members by ID, as the list of members has them.
+    pub fn shown_names(&self) -> Result<HashMap<String, String>, Problem> {
+        Ok(names(&self.connection)?)
+    }
+
+    /// Those of `sessions` that have been ended.
+    pub fn ended(&self, sessions: Vec<Hash>) -> Result<Vec<Hash>, Problem> {
+        let mut query = self
+            .connection
+            .prepare("SELECT 1 FROM sessions WHERE token_hash = ?1")?;
+        let mut ended = Vec::new();
+        for session in sessions {
+            if !query.exists([session])? {
+                ended.push(session);
+            }
+        }
+        Ok(ended)
+    }
+}

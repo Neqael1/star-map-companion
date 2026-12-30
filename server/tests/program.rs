@@ -280,6 +280,10 @@ async fn a_player_stays_signed_in_across_a_restart() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(me.contains("\"role\":\"owner\""), "{me}");
+    // The app stays connected, which must not hold up the stop further down.
+    let mut live = TcpStream::connect(address).await.unwrap();
+    let request = format!("GET /v1/live HTTP/1.1\r\nHost: a\r\n{headers}\r\n");
+    live.write_all(request.as_bytes()).await.unwrap();
 
     // Now that there is an account, there is a backup of it.
     let run = |arguments: &[&str]| text(&command(&folder, address, arguments).output().unwrap());
@@ -295,7 +299,13 @@ async fn a_player_stays_signed_in_across_a_restart() {
     let id = body["account"]["id"].as_str().unwrap();
     assert_eq!(run(&["owners"]), format!("{id}  Ada\n"));
     assert_eq!(run(&["end-owner", id]), "This is the only owner.\n");
+    let stopping = Instant::now();
     assert!(!server.stop().contains("/invite/"));
+    assert!(stopping.elapsed() < Duration::from_secs(2));
+    let mut told = String::new();
+    live.read_to_string(&mut told).await.unwrap();
+    assert!(told.contains(&format!("\"online\":[\"{id}\"]")), "{told}");
+    assert!(told.ends_with("0\r\n\r\n"), "{told}");
     let restored = run(&["restore", &backup]);
     assert!(
         restored.starts_with(&format!("Restored {backup}.")),

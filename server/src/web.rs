@@ -76,6 +76,16 @@ const OTHER_NETWORK: Rate = Rate {
     burst: 960.0,
     per_second: 16.0,
 };
+/// An app with a live connection asks once a minute, and hundreds of them may
+/// share one address. Apart from the others, so that neither uses the other up.
+const HERE_CLIENT: Rate = Rate {
+    burst: 480.0,
+    per_second: 16.0,
+};
+const HERE_NETWORK: Rate = Rate {
+    burst: 960.0,
+    per_second: 32.0,
+};
 /// Discord limits how often this server may ask it who somebody is.
 const DISCORD: Rate = Rate {
     burst: 60.0,
@@ -89,6 +99,7 @@ pub struct App {
     tickets: Pending<Ticket>,
     sign_in_limit: Limiter,
     other_limit: Limiter,
+    here_limit: Limiter,
     discord_limit: Shared,
     crowding: Crowding,
     told_no_client: Once,
@@ -107,6 +118,7 @@ impl App {
             tickets: Pending::new(),
             sign_in_limit: Limiter::new(SIGN_IN_CLIENT, SIGN_IN_NETWORK),
             other_limit: Limiter::new(OTHER_CLIENT, OTHER_NETWORK),
+            here_limit: Limiter::new(HERE_CLIENT, HERE_NETWORK),
             discord_limit: Shared::new(DISCORD),
             crowding: Crowding::new(AT_ONCE_CLIENT, AT_ONCE_NETWORK),
             told_no_client: Once::new(),
@@ -129,7 +141,7 @@ impl App {
         let now = self.now();
         self.attempts.tidy(now);
         self.tickets.tidy(now);
-        for limit in [&self.sign_in_limit, &self.other_limit] {
+        for limit in [&self.sign_in_limit, &self.other_limit, &self.here_limit] {
             limit.tidy(Instant::now());
         }
     }
@@ -263,8 +275,11 @@ async fn guard(
             );
         });
     }
+    let still_here = path == live::HERE;
     let limiter = if signing_in {
         &app.sign_in_limit
+    } else if still_here {
+        &app.here_limit
     } else {
         &app.other_limit
     };
@@ -274,6 +289,10 @@ async fn guard(
         Ok(None)
     } else {
         limiter.check(client, Instant::now()).and_then(|()| {
+            // Answered at once, so there is never a crowd.
+            if still_here {
+                return Ok(None);
+            }
             // Kept until the answer is there. The live connection has limits
             // of its own, because many players can share one address.
             app.crowding.enter(client).map(Some).ok_or(1)

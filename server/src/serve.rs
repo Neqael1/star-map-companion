@@ -33,12 +33,20 @@ pub struct Peer(pub IpAddr);
 /// is over. The connection doesn't count among the others from then on, so
 /// whoever uses this needs a limit of their own.
 #[derive(Clone)]
-pub struct Stay(mpsc::Sender<oneshot::Receiver<Infallible>>);
+pub struct Stay(mpsc::Sender<Stayed>);
+
+struct Stayed {
+    over: oneshot::Receiver<Infallible>,
+    /// Its place in that other limit.
+    seat: Box<dyn Send>,
+}
 
 impl Stay {
-    /// The answer is over as soon as the sender of `over` is dropped.
-    pub fn until(&self, over: oneshot::Receiver<Infallible>) {
-        let _ = self.0.try_send(over);
+    /// The answer is over as soon as the sender of `over` is dropped. `seat` is
+    /// kept until the connection is closed, which can be a little later.
+    pub fn until(&self, over: oneshot::Receiver<Infallible>, seat: impl Send + 'static) {
+        let seat = Box::new(seat);
+        let _ = self.0.try_send(Stayed { over, seat });
     }
 }
 
@@ -86,10 +94,10 @@ pub async fn serve(
                 .keep_alive(false)
                 .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app));
             let mut connection = pin!(connection);
-            let over = select! {
+            let Stayed { over, seat: _seat } = select! {
                 _ = &mut connection => return,
                 () = sleep(CONNECTION_TIME) => return,
-                Some(over) = asked.recv() => over,
+                Some(stayed) = asked.recv() => stayed,
             };
             drop(slot);
             // Whoever doesn't read isn't waited for when it is over.
@@ -112,6 +120,11 @@ mod tests {
     use super::*;
     use crate::fake_discord::listen;
     use axum::routing::get;
+    use hyper::body::{Body, Bytes, Frame};
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -224,5 +237,130 @@ mod tests {
         assert!(slow.await.unwrap().ends_with("done"));
         assert!(started.elapsed() < STOP_TIME + Duration::from_secs(1));
         assert!(TcpStream::connect(address).await.is_err());
+    }
+
+    /// Answers without an end, larger than any buffer.
+    struct Endless {
+        address: std::net::SocketAddr,
+        stop: oneshot::Sender<()>,
+        serving: JoinHandle<()>,
+        /// Closed to end them.
+        going: Arc<Semaphore>,
+        seats: Arc<Semaphore>,
+    }
+
+    struct Pieces(mpsc::Receiver<Bytes>);
+
+    impl Body for Pieces {
+        type Data = Bytes;
+        type Error = Infallible;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            context: &mut Context,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            let piece = self.0.poll_recv(context);
+            piece.map(|piece| piece.map(|piece| Ok(Frame::data(piece))))
+        }
+    }
+
+    const SEATS: usize = 3;
+
+    impl Endless {
+        async fn start(connections: u32) -> Self {
+            let going = Arc::new(Semaphore::new(0));
+            let seats = Arc::new(Semaphore::new(SEATS));
+            let (end, free) = (going.clone(), seats.clone());
+            let endless = async move |Extension(stay): Extension<Stay>| {
+                let (running, over) = oneshot::channel();
+                stay.until(over, free.clone().try_acquire_owned().unwrap());
+                let (sender, pieces) = mpsc::channel(1);
+                let end = end.clone();
+                tokio::spawn(async move {
+                    let _running = running;
+                    let piece = Bytes::from(vec![b'x'; 100_000]);
+                    let writing = async { while sender.send(piece.clone()).await.is_ok() {} };
+                    select! {
+                        () = writing => {}
+                        _ = end.acquire() => {}
+                    }
+                });
+                axum::body::Body::new(Pieces(pieces))
+            };
+            let app = Router::new()
+                .route("/", get(async || "ok"))
+                .route("/endless", get(endless));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (stop, stopped) = oneshot::channel();
+            let (end, connections) = (going.clone(), connections);
+            let serving = tokio::spawn(serve(listener, app, connections, async move {
+                let _ = stopped.await;
+                end.close();
+            }));
+            Self {
+                address,
+                stop,
+                serving,
+                going,
+                seats,
+            }
+        }
+
+        /// Ask for one, and read only its beginning.
+        async fn open(&self) -> TcpStream {
+            let mut stream = TcpStream::connect(self.address).await.unwrap();
+            let request = b"GET /endless HTTP/1.1\r\nHost: a\r\n\r\n";
+            stream.write_all(request).await.unwrap();
+            stream.read_exact(&mut [0; 1000]).await.unwrap();
+            stream
+        }
+
+        async fn all_seats_are_free_within(&self, time: Duration) {
+            let all = self.seats.acquire_many(SEATS as u32);
+            drop(timeout(time, all).await.expect("a seat is still taken"));
+        }
+    }
+
+    #[tokio::test]
+    async fn whoever_stops_reading_keeps_a_seat_until_cut_off_and_nobody_else_waits() {
+        let endless = Endless::start(1).await;
+        let _stuck = [endless.open().await, endless.open().await];
+        assert!(ask(endless.address, GET).await.ends_with("ok"));
+        let started = Instant::now();
+        endless.going.close();
+        // The connections are still there, so they still count.
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(endless.seats.available_permits(), 1);
+        assert!(ask(endless.address, GET).await.ends_with("ok"));
+        endless.all_seats_are_free_within(CLOSE_TIME).await;
+        assert!(started.elapsed() >= CLOSE_TIME);
+    }
+
+    #[tokio::test]
+    async fn stopping_does_not_wait_long_for_whoever_does_not_read() {
+        let endless = Endless::start(5).await;
+        let _stuck = [endless.open().await, endless.open().await];
+        let started = Instant::now();
+        endless.stop.send(()).unwrap();
+        endless.serving.await.unwrap();
+        assert!(started.elapsed() < STOP_TIME + Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_client_that_hangs_up_or_only_half_gives_its_seat_back() {
+        let endless = Endless::start(1).await;
+        drop(endless.open().await);
+        let soon = Duration::from_secs(2);
+        endless.all_seats_are_free_within(soon).await;
+        // Says that nothing more comes from it, but goes on reading.
+        let mut half = endless.open().await;
+        half.shutdown().await.unwrap();
+        let reading = tokio::spawn(async move {
+            let mut piece = vec![0; 100_000];
+            while half.read(&mut piece).await.is_ok_and(|count| count > 0) {}
+        });
+        endless.all_seats_are_free_within(soon).await;
+        reading.await.unwrap();
+        assert!(ask(endless.address, GET).await.ends_with("ok"));
     }
 }

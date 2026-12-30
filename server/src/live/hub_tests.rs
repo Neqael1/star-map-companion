@@ -65,7 +65,17 @@ impl Clock {
         self.change(|hub, now| hub.end(&sessions, now));
     }
 
+    /// Time passes, and every app says all the while that it is there.
     fn wait(&mut self, time: Duration) {
+        self.now += time;
+        let devices = self.hub.members.values_mut().flat_map(|it| &mut it.devices);
+        for stream in devices.flat_map(|device| &mut device.streams) {
+            stream.heard = stream.heard.map(|_| self.now);
+        }
+        self.change(|_, _| ());
+    }
+
+    fn wait_silently(&mut self, time: Duration) {
         self.now += time;
         self.change(|_, _| ());
     }
@@ -126,7 +136,7 @@ fn a_new_connection_within_half_a_minute_does_not_show() {
     clock.wait(GRACE - SECOND);
     assert_eq!(clock.online(&app(1)), "12");
     let second = clock.open(&app(2));
-    assert_eq!(clock.hub.next(), None);
+    assert_eq!(clock.hub.next(), Some(clock.now + SILENCE));
     clock.wait(GRACE * 10);
     assert_eq!(clock.online(&app(1)), "12");
     // The end of the first one, noticed late, changes nothing.
@@ -295,7 +305,7 @@ fn a_party_waits_a_quarter_of_an_hour_for_who_is_offline() {
     assert_eq!(clock.crew(&app(1)), "1* 2");
     clock.wait(GRACE);
     assert_eq!(clock.crew(&app(1)), "1* (2)");
-    assert_eq!(clock.hub.next(), Some(clock.now + PARTY_PATIENCE));
+    assert_eq!(clock.hub.next_to_leave(), Some(clock.now + PARTY_PATIENCE));
     clock.wait(PARTY_PATIENCE - SECOND);
     assert_eq!(clock.crew(&app(1)), "1* (2)");
     let stream = clock.open(&app(2));
@@ -448,4 +458,51 @@ fn nothing_opens_once_everything_is_closed() {
     assert_eq!(refused, Err(Problem::Unavailable));
     assert!(clock.join(&app(1), &code).is_err());
     assert!(clock.hub.members.is_empty() && clock.hub.next().is_none());
+}
+
+#[test]
+fn an_app_that_says_nothing_goes_offline() {
+    let mut clock = Clock::new();
+    let (ada, bo, tab) = (app(1), app(2), browser(3, 3));
+    let _tab = clock.open(&tab);
+    let mut silent = clock.open(&ada);
+    let mut talks = clock.open(&bo);
+    for _ in 0..2 {
+        clock.wait_silently(Duration::from_secs(60));
+        assert!(clock.hub.here(&bo.session, clock.now));
+    }
+    clock.wait_silently(Duration::from_secs(29));
+    assert!(!is_over(&mut silent));
+    assert_eq!(clock.hub.next(), Some(clock.now + SECOND));
+    clock.wait_silently(SECOND);
+    assert!(is_over(&mut silent));
+    assert!(!is_over(&mut talks));
+    // As after any other stream, and then it has nothing left to keep.
+    assert_eq!(clock.online(&bo), "12");
+    assert!(!clock.hub.here(&ada.session, clock.now));
+    clock.wait_silently(GRACE);
+    assert_eq!(clock.online(&bo), "2");
+    // Nobody waits for a word from a browser.
+    clock.wait(SILENCE * 10);
+    assert_eq!(clock.online(&tab), "2");
+}
+
+#[test]
+fn a_connection_that_was_given_up_is_not_kept_by_the_next() {
+    let mut clock = Clock::new();
+    let ada = app(1);
+    let mut old = clock.open(&ada);
+    clock.wait_silently(Duration::from_secs(100));
+    let mut new = clock.open(&ada);
+    assert!(clock.hub.here(&ada.session, clock.now));
+    clock.wait_silently(Duration::from_secs(50));
+    assert!(is_over(&mut old));
+    assert!(!is_over(&mut new));
+    assert_eq!(clock.online(&ada), "1");
+    // Neither a browser nor somebody unknown keeps anything.
+    let tab = browser(1, 9);
+    let _tab = clock.open(&tab);
+    for session in [[9; 32], [77; 32]] {
+        assert!(!clock.hub.here(&session, clock.now));
+    }
 }

@@ -27,6 +27,7 @@ use axum::{
 };
 use hyper::body::{Bytes, Frame};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::{
     select,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
@@ -44,7 +45,7 @@ use crate::{
 
 /// Streams at once, of everyone together. With the other connections this stays
 /// below the 1024 files that a program may often have open.
-const STREAMS: usize = 400;
+const STREAMS: usize = if cfg!(test) { 40 } else { 400 };
 /// Often enough for a reverse proxy, which usually gives up after a minute.
 const PING: Duration = Duration::from_secs(25);
 /// What changes within this time is told together.
@@ -76,6 +77,11 @@ impl Live {
         self.hub.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(test)]
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
     fn change<T>(&self, work: impl FnOnce(&mut Hub, Instant) -> T) -> T {
         let result = {
             let (mut hub, now) = (self.hub(), Instant::now());
@@ -102,7 +108,13 @@ impl Live {
             };
             select! {
                 _ = changed.changed() => {}
-                () = due => self.change(|_, _| ()),
+                () = due => {
+                    // An app may have said meanwhile that it is still there.
+                    let is_due = self.hub().next().is_some_and(|next| next <= Instant::now());
+                    if is_due {
+                        self.change(|_, _| ());
+                    }
+                }
             }
         }
     }
@@ -139,9 +151,14 @@ impl Live {
     }
 }
 
+/// Where an app says that it is still there.
+pub const HERE: &str = "/v1/live/here";
+
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
-        .route("/v1/live", get(watch_live))
+        // Or asking for nothing but the headers would open a stream too.
+        .route("/v1/live", get(watch_live).head(async || Problem::NotFound))
+        .route(HERE, post(still_here))
         .route("/v1/live/visible", put(set_visible))
         .route("/v1/party", post(make_party).delete(leave_party))
         .route("/v1/party/join", post(join_party))
@@ -166,7 +183,8 @@ impl Drop for Watching {
 /// The lines of a stream on their way to the reader.
 struct Lines {
     lines: mpsc::Receiver<Bytes>,
-    _seat: OwnedSemaphorePermit,
+    /// The connection has it too, which may take longer to end.
+    _seat: Arc<OwnedSemaphorePermit>,
 }
 
 impl hyper::body::Body for Lines {
@@ -216,8 +234,9 @@ async fn watch_live(
     // never a queue of old ones.
     let (sender, lines) = mpsc::channel(1);
     let (running, over) = oneshot::channel();
+    let seat = Arc::new(seat);
     if let Some(Extension(stay)) = stay {
-        stay.until(over);
+        stay.until(over, seat.clone());
     }
     tokio::spawn(async move {
         let _running = running;
@@ -289,6 +308,17 @@ async fn write(app: &App, caller: Caller, live: &Live, who: &Who, lines: &mpsc::
             }
         }
     }
+}
+
+/// Nothing is looked up or written for this, because every app asks once a
+/// minute. A key that doesn't belong to an open stream changes nothing.
+async fn still_here(State(app): State<Arc<App>>, caller: Caller) -> Result<Json<Value>, Problem> {
+    let Caller::App(session) = caller else {
+        return Err(Problem::SignedOut);
+    };
+    // Nobody is told: this changes nothing that can be seen.
+    let open = app.store().live().hub().here(&session, Instant::now());
+    Ok(Json(json!({ "open": open })))
 }
 
 #[derive(Deserialize)]

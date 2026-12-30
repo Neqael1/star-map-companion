@@ -22,6 +22,9 @@ pub const STREAMS_EACH: usize = 4;
 /// How long somebody stays online without a stream, so that a new connection
 /// after a broken one doesn't show.
 pub const GRACE: Duration = Duration::from_secs(30);
+/// An app says every minute that it is still there. Without a word for this long
+/// its PC is off or asleep, even if the reverse proxy keeps the stream open.
+pub const SILENCE: Duration = Duration::from_secs(150);
 /// How long somebody stays in a party after going offline.
 pub const PARTY_PATIENCE: Duration = Duration::from_secs(15 * 60);
 pub const PARTY_SIZE: usize = 50;
@@ -51,6 +54,8 @@ pub struct Opened {
 
 struct Stream {
     number: u64,
+    /// When its app last said that it is there. Browsers aren't asked to.
+    heard: Option<Instant>,
     /// Dropped to end the stream.
     _open: oneshot::Sender<Infallible>,
 }
@@ -102,6 +107,13 @@ impl Member {
             self.devices.len() - 1
         });
         &mut self.devices[at]
+    }
+
+    /// Its streams from which there has been no word for too long.
+    fn silent(&self, now: Instant) -> Vec<u64> {
+        let streams = self.devices.iter().flat_map(|device| &device.streams);
+        let silent = streams.filter(|it| it.heard.is_some_and(|at| at + SILENCE <= now));
+        silent.map(|stream| stream.number).collect()
     }
 
     /// Close one stream, if it is still open.
@@ -173,6 +185,9 @@ impl Hub {
     pub fn settle(&mut self, now: Instant) {
         let mut late = Vec::new();
         for (id, member) in &mut self.members {
+            for number in member.silent(now) {
+                member.close(number, now);
+            }
             member.offline_since = if member.is_online(now) {
                 None
             } else {
@@ -200,12 +215,30 @@ impl Hub {
 
     /// When time alone will change something. Only right after `settle`.
     pub fn next(&self) -> Option<Instant> {
+        let devices = self.members.values().flat_map(|member| &member.devices);
+        let heard = devices.flat_map(|device| device.streams.iter().filter_map(|it| it.heard));
+        let silent = heard.map(|at| at + SILENCE);
+        silent.chain(self.next_to_leave()).min()
+    }
+
+    /// When the next one goes offline or leaves their party without a stream.
+    fn next_to_leave(&self) -> Option<Instant> {
         let next = |member: &Member| match member.offline_since {
             None if member.is_connected() => None,
             None => member.online_until(),
             Some(since) => member.party.map(|_| since + PARTY_PATIENCE),
         };
         self.members.values().filter_map(next).min()
+    }
+
+    /// The app with this session is still there. Returns whether it has a
+    /// stream. Only the newest one counts: any before it are left over from
+    /// connections that the app has given up.
+    pub fn here(&mut self, session: &Hash, now: Instant) -> bool {
+        let mut devices = self.members.values_mut().flat_map(|it| &mut it.devices);
+        let device = devices.find(|device| !device.web && device.session == *session);
+        let newest = device.and_then(|device| device.streams.last_mut());
+        newest.map(|stream| stream.heard = Some(now)).is_some()
     }
 
     /// End everything, because the server stops.
@@ -245,6 +278,7 @@ impl Hub {
         let (open, ended) = oneshot::channel();
         let stream = Stream {
             number,
+            heard: (!who.web).then_some(now),
             _open: open,
         };
         member.device(who).streams.push(stream);

@@ -122,6 +122,52 @@ impl Community {
         }))
     }
 
+    /// Their apps say every minute that they are there, until this is dropped.
+    fn say_here(&self, people: &[&Person]) -> Connected {
+        let router = router(self.app.clone()).layer(Extension(Peer([127, 0, 0, 1].into())));
+        let tokens: Vec<_> = people.iter().map(|person| person.token.clone()).collect();
+        Connected(tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(60)).await;
+                for token in &tokens {
+                    let request = Request::post("/v1/live/here")
+                        .header("x-forwarded-for", "7.7.7.7")
+                        .header("x-star-map-api", "1")
+                        .header("authorization", format!("Bearer {token}"));
+                    let request = request.body(Body::empty()).unwrap();
+                    let answer = router.clone().oneshot(request).await.unwrap();
+                    assert_eq!(answer.status(), StatusCode::OK);
+                }
+            }
+        }))
+    }
+
+    async fn is_here(&self, token: &str) -> bool {
+        let answer = self.api("POST", "/v1/live/here", token, None).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+        answer.json()["open"].as_bool().unwrap()
+    }
+
+    /// The keys of so many more members, each with an app.
+    fn many(&self, count: usize) -> Vec<String> {
+        let path = self.folder.0.join("community.db");
+        let other = rusqlite::Connection::open(path).unwrap();
+        let add = |number: usize| {
+            let (id, token) = (format!("extra{number}"), format!("{number:043}"));
+            let account = "INSERT INTO accounts
+                (id, discord_id, name, role, joined_at, last_seen_at, rank)
+                VALUES (?1, ?1, ?1, 'member', 0, 0, 'member')";
+            other.execute(account, [&id]).unwrap();
+            let session = "INSERT INTO sessions (token_hash, account, device, last_used_at)
+                 VALUES (?1, ?2, 'PC', ?3)";
+            let now = self.app.now();
+            let session_of = rusqlite::params![secrets::hash(&token), id, now - now % DAY];
+            other.execute(session, session_of).unwrap();
+            token
+        };
+        (0..count).map(add).collect()
+    }
+
     async fn watch_with(&self, token: &str) -> Stream {
         let bearer = format!("Bearer {token}");
         let answer = self.stream_with(("authorization", &bearer)).await;
@@ -166,6 +212,7 @@ async fn members_see_each_other_come_and_go() {
     let community = Community::new().await;
     let people = community.people(3).await;
     let [ada, bo, cy] = &people[..] else { panic!() };
+    let _here = community.say_here(&[ada, bo, cy]);
     let mut first = community.watch(ada).await;
     let state = first.state().await;
     let expected = json!({
@@ -196,6 +243,7 @@ async fn members_see_each_other_come_and_go() {
 async fn a_quiet_stream_shows_that_it_is_alive() {
     let community = Community::new().await;
     let people = community.people(1).await;
+    let _here = community.say_here(&[&people[0]]);
     let mut stream = community.watch(&people[0]).await;
     stream.state().await;
     for _ in 0..50 {
@@ -250,6 +298,7 @@ async fn a_stream_ends_at_once_with_its_session() {
 async fn a_session_that_runs_out_or_disappears_is_noticed_within_five_minutes() {
     let community = Community::new().await;
     let people = community.people(1).await;
+    let _here = community.say_here(&[&people[0]]);
     // Using the stream counts as using the session, for as long as it is open.
     let mut stream = community.watch(&people[0]).await;
     stream.state().await;
@@ -273,9 +322,10 @@ async fn who_appears_offline_is_not_given_away_by_a_sound() {
     let [ada, bo, cy, di] = &people[..] else {
         panic!()
     };
+    let _here = community.say_here(&[ada, bo, cy, di]);
     let mut watcher = community.watch(ada).await;
+    assert_eq!(watcher.online().await.len(), 1);
     let mut hidden = community.watch(bo).await;
-    assert_eq!(watcher.state().await["online"].as_array().unwrap().len(), 1);
     assert_eq!(watcher.online().await.len(), 2);
     assert_eq!(hidden.online().await.len(), 2);
     community.appear(bo, false).await;
@@ -481,19 +531,7 @@ async fn many_players_can_share_one_address() {
     for _ in 0..STREAMS_EACH {
         streams.push(community.watch(&people[0]).await);
     }
-    for number in 0..AT_ONCE_CLIENT as u64 * 2 {
-        let path = community.folder.0.join("community.db");
-        let other = rusqlite::Connection::open(path).unwrap();
-        let (id, token) = (format!("extra{number}"), format!("{number:043}"));
-        let account = "INSERT INTO accounts
-            (id, discord_id, name, role, joined_at, last_seen_at, rank)
-            VALUES (?1, ?1, ?1, 'member', 0, 0, 'member')";
-        other.execute(account, [&id]).unwrap();
-        let session = "INSERT INTO sessions (token_hash, account, device, last_used_at)
-             VALUES (?1, ?2, 'PC', ?3)";
-        let now = community.app.now();
-        let session_of = rusqlite::params![secrets::hash(&token), id, now - now % DAY];
-        other.execute(session, session_of).unwrap();
+    for token in community.many(AT_ONCE_CLIENT * 2) {
         streams.push(community.watch_with(&token).await);
     }
     let answer = community.send_from("7.7.7.7", "GET", "/v1/status", &[], None);
@@ -535,11 +573,14 @@ async fn run(community: &Community, connections: u32) -> Running {
 
 impl Running {
     async fn open(&self, person: &Person) -> TcpStream {
+        self.open_with(&person.token).await
+    }
+
+    async fn open_with(&self, token: &str) -> TcpStream {
         let mut stream = TcpStream::connect(self.address).await.unwrap();
         let request = format!(
             "GET /v1/live HTTP/1.1\r\nHost: a\r\nx-star-map-api: 1\r\n\
-             Authorization: Bearer {}\r\n\r\n",
-            person.token
+             Authorization: Bearer {token}\r\n\r\n"
         );
         stream.write_all(request.as_bytes()).await.unwrap();
         stream
@@ -575,6 +616,8 @@ async fn streams_outlast_other_requests_and_take_none_of_their_connections() {
     let community = Community::new().await;
     let people = community.people(1).await;
     let running = run(&community, 1).await;
+    // Only the newest one is kept by it.
+    let _here = community.say_here(&[&people[0]]);
     let mut streams = Vec::new();
     for _ in 0..STREAMS_EACH {
         let mut stream = running.open(&people[0]).await;
@@ -585,13 +628,23 @@ async fn streams_outlast_other_requests_and_take_none_of_their_connections() {
     // Far longer than any request may take.
     let started = Clock::now();
     while started.elapsed() < Duration::from_secs(300) {
-        read_until(&mut streams[0], "\"ping\"").await;
+        read_until(&mut streams[STREAMS_EACH - 1], "\"ping\"").await;
     }
     assert!(running.status().await.contains("200 OK"));
+}
 
-    // A fifth one takes the place of the first, which is closed properly.
-    let mut fifth = running.open(&people[0]).await;
-    read_until(&mut fifth, "\"state\"").await;
+#[tokio::test]
+async fn a_fifth_stream_takes_the_place_of_the_first() {
+    let community = Community::new().await;
+    let people = community.people(1).await;
+    let running = run(&community, 5).await;
+    let mut streams = Vec::new();
+    for _ in 0..=STREAMS_EACH {
+        let mut stream = running.open(&people[0]).await;
+        read_until(&mut stream, "\"state\"").await;
+        streams.push(stream);
+    }
+    // It is closed properly.
     let mut rest = String::new();
     streams[0].read_to_string(&mut rest).await.unwrap();
     assert!(rest.ends_with("0\r\n\r\n"), "{rest}");
@@ -654,4 +707,149 @@ async fn a_stopping_server_opens_no_streams() {
     let bearer = format!("Bearer {}", people[0].token);
     let answer = community.stream_with(("authorization", &bearer)).await;
     assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a_computer_that_lost_its_power_goes_offline() {
+    let community = Community::new().await;
+    let people = community.people(2).await;
+    let running = run(&community, 5).await;
+    let [ada, bo] = &people[..] else { panic!() };
+    let _here = community.say_here(&[ada]);
+    let mut watcher = community.watch(ada).await;
+    watcher.state().await;
+    // What the reverse proxy does then: it keeps reading, and never hangs up.
+    let mut stream = running.open(bo).await;
+    read_until(&mut stream, "\"state\"").await;
+    assert_eq!(watcher.online().await.len(), 2);
+    let started = Clock::now();
+    let proxy = tokio::spawn(async move {
+        let mut rest = String::new();
+        stream.read_to_string(&mut rest).await.unwrap();
+        (rest, Clock::now())
+    });
+    assert_eq!(watcher.online().await.len(), 1);
+    let offline = started.elapsed().as_secs();
+    assert!((178..=182).contains(&offline), "{offline}");
+    let (rest, closed) = proxy.await.unwrap();
+    assert!(rest.ends_with("0\r\n\r\n"), "{rest}");
+    let closed = (closed - started).as_secs();
+    assert!((148..=152).contains(&closed), "{closed}");
+}
+
+#[tokio::test]
+async fn saying_here_keeps_only_an_open_stream_and_tells_nobody() {
+    let community = Community::new().await;
+    let people = community.people(2).await;
+    let [ada, bo] = &people[..] else { panic!() };
+    for token in [&*ada.token, STATE] {
+        assert!(!community.is_here(token).await);
+    }
+    let answer = community.api("POST", "/v1/live/here", "", None).await;
+    answer.is_error(401, "signed_out");
+    let stream = community.connect(ada).await;
+    let _other = community.connect(bo).await;
+    sleep(SECOND).await;
+    let told = community.app.store().live().changes();
+    // Counts what others have written since this was opened.
+    let database = rusqlite::Connection::open(community.folder.0.join("community.db")).unwrap();
+    let written = || {
+        let version = database.query_row("PRAGMA data_version", [], |row| row.get::<_, u64>(0));
+        version.unwrap()
+    };
+    let before = written();
+    for _ in 0..10 {
+        sleep(Duration::from_secs(60)).await;
+        for person in [ada, bo] {
+            assert!(community.is_here(&person.token).await);
+        }
+    }
+    assert!(!told.has_changed().unwrap(), "every stream was woken");
+    assert_eq!(written(), before);
+    community.appear(bo, false).await;
+    assert_ne!(written(), before, "this check would notice nothing");
+    drop(stream);
+    sleep(SECOND).await;
+    assert!(!community.is_here(&ada.token).await);
+}
+
+#[tokio::test]
+async fn saying_here_uses_up_nothing_that_is_needed_for_other_things() {
+    let community = Community::new().await;
+    let people = community.people(1).await;
+    let ada = &people[0];
+    let _stream = community.watch(ada).await;
+    let from = async |address: &str, method: &str, path: &str| {
+        let bearer = format!("Bearer {}", ada.token);
+        let headers = [("x-star-map-api", "1"), ("authorization", &*bearer)];
+        let answer = community.send_from(address, method, path, &headers, None);
+        answer.await.status
+    };
+    let mut answered = 0;
+    while from("9.9.9.9", "POST", "/v1/live/here").await == StatusCode::OK {
+        answered += 1;
+        assert!(answered < 1000, "there is no limit");
+    }
+    // As many as there can be streams, all from one address.
+    assert!(answered >= 400, "{answered}");
+    assert_eq!(from("9.9.9.9", "GET", "/v1/me").await, StatusCode::OK);
+    // Nor the other way round.
+    while from("8.8.4.4", "GET", "/v1/me").await == StatusCode::OK {}
+    assert_eq!(
+        from("8.8.4.4", "POST", "/v1/live/here").await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn asking_for_the_headers_only_opens_no_stream() {
+    let community = Community::new().await;
+    let people = community.people(1).await;
+    let ada = &people[0];
+    let answer = community.api("HEAD", "/v1/live", &ada.token, None).await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    assert!(!community.is_here(&ada.token).await);
+}
+
+#[tokio::test]
+async fn with_every_seat_taken_other_requests_get_through_and_stopping_is_quick() {
+    let community = Community::new().await;
+    let people = community.people(1).await;
+    tokio::time::resume();
+    // The number of connections besides streams, all of them together.
+    let running = run(&community, 1).await;
+    let mut streams = Vec::new();
+    for token in community.many(40) {
+        let mut stream = running.open_with(&token).await;
+        read_until(&mut stream, "\"state\"").await;
+        streams.push(stream);
+    }
+    let mut refused = running.open(&people[0]).await;
+    read_until(&mut refused, "503 Service Unavailable").await;
+    drop(refused);
+    assert!(running.status().await.contains("200 OK"));
+    let mut health = TcpStream::connect(running.address).await.unwrap();
+    let request = b"GET /healthz HTTP/1.1\r\nHost: a\r\n\r\n";
+    health.write_all(request).await.unwrap();
+    read_until(&mut health, "200 OK").await;
+    drop(health);
+
+    // A place is free again as soon as somebody leaves.
+    drop(streams.pop());
+    let mut next = None;
+    for _ in 0..100 {
+        let mut stream = running.open(&people[0]).await;
+        if read_until(&mut stream, "\r\n\r\n").await.contains("200 OK") {
+            next = Some(stream);
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(next.is_some());
+
+    // Nobody reads any more.
+    let started = Instant::now();
+    running.stop.send(()).unwrap();
+    running.serving.await.unwrap();
+    assert!(started.elapsed() < SECOND, "{:?}", started.elapsed());
 }

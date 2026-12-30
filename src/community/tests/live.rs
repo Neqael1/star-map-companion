@@ -279,6 +279,7 @@ async fn nonsense_never_reaches_the_page() {
         with_party(json!({"code": "a b", "leader": "a1", "members": []})),
         with_party(json!({"code": "7KQ2MX", "leader": "../me", "members": []})),
         with_party(long),
+        state(&vec!["a1"; ONLINE_LIMIT + 1]),
         "x".repeat(LINE_LIMIT + 100_000),
     ] {
         let short: String = wrong.chars().take(80).collect();
@@ -292,6 +293,10 @@ async fn nonsense_never_reaches_the_page() {
         eventually(&short, async || app.live().await["connected"] == true).await;
         sleep(HEALTHY).await;
     }
+    // As many as may be are still fine.
+    fake.say(&state(&vec!["a2"; ONLINE_LIMIT]));
+    let all = json!(vec!["a2"; ONLINE_LIMIT]);
+    eventually("all", async || app.online().await == all).await;
 }
 
 #[tokio::test]
@@ -396,6 +401,63 @@ async fn parties_are_passed_on_and_shown_at_once() {
     let body = json!({"code": "x".repeat(NAME_LIMIT + 1)});
     app.refused("POST", "/api/community/party/join", body).await;
     assert_eq!(fake.script().sent.len(), before);
+}
+
+#[tokio::test]
+async fn a_late_answer_does_not_undo_what_the_stream_has_said_since() {
+    let body = json!({"visible": false});
+    for (method, path, body) in [
+        ("POST", "/api/community/party", Value::Null),
+        ("PUT", "/api/community/live/visible", body),
+    ] {
+        let fake = Fake::live(&state(&["a1"])).await;
+        let app = App::signed_in_live("live-late", &fake).await;
+        app.sees(&["a1"]).await;
+        let hold = Arc::new(Notify::new());
+        fake.script().hold = Some(hold.clone());
+        let answering = app.act(method, path, body);
+        let newer = async {
+            let asked = async || fake.seen(" /v1/party") + fake.seen("/v1/live/visible") > 0;
+            eventually("asked", asked).await;
+            // Say, the party has ended again, or somebody has switched back.
+            // The same again if this breaks off, on a slow PC.
+            let newer = state(&["a1", "a2"]);
+            fake.greet(&newer);
+            fake.say(&newer);
+            app.sees(&["a1", "a2"]).await;
+            fake.script().hold = None;
+            hold.notify_waiters();
+        };
+        let (answer, ()) = tokio::join!(answering, newer);
+        assert_eq!(answer["party"], Value::Null);
+        assert_eq!(answer["visible"], true);
+        assert_eq!(answer, app.live().await);
+    }
+}
+
+#[tokio::test]
+async fn whoever_could_not_hide_is_told_that_they_may_be_seen() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-hide", &fake).await;
+    app.sees(&["a1"]).await;
+    let path = "/api/community/live/visible";
+    let told = "Others may still see that you're online.";
+    let refused = r#"{"error": "not_allowed", "message": "You still appear offline."}"#;
+    for fault in [
+        Fault::Busy(5),
+        Fault::Status(502, "bad gateway"),
+        Fault::Status(403, refused),
+    ] {
+        fake.fault(Some(fault));
+        let hiding = app.refused("PUT", path, json!({"visible": false})).await;
+        assert!(hiding.ends_with(told), "{hiding}");
+        let showing = app.refused("PUT", path, json!({"visible": true})).await;
+        assert!(!showing.contains(told), "{showing}");
+        assert_eq!(app.live().await["visible"], true);
+    }
+    // The server says it best itself.
+    let showing = app.refused("PUT", path, json!({"visible": true})).await;
+    assert_eq!(showing, "You still appear offline.");
 }
 
 const HERE: &str = "POST /v1/live/here";

@@ -6,7 +6,10 @@
 //! Nothing about the game is sent. That the companion is connected at all is
 //! what tells the others that the player is online.
 use std::{
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -56,6 +59,8 @@ pub const KEPT: Duration = Duration::from_secs(30);
 /// After each line, so that a server that never stops can't keep us busy.
 const PACE: Duration = Duration::from_millis(10);
 pub const LINE_LIMIT: usize = 256 * 1024;
+/// Several times as many as can be connected to a server.
+pub const ONLINE_LIMIT: usize = 2_000;
 /// Far more than the server lets into a party.
 pub const PARTY_LIMIT: usize = 200;
 
@@ -107,7 +112,8 @@ impl News {
             Some(party) => Some(party.checked()?),
             None => None,
         };
-        news.online.iter().all(|id| is_id(id)).then_some(news)
+        let fits = news.online.len() <= ONLINE_LIMIT;
+        (fits && news.online.iter().all(|id| is_id(id))).then_some(news)
     }
 }
 
@@ -124,6 +130,8 @@ pub struct Live {
     /// Told when the player would like to see something now.
     hurry: watch::Sender<()>,
     last: Mutex<Option<Last>>,
+    /// How many states have come. Only changed while `last` is held.
+    states: AtomicU64,
     /// How long a test has let the PC sleep.
     #[cfg(test)]
     pub slept: Mutex<Duration>,
@@ -135,6 +143,7 @@ impl Default for Live {
             wake: Notify::new(),
             hurry: watch::Sender::new(()),
             last: Mutex::default(),
+            states: AtomicU64::new(0),
             #[cfg(test)]
             slept: Mutex::default(),
         }
@@ -190,10 +199,26 @@ impl Live {
         }
     }
 
+    fn states(&self) -> u64 {
+        self.states.load(Ordering::Relaxed)
+    }
+
+    fn put(&self, last: Last) {
+        let mut place = self.last();
+        self.states.fetch_add(1, Ordering::Relaxed);
+        *place = Some(last);
+    }
+
     /// Something the player did has worked, so the page needn't wait for the
-    /// stream to say so too.
-    fn correct(&self, key: &Key, change: impl FnOnce(&mut News)) {
-        if let Some(last) = self.last().as_mut().filter(|last| last.key == *key) {
+    /// stream to say so too. `asked` is what `states` was before. If one has
+    /// come since, the answer may be older than that. Should it be the other way
+    /// round, the stream is about to say so.
+    fn correct(&self, key: &Key, asked: u64, change: impl FnOnce(&mut News)) {
+        let mut last = self.last();
+        if self.states() != asked {
+            return;
+        }
+        if let Some(last) = last.as_mut().filter(|last| last.key == *key) {
             change(&mut last.news);
         }
     }
@@ -436,7 +461,7 @@ async fn pass_on(community: &Community, key: &Key, mut lines: Lines) {
                 if json!(news).to_string().contains(&*key.token) {
                     break;
                 }
-                *community.0.live.last() = Some(Last {
+                community.0.live.put(Last {
                     key: key.clone(),
                     news,
                     lost: None,
@@ -506,10 +531,19 @@ async fn set_visible(
     let work = community.clone();
     finish(async move {
         let key = work.key().await?;
-        let path = "/v1/live/visible";
-        work.act(Method::PUT, path, Some(&json!(request))).await?;
         let live = &work.0.live;
-        live.correct(&key, |news| news.visible = request.visible);
+        let asked = live.states();
+        let path = "/v1/live/visible";
+        let answer = work.act(Method::PUT, path, Some(&json!(request))).await;
+        answer.map_err(|message| {
+            if request.visible {
+                message
+            } else {
+                // Whatever went wrong: nobody may believe that they are hidden.
+                format!("{message} Others may still see that you're online.")
+            }
+        })?;
+        live.correct(&key, asked, |news| news.visible = request.visible);
         Ok(())
     })
     .await?;
@@ -527,6 +561,7 @@ async fn change_party(
     let work = community.clone();
     finish(async move {
         let key = work.key().await?;
+        let asked = work.0.live.states();
         let answer = work.act(method, &path, body.as_ref()).await?;
         let party = match answer {
             Value::Null => None,
@@ -536,7 +571,8 @@ async fn change_party(
                 Some(party.ok_or_else(|| unexpected(&key.address).into_message())?)
             }
         };
-        work.0.live.correct(&key, |news| news.party = party);
+        let live = &work.0.live;
+        live.correct(&key, asked, |news| news.party = party);
         Ok(())
     })
     .await?;

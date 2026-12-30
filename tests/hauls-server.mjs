@@ -74,18 +74,24 @@ export function haulServer({ server = "club/a" } = {}) {
       }
       return view(haul, me);
     },
-    free(me, id, partId, claim) {
+    /** `version` is the one that the sender looked at, here and for progress. Without it, the haul may have another by now. */
+    free(me, id, partId, claim, version) {
       const haul = open(id);
       const part = partOf(haul, partId);
       if (claim && claim !== part.claim) refuse("part_taken");
+      if (!part.holder) return view(haul, me);
+      if (version && version !== haul.version) refuse("haul_changed");
       undo(part);
       change(haul);
       return view(haul, me);
     },
-    progress(me, id, partId, { claim, pickups, deliveries }) {
+    progress(me, id, partId, { claim, pickups, deliveries, version }) {
+      const isSame = (part) => part.claim === claim && JSON.stringify(stops(part).map(({ done }) => done)) === JSON.stringify([...pickups, ...deliveries]);
+      if (isSame(partOf(find(id), partId))) return view(find(id), me);
       const haul = open(id);
       const part = partOf(haul, partId);
       if (part.claim !== claim) refuse("part_taken");
+      if (version && version !== haul.version) refuse("haul_changed");
       const before = JSON.stringify(part);
       part.pickups.forEach((stop, index) => { stop.done = pickups[index]; });
       part.deliveries.forEach((stop, index) => { stop.done = deliveries[index]; });

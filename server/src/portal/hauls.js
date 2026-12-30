@@ -4,10 +4,12 @@ import { cargoText, countParts, day, partProgress, partState, plural, scuText } 
 
 const ASK_EVERY = 15_000;
 const LONG_LIST = 10;
+const MOST_TRIES = 3; // For a change to a haul that others keep changing at the same time.
 const HOW_TO_POST = "No open hauls. To share one, open Star Map Companion on your computer and choose Post to community on a mission.";
 const MISSING = "That haul isn't here. It may have been deleted, or the link isn't complete.";
 const OUTDATED = "What you see may be out of date.";
 const CHANGED = "Something changed meanwhile, so nothing was done.";
+const RESTLESS = "Others are changing this haul right now, so nothing was done. Try again in a moment.";
 const ROLES = [["pickups", "pickup"], ["deliveries", "delivery"]];
 const DONE = { pickups: "picked up", deliveries: "delivered" };
 
@@ -81,8 +83,9 @@ const write = (node, text) => {
 
 /**
  * The section under `root`. It is told who is looking and at what with show(). `call(path, method, body)` asks the
- * community and throws what to say, with the `code` of a refusal. `recheck` asks who we are again, and `toList`
- * changes the page's address to that of the list, and calls show().
+ * community and throws what to say, with the `code` of a refusal, also if no answer comes: nothing else is done
+ * until then. `recheck` asks who we are again, and `toList` changes the page's address to that of the list, and
+ * calls show().
  */
 export function createHaulBoard({ root, call, recheck, toList }) {
   const $ = (id) => root.querySelector("#" + id);
@@ -225,7 +228,7 @@ export function createHaulBoard({ root, call, recheck, toList }) {
       return {
         about: part.claim, no: "Cancel",
         text: "Give back " + partName(haul, part) + "? Others can claim it then." + (loaded && !allDone(part.deliveries) ? " You marked cargo of it as picked up. Whoever claims it next starts from the beginning." : ""),
-        answers: [["Give it back", () => release(haul, part, { claim: part.claim }, "You gave back " + partName(haul, part) + ".")]],
+        answers: [["Give it back", () => release(haul, part, key, "You gave back " + partName(haul, part) + ".")]],
       };
     }
     if (kind === "free" && choices.includes("free")) {
@@ -233,14 +236,14 @@ export function createHaulBoard({ root, call, recheck, toList }) {
       return {
         about: part.holder.id, no: "Cancel",
         text: "Free " + name + "? " + part.holder.name + " loses it, and others can claim it." + (loaded ? " They have cargo of it aboard." : ""),
-        answers: [["Free it", () => release(haul, part, {}, name[0].toUpperCase() + name.slice(1) + " is free again.")]],
+        answers: [["Free it", () => release(haul, part, key, name[0].toUpperCase() + name.slice(1) + " is free again.")]],
       };
     }
     if (kind === "stop" && choices.includes("mark") && isLastStop(haul, id, stops, Number(index))) {
       return {
         about: part.claim, no: "Cancel",
         text: "Mark this stop as " + DONE[stops] + "? It is the last open stop, so the haul is closed as delivered. Nobody can claim or change it afterwards.",
-        answers: [["Mark it and close the haul", () => mark(haul.id, id, stops, Number(index), true)]],
+        answers: [["Mark it and close the haul", () => mark(haul, part, stops, Number(index), true, true)]],
       };
     }
     return null;
@@ -250,9 +253,11 @@ export function createHaulBoard({ root, call, recheck, toList }) {
     asking = { key, about: questionFor(known.get(chosen), key)?.about };
     tell("");
     draw();
-    // The answer that changes nothing.
-    keyed("no:" + key)?.focus();
+    focusQuestion();
   }
+
+  /** On the answer that changes nothing. */
+  const focusQuestion = () => keyed("no:" + asking?.key)?.focus();
 
   function questionBox(key, { text, answers, no }) {
     const box = element("div", undefined, "community-confirm");
@@ -323,7 +328,7 @@ export function createHaulBoard({ root, call, recheck, toList }) {
     if (question && asking.key === key) row.append(questionBox(key, question));
     else if (partChoices(haul, part, { me, manage }).includes("mark")) {
       const last = !stop.done && isLastStop(haul, part.id, kind, index);
-      const control = button(stop.done ? "Undo" : "Mark as " + DONE[kind], "button", key, last ? () => ask(key) : () => mark(haul.id, part.id, kind, index, !stop.done));
+      const control = button(stop.done ? "Undo" : "Mark as " + DONE[kind], "button", key, last ? () => ask(key) : () => mark(haul, part, kind, index, !stop.done));
       control.setAttribute("aria-describedby", place.id);
       row.append(control);
     }
@@ -397,7 +402,11 @@ export function createHaulBoard({ root, call, recheck, toList }) {
 
   /* Changes */
 
-  /** One at a time. `work` returns what to say, and `focus` finds the keyboard's next place. */
+  /**
+   * One at a time. `work(send)` returns what to say, or {ask, said} with the key of a question that has to be
+   * answered first. `send` asks the community and takes in the haul that it answers with. `focus` finds the
+   * keyboard's next place.
+   */
   async function act(work, focus, claiming = false) {
     if (working) return;
     const turn = working = {};
@@ -408,31 +417,71 @@ export function createHaulBoard({ root, call, recheck, toList }) {
     clearTimeout(timer);
     root.setAttribute("aria-busy", "true");
     tell("");
+    // Somebody else may be signed in when an answer comes, or nobody. It isn't for them, and nothing follows from it.
+    const isOver = () => working !== turn;
+    async function send(...request) {
+      try {
+        const answer = await call(...request);
+        if (!isOver()) return learn(answer);
+      } catch (error) {
+        if (!isOver()) throw error;
+      }
+      throw new Error("This was asked by somebody else.");
+    }
     let said;
+    let question = null;
     let failed = null;
     try {
-      said = await work();
+      said = await work(send);
+      if (said.ask) ({ ask: question, said } = said);
     } catch (error) {
       failed = error;
       said = refusalText(error, claiming);
     }
-    // Somebody else is signed in by now, or nobody.
-    if (working !== turn) return;
+    if (isOver()) return;
     working = null;
     root.removeAttribute("aria-busy");
     const stayed = shown && chosen === where;
     const follows = stayed && isThere(document.activeElement); // Unless the player went on to something else.
-    if (stayed) asking = null;
+    if (stayed) asking = question && { key: question, about: questionFor(known.get(where), question)?.about };
     draw();
     tell(stayed ? said : (known.get(where)?.title ?? "Haul") + ": " + said);
-    if (follows) (focus() ?? heading()).focus();
+    if (follows && asking) focusQuestion();
+    else if (follows) (focus() ?? heading()).focus();
     if (failed?.code === "not_allowed") void recheck(); // Our own rank may have changed.
     void read();
   }
 
+  /**
+   * Changes a haul as it was seen, which the community refuses if it has changed since. Then it is read again, and
+   * `decide(haul)` says anew what to do: {path, method, body, told}, or {told} if nothing has to be done. `told` is
+   * what to say, or finds that in the changed haul. It throws if this isn't what the player wanted any more.
+   */
+  async function insist(send, id, decide) {
+    for (let tries = 1; tries <= MOST_TRIES; tries++) {
+      if (tries > 1) await send(path(id));
+      const haul = known.get(id);
+      const { told, ...change } = decide(haul);
+      if (!change.path) return told;
+      try {
+        return told(await send(change.path, change.method, { ...change.body, version: haul.version }));
+      } catch (error) {
+        if (error.code !== "haul_changed") throw error;
+      }
+    }
+    throw new Error(RESTLESS);
+  }
+
+  /** Whether an answer to a question still does what it did when the player gave it. */
+  const holds = (haul, key, about) => {
+    const question = questionFor(haul, key);
+    return question !== null && question.about === about;
+  };
+  const refuse = (code) => { throw Object.assign(new Error(CHANGED), { code }); };
+
   function claim(haul, part) {
-    void act(async () => {
-      const now = learn(await call(path(haul.id, "parts", part.id, "claim"), "POST", {}));
+    void act(async (send) => {
+      const now = await send(path(haul.id, "parts", part.id, "claim"), "POST", {});
       if (now.parts.find(({ id }) => id === part.id)?.holder?.id !== me) {
         void recheck();
         throw new Error("This part isn't yours. Somebody else may have signed in with this browser.");
@@ -441,25 +490,41 @@ export function createHaulBoard({ root, call, recheck, toList }) {
     }, () => partHeading("claim:" + part.id), true);
   }
 
-  function release(haul, part, body, said) {
-    void act(async () => {
-      learn(await call(path(haul.id, "parts", part.id, "claim"), "DELETE", body));
-      return said;
-    }, () => partHeading("back:" + part.id));
+  /** Gives the player's own part back, or takes it from the member that the question named. */
+  function release(haul, part, key, said) {
+    const isOwn = part.holder.id === me;
+    const about = isOwn ? part.claim : part.holder.id;
+    void act((send) => insist(send, haul.id, (now) => {
+      const held = now.parts.find(({ id }) => id === part.id);
+      if (now.closed_at) refuse("haul_closed");
+      if (!isOwn && held && !held.holder) return { told: said };
+      if (isOwn && held?.holder?.id !== me) refuse("part_taken");
+      if (!holds(now, key, about)) refuse();
+      return { path: path(haul.id, "parts", part.id, "claim"), method: "DELETE", body: isOwn ? { claim: part.claim } : {}, told: () => said };
+    }), () => partHeading(key));
   }
 
-  function mark(id, part, kind, index, done) {
-    void act(async () => {
-      const held = known.get(id).parts.find((it) => it.id === part);
-      const now = learn(await call(path(id, "parts", part, "progress"), "PUT", progressWith(held, kind, index, done)));
-      if (now.closed_at) return now.outcome === "delivered" ? "That was the last stop. The haul is closed as delivered." : "The haul is cancelled.";
-      return (done ? "Marked as " : "No longer marked as ") + DONE[kind] + ": " + held[kind][index].place.name + ".";
-    }, () => keyed("at:" + part + ":" + kind + ":" + index));
+  /** Marks one stop and leaves all others as they are by now. `agreed` is that this closes the haul. */
+  function mark(haul, part, kind, index, done, agreed = false) {
+    const key = "stop:" + part.id + ":" + kind + ":" + index;
+    const told = (now) => now.closed_at ? now.outcome === "delivered" ? "That was the last stop. The haul is closed as delivered." : "The haul is cancelled." :
+      (done ? "Marked as " : "No longer marked as ") + DONE[kind] + ": " + part[kind][index].place.name + ".";
+    void act((send) => insist(send, haul.id, (now) => {
+      const held = now.parts.find(({ id }) => id === part.id);
+      if (held?.holder?.id !== me) refuse("part_taken");
+      if (held.claim !== part.claim) refuse();
+      if (held[kind][index].done === done) return { told: told(now) };
+      if (now.closed_at) refuse("haul_closed");
+      const last = holds(now, key, part.claim);
+      if (last && !agreed) return { told: { ask: key, said: "This is the last open stop by now. Marking it closes the haul, so nothing was done yet." } };
+      if (agreed && !last) refuse();
+      return { path: path(haul.id, "parts", part.id, "progress"), method: "PUT", body: progressWith(held, kind, index, done), told };
+    }), () => keyed("at:" + part.id + ":" + kind + ":" + index));
   }
 
   function close(id, outcome) {
-    void act(async () => {
-      const now = learn(await call(path(id, "close"), "PUT", { outcome }));
+    void act(async (send) => {
+      const now = await send(path(id, "close"), "PUT", { outcome });
       // Somebody may have closed it first, in another way.
       return now.outcome === "delivered" ? "The haul is closed as delivered." : "The haul is cancelled.";
     }, () => null);

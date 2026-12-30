@@ -5,6 +5,7 @@ import { createHaulBoard, haulFromHash } from "./hauls.js";
 import { bindForm, isSignInUrl, talkTo } from "./private-account.js";
 
 const CHECK_EVERY = 60_000;
+const HAULS_WITHIN = 20_000; // The board does one thing at a time, so it can't wait for an answer that never comes.
 const ENDED = "Your sign-in has ended. Sign in again.";
 
 /** What to say for the fixed words the server sends back after Discord; nothing for any other. */
@@ -65,10 +66,10 @@ function start() {
   let another = false; // Somebody signed in wants to use the link with another account.
 
   /** As `api`, for what only somebody signed in may ask. */
-  async function call(path, method, body) {
+  async function call(path, method, body, within) {
     const whose = account?.id;
     try {
-      return await api(path, method, body);
+      return await api(path, method, body, within);
     } catch (error) {
       if (error.status === 401 && whose === account?.id) ended(ENDED);
       throw error;
@@ -78,7 +79,8 @@ function start() {
   const share = navigator.share ? (link) => navigator.share(shareData(community, link)) : null;
   const panel = createCommunityPanel({ root: $("community-panels"), call, recheck: check, share, featureNew: true, subheading: "h3", resetPasswords: accounts });
   const hauls = createHaulBoard({
-    root: $("hauls-section"), call, recheck: check,
+    root: $("hauls-section"), recheck: check,
+    call: (path, method, body) => call(path, method, body, HAULS_WITHIN),
     toList() {
       history.replaceState(null, "", "#hauls");
       renderApp();

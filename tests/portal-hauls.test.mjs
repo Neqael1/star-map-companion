@@ -22,6 +22,7 @@ function browser(community, me = "a1", { manage = false, hash = "#hauls" } = {})
   const root = pageFrom("server/src/portal/index.html", "hauls-section");
   const page = {
     root, me, manage, hash, account: { id: me, name: NAMES[me] }, epoch: "e1", calls: [], fail: null, held: null, rechecked: 0,
+    meanwhile: null, // What others do between the page's last look and its request.
     $: (id) => root.querySelector("#" + id),
     key: (key) => root.querySelector('[data-key="' + key + '"]'),
     said: () => root.querySelector("#hauls-status").textContent,
@@ -64,7 +65,7 @@ function browser(community, me = "a1", { manage = false, hash = "#hauls" } = {})
     if (method === "GET") return community.get(page.me, id);
     if (path.endsWith("/close")) return community.close(page.me, id, body.outcome);
     if (path.endsWith("/progress")) return community.progress(page.me, id, part, body);
-    return method === "POST" ? community.claim(page.me, id, part) : community.free(page.me, id, part, body.claim);
+    return method === "POST" ? community.claim(page.me, id, part) : community.free(page.me, id, part, body.claim, body.version);
   };
   page.board = createHaulBoard({
     root,
@@ -75,6 +76,7 @@ function browser(community, me = "a1", { manage = false, hash = "#hauls" } = {})
     },
     async call(path, method = "GET", body) {
       page.calls.push([method, path, body]);
+      page.meanwhile?.(method);
       let result;
       let error = page.fail;
       try {
@@ -244,12 +246,12 @@ screen("a part is claimed, marked and given back", async () => {
   const { claim } = community.get("a1", id).parts[1];
   assert.equal(page.$("haul-parts").textContent.split("Stops you mark here").length, 2, "said once");
   await page.press("stop:q2:pickups:0");
-  assert.deepEqual(page.changes().at(-1), ["PUT", "/hauls/" + id + "/parts/q2/progress", { claim, pickups: [true], deliveries: [false] }]);
+  assert.deepEqual(page.changes().at(-1), ["PUT", "/hauls/" + id + "/parts/q2/progress", { claim, pickups: [true], deliveries: [false], version: 2 }]);
   assert.equal(page.said(), "Marked as picked up: South.");
   assert.equal(document.activeElement, page.key("at:q2:pickups:0"), "not a button, or Enter pressed twice would undo it");
   assert.match(page.$("haul-parts").textContent, /You are on the way/);
   await page.press("stop:q2:pickups:0");
-  assert.deepEqual(page.changes().at(-1)[2], { claim, pickups: [false], deliveries: [false] });
+  assert.deepEqual(page.changes().at(-1)[2], { claim, pickups: [false], deliveries: [false], version: 3 });
   assert.equal(page.said(), "No longer marked as picked up: South.");
   await page.press("stop:q2:pickups:0");
   await page.press("back:q2");
@@ -259,7 +261,7 @@ screen("a part is claimed, marked and given back", async () => {
   assert.equal(document.activeElement, page.key("back:q2"));
   await page.press("back:q2");
   await page.press("yes0:back:q2");
-  assert.deepEqual(page.changes().at(-1), ["DELETE", "/hauls/" + id + "/parts/q2/claim", { claim }]);
+  assert.deepEqual(page.changes().at(-1), ["DELETE", "/hauls/" + id + "/parts/q2/claim", { claim, version: 5 }]);
   assert.equal(page.said(), "You gave back part 2.");
   assert.ok(page.key("claim:q2"));
 });
@@ -447,6 +449,184 @@ screen("after a restore everything that was known is forgotten", async () => {
   assert.match(page.$("hauls-open").textContent, /2 parts: 2 free/);
 });
 
+/** A haul of Bo's with a part of Ada's that has two pickups, and one more part. Returns also what others do with it. */
+async function flown(manage = false) {
+  const community = haulServer();
+  const { id } = community.post("b2", { key: String(++posts), title: "Metals", note: null, contract: null, parts: [
+    { mine: false, pickups: [stop("north", "Copper", 60), stop("south", "Copper", 60)], deliveries: [stop("depot", "Copper", 120)] },
+    { mine: false, pickups: [stop("west", "Quartz", 8)], deliveries: [stop("depot", "Quartz", 8)] },
+  ] });
+  const { claim } = community.claim("a1", id, "q1").parts[0];
+  const other = community.claim("c3", id, "q2").parts[1].claim;
+  const page = await opened(browser(community, "a1", { hash: "#hauls/" + id, manage }));
+  /** Something that happens once, before the next request of this kind is answered. */
+  const before = (method, work) => {
+    page.meanwhile = (now) => {
+      if (now !== method) return;
+      page.meanwhile = null;
+      work();
+    };
+  };
+  return {
+    community, id, page, before, claim,
+    /** Which stops of Ada's part are done. */
+    marks() {
+      const [{ pickups, deliveries }] = community.get("a1", id).parts;
+      return [...pickups, ...deliveries].map(({ done }) => done);
+    },
+    /** Ada's app, or Cy's, tells how far they are. */
+    ada: (...done) => community.progress("a1", id, "q1", { claim, pickups: done.slice(0, 2), deliveries: done.slice(2) }),
+    cy: (...done) => community.progress("c3", id, "q2", { claim: other, pickups: done.slice(0, 1), deliveries: done.slice(1) }),
+    sent: () => page.changes().map(([method, , { version }]) => method + " " + version),
+  };
+}
+
+screen("a stop that is marked here undoes nothing that was marked elsewhere", async () => {
+  const { page, before, ada, marks, sent } = await flown();
+  before("PUT", () => ada(true, false, false));
+  await page.press("stop:q1:pickups:1");
+  assert.deepEqual(marks(), [true, true, false]);
+  assert.deepEqual(sent(), ["PUT 3", "PUT 4"]);
+  assert.equal(page.said(), "Marked as picked up: South.");
+  assert.equal(document.activeElement, page.key("at:q1:pickups:1"));
+  // The same the other way around.
+  before("PUT", () => ada(true, true, true));
+  await page.press("stop:q1:pickups:0");
+  assert.deepEqual(marks(), [false, true, true]);
+});
+
+screen("a stop that was marked elsewhere already is marked, and nothing more is sent", async () => {
+  const { page, before, ada, marks, sent } = await flown();
+  before("PUT", () => ada(true, true, false));
+  await page.press("stop:q1:pickups:1");
+  assert.deepEqual([marks(), sent()], [[true, true, false], ["PUT 3"]]);
+  assert.equal(page.said(), "Marked as picked up: South.");
+});
+
+screen("a stop that has become the last one asks before it closes the haul", async () => {
+  const { community, id, page, before, ada, cy, marks, sent } = await flown();
+  ada(true, true, false);
+  await page.wait();
+  before("PUT", () => cy(true, true));
+  await page.press("stop:q1:deliveries:0");
+  assert.deepEqual([marks(), sent().length, community.get("a1", id).closed_at], [[true, true, false], 1, null]);
+  assert.match(page.$("haul-question").textContent, /last open stop/);
+  assert.equal(document.activeElement, page.key("no:stop:q1:deliveries:0"));
+  await page.press("yes0:stop:q1:deliveries:0");
+  assert.equal(community.get("a1", id).outcome, "delivered");
+});
+
+screen("the last stop isn't marked, nor asked about, once the player looks at something else", async () => {
+  const { community, id, page, before, ada, cy } = await flown();
+  ada(true, true, false);
+  await page.wait();
+  before("PUT", () => cy(true, true));
+  const letGo = page.hold();
+  await page.press("stop:q1:deliveries:0");
+  page.held = null;
+  await page.go("#hauls");
+  await letGo();
+  assert.equal(page.said(), "Metals: This is the last open stop by now. Marking it closes the haul, so nothing was done yet.");
+  assert.deepEqual([page.questions(), community.get("a1", id).closed_at], [0, null]);
+  await page.go("#hauls/" + id);
+  assert.equal(page.questions(), 0);
+});
+
+screen("closing with the last stop is given up if it isn't the last one any more", async () => {
+  for (const undo of ["cy", "ada"]) {
+    const { community, id, page, before, ada, cy, marks, sent } = await flown();
+    cy(true, true);
+    ada(true, true, false);
+    await page.wait();
+    await page.press("stop:q1:deliveries:0");
+    before("PUT", () => undo === "cy" ? cy(true, false) : ada(false, true, false));
+    await page.press("yes0:stop:q1:deliveries:0");
+    assert.equal(page.said(), "Something changed meanwhile, so nothing was done.", undo);
+    assert.deepEqual([marks()[2], sent().length, page.questions(), community.get("a1", id).closed_at], [false, 1, 0, null]);
+    assert.match(page.$("haul-parts").textContent, undo === "cy" ? /Cy is on the way/ : /Claimed by you/, "as it is now");
+  }
+});
+
+screen("a part is given back although the haul changed, but only by the claim that was looked at", async () => {
+  const first = await flown();
+  await first.page.press("back:q1");
+  first.before("DELETE", () => first.ada(true, false, false));
+  await first.page.press("yes0:back:q1");
+  assert.deepEqual([first.page.said(), first.community.get("a1", first.id).parts[0].holder], ["You gave back part 1.", null]);
+  assert.deepEqual(first.sent(), ["DELETE 3", "DELETE 4"]);
+
+  // Another tab gave it back and claimed it again, right after the haul had changed.
+  for (const change of ["back", "mark"]) {
+    const { community, id, page, before, cy, sent } = await flown();
+    const again = () => {
+      community.free("a1", id, "q1");
+      community.claim("a1", id, "q1");
+    };
+    if (change === "back") await page.press("back:q1");
+    before(change === "back" ? "DELETE" : "PUT", () => {
+      cy(true, false);
+      before("GET", again);
+    });
+    await page.press(change === "back" ? "yes0:back:q1" : "stop:q1:pickups:0");
+    assert.equal(page.said(), "Something changed meanwhile, so nothing was done.", change);
+    assert.deepEqual([community.get("a1", id).parts[0].holder.id, sent().length], ["a1", 1]);
+  }
+});
+
+screen("freeing a part takes it only from the member that the question named", async () => {
+  const kept = await flown(true);
+  await kept.page.press("free:q2");
+  kept.before("DELETE", () => kept.cy(true, false));
+  await kept.page.press("yes0:free:q2");
+  assert.deepEqual([kept.page.said(), kept.community.get("a1", kept.id).parts[1].holder], ["Part 2 is free again.", null]);
+  assert.deepEqual(kept.sent(), ["DELETE 3", "DELETE 4"]);
+
+  const { community, id, page, before, sent } = await flown(true);
+  await page.press("free:q2");
+  before("DELETE", () => {
+    community.free("c3", id, "q2");
+    community.claim("b2", id, "q2");
+  });
+  await page.press("yes0:free:q2");
+  assert.equal(page.said(), "Something changed meanwhile, so nothing was done.");
+  assert.deepEqual([community.get("a1", id).parts[1].holder.id, sent().length], ["b2", 1]);
+  assert.match(page.$("haul-parts").textContent, /Claimed by Bo/);
+
+  // Given back while the page looks again: that is what was wanted.
+  await page.press("free:q2");
+  before("DELETE", () => {
+    community.free("a1", id, "q1");
+    before("GET", () => community.free("b2", id, "q2"));
+  });
+  await page.press("yes0:free:q2");
+  assert.deepEqual([page.said(), sent().length], ["Part 2 is free again.", 2]);
+});
+
+screen("a haul that never stands still is left alone after three tries", async () => {
+  const { page, cy, marks, sent } = await flown();
+  let loaded = false;
+  page.meanwhile = (method) => { if (method === "PUT") cy(loaded = !loaded, false); };
+  await page.press("stop:q1:pickups:0");
+  assert.deepEqual([sent(), marks()], [["PUT 3", "PUT 4", "PUT 5"], [false, false, false]]);
+  assert.equal(page.said(), "Others are changing this haul right now, so nothing was done. Try again in a moment.");
+  page.meanwhile = null;
+  await page.press("stop:q1:pickups:0");
+  assert.deepEqual(marks(), [true, false, false]);
+});
+
+screen("a question is closed when a new rank takes its answer away", async () => {
+  for (const [key, yes] of [["free:q2", "yes0:free:q2"], ["close", "yes1:close"]]) {
+    const { page } = await flown(true);
+    await page.press(key);
+    assert.ok(page.key(yes));
+    page.manage = false;
+    page.render();
+    assert.deepEqual([page.questions(), page.key(yes), page.key(key)], [0, null, null], key);
+    assert.match(page.said(), /nothing was done/);
+    assert.equal(page.changes().length, 0);
+  }
+});
+
 screen("one change at a time, whatever is pressed", async () => {
   const community = haulServer();
   const { id } = post(community, "b2");
@@ -511,6 +691,31 @@ screen("an answer for somebody who is signed out, or somebody else by now, does 
       if (change) community.free("a1", id, "q1");
     }
   }
+});
+
+screen("an answer for whoever was signed in before isn't remembered, and nothing follows from it", async () => {
+  const { community, id, page, before, cy } = await flown();
+  before("PUT", () => cy(true, false));
+  for (const change of ["stop:q1:pickups:0", "back:q1"]) {
+    page.me = "a1";
+    page.account = { id: "a1", name: "Ada" };
+    await page.go("#hauls/" + id);
+    if (change.startsWith("back")) await page.press(change);
+    const letGo = page.hold();
+    await page.press(change.startsWith("back") ? "yes0:" + change : change);
+    page.held = null;
+    page.me = "c3";
+    page.account = { id: "c3", name: "Cy" };
+    await page.go("#hauls");
+    const { length } = page.calls;
+    await letGo();
+    assert.equal(page.calls.length, length, "neither another try nor a look at it");
+    page.fail = new Error("Can't reach it.");
+    await page.go("#hauls/" + id);
+    assert.equal(page.$("haul-parts").textContent, "This couldn't be loaded.", change);
+    page.fail = null;
+  }
+  assert.equal(community.get("a1", id).parts[0].holder, null);
 });
 
 screen("a part that another account of this browser got isn't shown as the player's own", async () => {

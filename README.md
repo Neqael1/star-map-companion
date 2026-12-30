@@ -146,10 +146,10 @@ The window shows the whole report before it goes anywhere, in words and word for
 - **Report in public** opens a new issue on GitHub, filled in with the short facts. You need a GitHub account, and everybody on the internet can read it once you submit it there. The app shows the text and asks first. Your plan, the log lines and the screenshot aren't part of it.
 - **Save as a file**, to attach to an issue or give to somebody yourself. The screenshot isn't in the file.
 
-If a report can't be sent, for example because your community can't be reached, it stays in the window and you can try again. It never arrives twice. What you wrote and ticked is kept until it is sent, you start again, or you close the page. If the page is only loaded again, add the screenshot again.
+If a report can't be sent, for example because your community can't be reached, it stays in the window and you can try again without it arriving twice. Only if you load the page again in between can it be a second report; the window tells you. What you wrote and ticked is kept until it is sent, you start again, or you close the page. If the page is only loaded again, add the screenshot again.
 
 - **What is in a report:** what you wrote, the app's version, your operating system and browser, and which screen was open. Unless you untick them, also your ship and plan, the page's last errors, and, for a mission, what `Game.log` says about that one contract. A screenshot goes along only if you add one. The app makes it smaller and writes it anew, so nothing hidden in the file is left, but names and chat in the picture stay visible.
-- **What the app leaves out:** names and account numbers of players in the game, your balance, earnings and rewards, your community's address and members, party codes, invite links, keys, and the user name in file paths. What you write yourself is sent as it is.
+- **What the app leaves out:** names and account numbers of players in the game, your balance, earnings and rewards, your community's address and members, party codes, invite links, keys, and the user name in file paths. What you write yourself is sent as you wrote it, except that your community's address, party codes, invite and password links, and the user name in file paths are replaced.
 - **Your name** in the community goes along only if you tick **Tell the developer who I am**. No answer comes back through the app, but then they know whom to ask.
 
 ## Game log imports

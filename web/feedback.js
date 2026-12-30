@@ -303,7 +303,7 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
     if (turn !== latest) return;
     asked = null;
     if (!problem) {
-      draft = { signature: wanted, report: made.report, ways: made.ways, tried: false, picture: null };
+      draft = { signature: wanted, report: made.report, ways: made.ways, cut: asList(made.left_out).map(String), tried: false, picture: null };
       ways = made.ways;
     }
     render();
@@ -463,7 +463,7 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
     write($("feedback-shown-title"), ways && ways.community === null ? "What's in the report" : "What will be sent");
     const waiting = Boolean(text()) && !fresh;
     $("feedback-shown").setAttribute("data-old", String(waiting));
-    write($("feedback-shown-note"), !text() ? "Write what happened, and everything that will be sent shows up here." : waiting ? "Bringing this up to date…" : "This is the whole report. Untick above what you'd rather leave out.");
+    write($("feedback-shown-note"), !text() ? "Write what happened, and everything that will be sent shows up here." : waiting ? "Bringing this up to date…" : ["This is the whole report. Untick above what you'd rather leave out.", ...draft.cut].join(" "));
     $("feedback-raw").hidden = !draft || !text();
     $("feedback-report").hidden = !draft || !text();
     $("feedback-picture").hidden = !picture;

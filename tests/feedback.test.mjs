@@ -196,7 +196,7 @@ function reporter({ community = "Hauliers", missions = [{ id: "m1", title: "Juni
         plan: body.with.plan ? { missions: [] } : null, errors: body.with.errors ? body.errors : [], log: body.with.log ? { contract: "c", lines: ["line"] } : null, from: body.with.from ? "Ada" : null,
       };
       known.set(report.id, report);
-      return structuredClone({ report, ways: app.ways });
+      return structuredClone({ report, ways: app.ways, left_out: app.cut });
     }
     const id = path === "/send" ? body.id : path.split("/")[1];
     if (!known.has(id)) throw refusal("Not here", "not_found", 404);
@@ -388,6 +388,18 @@ screen("the public way shows its text and a warning first, and never opens by it
   app.dialog.close();
   app.open();
   assert.deepEqual([link(), app.$("feedback-write").hidden], [null, false]);
+});
+
+screen("the player is told when something was too long for the report", async () => {
+  const app = reporter();
+  app.open({ what: "Where" });
+  await settled();
+  const note = () => app.$("feedback-shown-note").textContent;
+  assert.match(note(), /leave out\.$/);
+  app.cut = ["The plan is very long, so a part of it is left out."];
+  app.write("Where to");
+  await app.pause();
+  assert.match(note(), /This is the whole report\..* The plan is very long, so a part of it is left out\.$/);
 });
 
 screen("the ways are never mixed up when a community comes or goes", async () => {

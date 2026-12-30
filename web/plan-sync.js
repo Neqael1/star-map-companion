@@ -3,6 +3,8 @@
  * based on an older revision, so the device that is behind merges first and then sends the result.
  */
 
+import { coveredContracts, partKey, partOf, tidyHauls } from "./hauls.js";
+
 const MAX_EARNINGS = 500;
 const STOP_LISTS = ["pickups", "deliveries"];
 
@@ -210,14 +212,19 @@ function settleIds(groups, items, ids) {
   }
 }
 
+/** The missions that hauls of a community were made from. */
+const originals = (hauls) => Object.values(hauls).map(({ original }) => original).filter(Boolean);
+
 /** Find which missions of the three plans are the same one, and the ID that each of them gets. */
 function missionIds(sides) {
-  const wholes = sides.flatMap(({ missions, splits }, side) => [
-    ...missions.filter(({ part }) => !part), ...Object.values(splits),
+  const wholes = sides.flatMap(({ missions, splits, hauls }, side) => [
+    ...missions.filter(({ part }) => !part), ...Object.values(splits), ...originals(hauls),
   ].map((mission) => ({ mission, side })));
   const groups = createGroups(wholes.length);
   joinByKey(groups, wholes, ({ mission }) => mission.id);
   joinByKey(groups, wholes, ({ mission }) => mission.log?.id);
+  // Two devices can put the same part of a community's haul into the plan.
+  joinByKey(groups, wholes, ({ mission }) => partKey(mission));
   joinTracked(groups, wholes);
   const ids = new Map();
   settleIds(groups, wholes, ids);
@@ -259,6 +266,8 @@ function settle(plan, side, ids) {
   settled.missions = fold(side.missions).map((mission) => mission.part ?
     { ...mission, part: { ...mission.part, of: ids.get(mission.part.of) ?? mission.part.of } } : mission);
   settled.splits = Object.fromEntries(fold(Object.values(side.splits)).map((mission) => [mission.id, mission]));
+  settled.hauls = Object.fromEntries(Object.entries(side.hauls).map(([id, record]) => [id, record.original ?
+    { ...record, original: { ...record.original, id: ids.get(record.original.id) ?? record.original.id } } : record]));
   tidySplits(settled);
   for (const key of ["placements", "pins"]) if (plan[key]) settled[key] = renameLots(plan[key], ids);
   if (Array.isArray(plan.earnings)) {
@@ -409,12 +418,32 @@ function mergeMissions(sides, isDismissed) {
   return merged;
 }
 
+const mergeHauls = (...sides) => mergeRecord(...sides, chooseOr((base, mine, theirs) => {
+  // The side that still has a haul has news of it.
+  if (!mine || !theirs) return mine ?? theirs;
+  return mergeRecord(base, mine, theirs, (before, here, there, key) => key === "original" && here && there ?
+    mergeMission(before, here, there) : choose(before, here, there));
+}));
+
+/** Keep the record of every haul that one of these plans still has a part of, also if one side was done with it. */
+function withRecords(records, [base, mine, theirs], plans) {
+  const kept = { ...records };
+  for (const mission of plans.flatMap(({ missions, splits }) => [...missions, ...Object.values(splits)])) {
+    const id = partOf(mission)?.id;
+    const record = id && !kept[id] && (theirs.hauls[id] ?? mine.hauls[id] ?? base.hauls[id]);
+    if (record) kept[id] = record;
+  }
+  return kept;
+}
+
 function planSide(plan) {
   const missions = (Array.isArray(plan.missions) ? plan.missions : []).filter(isRecord)
     .map((mission, index) => ({ ...mission, id: String(mission.id ?? "mission-" + index) }));
   const splits = Object.fromEntries(Object.entries(isRecord(plan.splits) ? plan.splits : {})
     .filter(([, mission]) => isRecord(mission)).map(([id, mission]) => [id, { ...mission, id }]));
-  return { missions, splits };
+  const hauls = Object.fromEntries(Object.entries(isRecord(plan.hauls) ? plan.hauls : {}).filter(([, haul]) => isRecord(haul))
+    .map(([id, haul]) => [id, isRecord(haul.original) ? { ...haul, original: { ...haul.original, id: String(haul.original.id) } } : haul]));
+  return { missions, splits, hauls };
 }
 
 /**
@@ -432,14 +461,19 @@ export function mergePlans(base, mine, theirs) {
   const sides = plans.map((plan, index) => settle(plan, raw[index], ids));
   const dismissed = new Set(mergeSet(...sides.map((side) => side.dismissedHauls ?? [])));
   const contract = choose(...sides.map((side) => side.dismissedContract ?? null));
-  const isDismissed = ({ log, telemetry }) => dismissed.has(log?.id) || (contract !== null && telemetry?.key === contract);
-  const { missions, splits } = mergeMissions(sides, isDismissed);
+  const records = mergeHauls(...sides.map((side) => side.hauls));
+  // What was done on a whole contract that is only in parts now is taken over by them, so it isn't dropped yet.
+  const covered = coveredContracts({ missions: sides.slice(1).flatMap((side) => side.missions), hauls: withRecords(records, sides, sides) });
+  const isDismissed = ({ log, telemetry }) => dismissed.has(log?.id) && !covered.has(log.id) || (contract !== null && telemetry?.key === contract);
+  const flown = mergeMissions(sides, isDismissed);
+  const { missions, splits, hauls, dismissed: removed } = tidyHauls({ ...flown, hauls: withRecords(records, sides, [flown]), dismissed: [...dismissed] });
   const merged = mergeRecord(...sides, (before, here, there, key) => {
     switch (key) {
       case "missions": return missions;
       case "splits": return plans.some((plan) => plan.splits) ? splits : undefined;
+      case "hauls": return plans.some((plan) => plan.hauls) ? hauls : undefined;
       case "placements": case "pins": return mergeLots(before, here, there);
-      case "dismissedHauls": return [...dismissed];
+      case "dismissedHauls": return removed;
       case "earnings": return mergeEarnings(before, here, there);
       default: return choose(before, here, there);
     }

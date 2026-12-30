@@ -755,7 +755,7 @@ async fn squads_are_passed_on() {
     assert_eq!(fake.script().sent.len(), sent);
 
     // The server's allowance for squads is back within seconds.
-    for (seconds, wait) in [(5, "a few seconds"), (60, "a minute")] {
+    for (seconds, wait) in [(5, "a few seconds"), (60, "a minute"), (900, "later")] {
         fake.fault(Some(Fault::Busy(seconds)));
         let message = app.refused("PUT", member, json!({"squad": "s1"})).await;
         assert!(message.contains(wait), "{message}");

@@ -1,6 +1,7 @@
 //! The routes. The app and the page for browsers talk JSON to most of them. A
 //! player's browser opens the sign-in and invite addresses.
 
+mod hauls;
 mod private;
 
 use std::{
@@ -52,7 +53,7 @@ const DEVICE_LIMIT: usize = 40;
 const INVITE_LIMIT: usize = 200;
 const BODY_LIMIT: usize = 16 * 1024;
 const REQUEST_TIME: Duration = Duration::from_secs(20);
-/// For what the app or the page sends, which always fits in a packet or two.
+/// For what the app or the page sends, which mostly fits in a packet or two.
 const BODY_TIME: Duration = Duration::from_secs(5);
 /// Requests at once from a client, and from an IPv6 /48. Far fewer than there
 /// are connections, so that nobody can take them all, and enough for a few
@@ -241,6 +242,7 @@ pub fn router(app: Arc<App>) -> Router {
     }
     let api = api
         .merge(live::routes())
+        .merge(hauls::routes())
         .route_layer(middleware::from_fn(check_version));
     let mut pages = portal::routes(&app.config.name, portal, private);
     if !portal {
@@ -732,10 +734,21 @@ struct Session {
 /// Read what the app sent. Check first whatever can be checked without it:
 /// until it is all there, the request takes up a connection.
 pub async fn body<T: DeserializeOwned>(request: Request) -> Result<T, Problem> {
-    let Json(body) = timeout(BODY_TIME, Json::from_request(request, &()))
+    body_within(request, BODY_TIME).await
+}
+
+const NOT_UNDERSTOOD: Problem = Problem::BadRequest("The server didn't understand this request.");
+
+async fn body_within<T: DeserializeOwned>(request: Request, time: Duration) -> Result<T, Problem> {
+    let Json(body) = timeout(time, Json::from_request(request, &()))
         .await
-        .map_err(|_| Problem::BadRequest("The rest of this request didn't arrive in time."))?
-        .map_err(|_| Problem::BadRequest("The server didn't understand this request."))?;
+        .map_err(|_| Problem::TooSlow)?
+        .map_err(|refused| match refused.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => {
+                Problem::BadRequest("This is too much for the server at once.")
+            }
+            _ => NOT_UNDERSTOOD,
+        })?;
     Ok(body)
 }
 
@@ -1035,6 +1048,15 @@ async fn make_rank(
     .map(Json)
 }
 
+#[derive(Deserialize)]
+struct RankChange {
+    #[serde(flatten)]
+    rank: RankDetails,
+    /// The permissions that whoever asks has heard of. This server may not know
+    /// all of them.
+    knows: Option<Vec<String>>,
+}
+
 async fn change_rank(
     State(app): State<Arc<App>>,
     caller: Caller,
@@ -1042,10 +1064,18 @@ async fn change_rank(
     request: Request,
 ) -> Result<Json<ShownRank>, Problem> {
     app.may_ask(caller, Account::need_owner).await?;
-    let RankDetails { name, permissions } = body(request).await?;
+    let RankChange { rank, knows } = body(request).await?;
+    let RankDetails { name, permissions } = rank;
+    let knows: Permissions = match knows {
+        Some(names) => names
+            .iter()
+            .filter_map(|name| Permission::named(name))
+            .collect(),
+        None => Permission::FIRST.into(),
+    };
     let now = app.now();
     app.signed_in(caller, move |database, account, _| {
-        database.change_rank(&account.id, &id, &name, permissions, now)
+        database.change_rank(&account.id, &id, &name, &permissions, &knows, now)
     })
     .await
     .map(Json)

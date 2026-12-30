@@ -193,7 +193,7 @@
     <section class="view missions-view" id="mission-queue" data-panel="missions" aria-labelledby="missions-title">
       <div class="page">
         <div class="page-head">
-          <h2 id="missions-title">Missions</h2>
+          <h2 id="missions-title" tabindex="-1">Missions</h2>
           <button type="button" id="new-mission" class="button primary"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add mission</button>
           <button type="button" id="mission-menu-button" class="icon-button" popovertarget="mission-menu" aria-label="More mission options" title="More"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
           <div id="mission-menu" class="menu" popover>
@@ -374,6 +374,7 @@
       <button type="button" id="close-community" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
       <div id="community-tabs" class="segmented community-tabs" role="group" aria-label="Community sections" hidden>
         <button type="button" data-section="online">Online</button>
+        <button type="button" data-section="hauls">Hauls</button>
         <button type="button" data-section="account" aria-pressed="true">Account</button>
         <button type="button" data-section="members">Members</button>
         <button type="button" data-section="invites">Invites</button>
@@ -390,8 +391,9 @@
           <p id="community-host" class="note"></p>
           <div class="telemetry-controls"><button type="submit" id="community-continue" class="button primary" aria-describedby="community-host">Sign in</button></div>
         </form>
-        <p id="community-privacy" class="note">You sign in on a page in your browser, with Discord or with a private account, whichever that community offers. With Discord, its server stores your Discord name and ID and never gets your Discord password. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game is sent unless you switch that on for a party. Other members see your name, rank and when you joined, and the community's activity log keeps what was done for 90 days.</p>
+        <p id="community-privacy" class="note">You sign in on a page in your browser, with Discord or with a private account, whichever that community offers. With Discord, its server stores your Discord name and ID and never gets your Discord password. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game unless you share your ship and location with a party, or post or claim a haul. Other members see your name, rank and when you joined, and the community's activity log keeps what was done for 90 days.</p>
         <p id="community-live-privacy" class="note">If the server shows who is online, other members see when this app is running, unless you choose to appear offline. In a party, you can let its members see your ship and location. That is off for each community and account until you switch it on there, and the server never saves it.</p>
+        <p id="community-hauls-privacy" class="note">If the community has hauls, you can post a mission there for others to help with. You see everything that is sent before you post it. If you claim a part, members see that and which of its stops you completed. The server saves all this, and deletes it 30 days after the haul is closed at the latest.</p>
       </div>
       <div class="telemetry-controls">
         <a id="community-open-link" class="button" target="_blank" rel="noopener noreferrer" hidden>Open the sign-in page</a>
@@ -426,7 +428,7 @@
             <label class="switch"><input type="checkbox" role="switch" id="community-share-on" aria-describedby="community-share-state community-share-note">Share my ship and location with my party</label>
             <p id="community-share-state"></p>
             <div class="telemetry-controls"><button type="button" id="community-share-connect" class="button" hidden>Connect the game</button></div>
-            <p id="community-share-note" class="note">While this is on, the members of your party see which ship you control and where you are. Nobody else does, nothing else from the game is sent, and the server never saves it. This is only for this community and account.</p>
+            <p id="community-share-note" class="note">While this is on, the members of your party see which ship you control and where you are. Nobody else does, and the server never saves it. Sharing sends nothing else from the game. This is only for this community and account.</p>
           </div>
           <div id="community-party-team" class="community-block" hidden>
             <form id="community-squad-form" class="community-invite-form" novalidate hidden>
@@ -439,6 +441,30 @@
           </div>
         </section>
         <p id="community-live-status" class="community-says" role="status"></p>
+      </div>
+      <div id="community-hauls" class="community-block" hidden>
+        <p id="community-hauls-state" class="warning" hidden></p>
+        <p id="community-hauls-unsent" class="warning" hidden></p>
+        <div id="community-hauls-lists" class="community-block">
+          <section class="community-block" aria-labelledby="community-hauls-title">
+            <h3 id="community-hauls-title" tabindex="-1">Open hauls</h3>
+            <ul id="community-hauls-open" class="community-list" aria-labelledby="community-hauls-title"></ul>
+            <div class="telemetry-controls"><button type="button" id="community-hauls-open-all" class="button" hidden>Show all</button></div>
+          </section>
+          <section id="community-hauls-closed-part" class="community-block" aria-labelledby="community-hauls-closed-title" hidden>
+            <h3 id="community-hauls-closed-title">Closed hauls</h3>
+            <ul id="community-hauls-closed" class="community-list" aria-labelledby="community-hauls-closed-title"></ul>
+            <div class="telemetry-controls"><button type="button" id="community-hauls-closed-all" class="button" hidden>Show all</button></div>
+          </section>
+        </div>
+        <section id="community-haul" class="community-block" aria-labelledby="community-haul-title" hidden>
+          <div class="telemetry-controls"><button type="button" id="community-haul-back" class="button">Back to all hauls</button></div>
+          <h3 id="community-haul-title" tabindex="-1"></h3>
+          <div id="community-haul-facts"></div>
+          <ol id="community-haul-parts" class="community-haul-parts" aria-label="Parts"></ol>
+          <div id="community-haul-actions" class="telemetry-controls"></div>
+        </section>
+        <p id="community-hauls-status" class="community-says" role="status"></p>
       </div>
       <div id="community-account" class="community-block" hidden>
         <dl class="community-account">
@@ -495,6 +521,30 @@
         <p id="community-owner-status" class="community-says" role="status"></p>
       </div>
     </div>
+  </dialog>
+
+  <dialog id="post-dialog" aria-labelledby="post-title">
+    <form id="post-form" novalidate>
+      <div class="dialog-head">
+        <div><h2 id="post-title" tabindex="-1">Post to community</h2><p id="post-mission"></p></div>
+        <button type="button" id="post-close" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </div>
+      <div class="dialog-body">
+        <p>Each part can be claimed by one member. Tick those that you fly yourself, and join or divide them as you like.</p>
+        <p id="post-same" class="warning" hidden></p>
+        <p id="post-totals" class="note" hidden></p>
+        <ol id="post-parts" class="post-parts" aria-label="Parts"></ol>
+        <div class="telemetry-controls"><button type="button" id="post-again" class="button">Suggest the parts again</button></div>
+        <label class="field">Note for the others<textarea id="post-note" rows="2" maxlength="200" placeholder="Optional, such as where to meet"></textarea></label>
+        <p class="note">Every member of the community sees your name, the title, the note and the parts above, and later who claimed which part and which stops are done. The game's IDs of the contract are sent too, so that apps recognize it. The server deletes it all 30 days after the haul is closed at the latest, and the title stays in the activity log for up to 90 days. What the mission pays, your balance, your ship, where you are and the rest of your plan aren't sent.</p>
+      </div>
+      <div class="dialog-foot">
+        <p id="post-summary"></p>
+        <p id="post-feedback" role="status" tabindex="-1"></p>
+        <button type="button" id="post-cancel" class="button quiet">Cancel</button>
+        <button type="submit" id="post-send" class="button primary">Post</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="mobile-dialog" aria-labelledby="mobile-title">

@@ -2,7 +2,13 @@
 
 use super::*;
 
-const ALL: [&str; 4] = ["invite", "remove_members", "assign_ranks", "view_log"];
+const ALL: [&str; 5] = [
+    "invite",
+    "remove_members",
+    "assign_ranks",
+    "view_log",
+    "manage_hauls",
+];
 
 /// Somebody signed in.
 struct Person {

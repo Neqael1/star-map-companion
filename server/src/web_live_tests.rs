@@ -216,7 +216,7 @@ async fn members_see_each_other_come_and_go() {
     let mut first = community.watch(ada).await;
     let state = first.state().await;
     let expected = json!({
-        "type": "state", "online": [ada.id], "visible": true, "party": null,
+        "type": "state", "online": [ada.id], "visible": true, "party": null, "hauls": 1,
     });
     assert_eq!(state, expected);
 

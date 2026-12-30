@@ -6,7 +6,7 @@ import { cargoWaypoints } from "/cargo-route.js";
 import { cargoForStop, cargoLots } from "/mission-cargo.js";
 import { buildLoadingPlan, loadingForAction, loadingLayoutForAction, pinOptions } from "/loading-plan.js";
 import { activeRun, assignRuns, clearRuns, followContract, joinParts, routeLoads, runGroups, splitMission, verifyRuns } from "/runs.js";
-import { earningId, formatAmount, parseAmount, recordCompleted, removeEntry, setAmount, summarize } from "/earnings.js";
+import { formatAmount, parseAmount, removeEntry, setAmount, summarize } from "/earnings.js";
 import { followShip } from "/flown-ship.js";
 import { createCrateEditor, describeBoxes } from "/crate-editor.js";
 import { containerLimit, createCargoDiagram, shipGroups } from "/cargo-diagram.js";
@@ -16,6 +16,10 @@ import { createLocationPicker } from "/location-picker.js";
 import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
 import { createPlanSync } from "/plan-sync.js";
 import { bindCommunity } from "/community.js";
+import { ignoreHeldKeys } from "/community-hauls.js";
+import {
+  answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, partNote, partOf, payDelivered, payEnded, payFinished, postKey, postReason, rewardText, tidyHauls, wholeQuestion,
+} from "/hauls.js";
 
 const $ = (id) => document.getElementById(id);
 const SYSTEMS = ["Stanton", "Pyro", "Nyx"];
@@ -33,6 +37,8 @@ const state = {
   earnings: [],
   // Contracts divided over several trips, as they were before, by mission id.
   splits: {},
+  // What the plan has to know of community hauls, by their ID, once there are any.
+  hauls: undefined,
 };
 const MAX_DISMISSED = 200;
 let catalog;
@@ -56,6 +62,10 @@ let diagramRequest;
 let viewChosen = false;
 let planProblem = "";
 let waypointToCopy = "";
+// The hauls of the community, where this page has them.
+let hauls = null;
+// The mission whose removal is being asked about, since it is a part that others wait for.
+let givingBack = null;
 // Stops the player opened or closed in the flight plan, by location and visit order.
 const stopToggles = new Map();
 // Where cargo was last stowed this session, by ship, so that undoing an action puts it back in the same bay.
@@ -110,7 +120,12 @@ function holdFocus(node) {
 
 /** Give the focus back to the same control, or to its row or neighbor when the control is gone. */
 function returnFocus() {
-  if (!heldFocus?.list.childElementCount || document.activeElement !== document.body) return;
+  if (!heldFocus || document.activeElement !== document.body) return;
+  if (!heldFocus.list.childElementCount) {
+    // The last mission is gone, such as one that was posted. This is beside the message that can undo it.
+    if (heldFocus.list.id === "mission-list") $("missions-title").focus({ preventScroll: true });
+    return;
+  }
   const rows = [...heldFocus.list.children];
   const own = rows.find(({ dataset }) => dataset.key === heldFocus.key);
   const controls = [...(own ?? rows[Math.min(heldFocus.index, rows.length - 1)]).querySelectorAll(CONTROLS)];
@@ -217,6 +232,8 @@ function restore(saved) {
     state.dismissedContract = saved.dismissedContract ?? null;
     state.pins = saved.pins && typeof saved.pins === "object" ? saved.pins : {};
     state.splits = saved.splits && typeof saved.splits === "object" ? saved.splits : {};
+    // Trying the planner has nothing to do with the player's own missions, so it knows of no hauls either.
+    state.hauls = !replayView && saved.hauls && typeof saved.hauls === "object" ? saved.hauls : undefined;
     state.earnings = Array.isArray(saved.earnings) ? saved.earnings : [];
     state.autoShip = saved.autoShip !== false;
     state.boarded = saved.boarded ?? null;
@@ -236,9 +253,10 @@ function restore(saved) {
 
 /** Everything about the plan that is saved and shared between devices. */
 function planData() {
-  const { start, end, ship, placements, missions, followGame, dismissedContract, pins, autoShip, boarded, earnings, splits } = state;
+  const { start, end, ship, placements, missions, followGame, dismissedContract, pins, autoShip, boarded, earnings, splits, hauls } = state;
   return {
     start, end, ship, placements, missions, followGame, dismissedContract, pins, autoShip, boarded, earnings, splits,
+    ...(hauls && { hauls }),
     dismissedHauls: [...state.dismissedHauls].slice(-MAX_DISMISSED),
   };
 }
@@ -254,6 +272,15 @@ function persist() {
   planSync?.push();
 }
 
+/** The mission with this ID stays open in "Edit stops" after its object was replaced, or the window closes and says why. */
+function editSameMission(id, gone = "This mission isn't in your plan any more, so your changes to it weren't saved.") {
+  if (!id) return;
+  editingMission = state.missions.find((mission) => mission.id === id) ?? null;
+  if (editingMission) return;
+  $("mission-dialog").close();
+  toast(gone);
+}
+
 /** Show a plan that changed on another device, without disturbing what is being looked at here. */
 function showPlan(plan) {
   const editing = editingMission?.id;
@@ -262,13 +289,7 @@ function showPlan(plan) {
   $("end-location").value = state.end;
   $("cargo-ship").value = state.ship;
   $("auto-ship").checked = state.autoShip;
-  if (editing) {
-    editingMission = state.missions.find(({ id }) => id === editing) ?? null;
-    if (!editingMission) {
-      $("mission-dialog").close();
-      toast("This mission was removed on another device.");
-    }
-  }
+  editSameMission(editing, "This mission was removed on another device.");
   renderMissions();
   renderLocationFollow();
   replan();
@@ -309,8 +330,38 @@ function name(id) {
   return locations.get(id)?.name ?? "";
 }
 
+/** The parts of the plan that community hauls change, as hauls.js has them. */
+function haulPlan() {
+  return { missions: state.missions, splits: state.splits, hauls: state.hauls ?? {}, dismissed: [...state.dismissedHauls] };
+}
+
+function takeHaulPlan({ missions, splits, hauls, dismissed }) {
+  const editing = editingMission?.id;
+  Object.assign(state, { missions, splits, dismissedHauls: new Set(dismissed) });
+  if (state.hauls || Object.keys(hauls).length) state.hauls = hauls;
+  editSameMission(editing);
+}
+
+function changeHaulPlan(next) {
+  takeHaulPlan(next);
+  renderMissions();
+  replan();
+}
+
+/** The game's ID for this kind of contract. */
+function definitionOf(mission) {
+  return loggedHauls.find(({ id }) => id === mission.log?.id)?.definition ?? mission.telemetry?.definition ?? null;
+}
+
+/** What has to be answered first about a mission that may be the whole of a haul the plan has parts of. */
+function haulQuestion(mission) {
+  return state.hauls || state.missions.some(partOf) ? wholeQuestion(haulPlan(), mission, definitionOf(mission)) : null;
+}
+
+const canFly = (mission) => canRoute(mission) && !haulQuestion(mission);
+
 function included(mission) {
-  return canRoute(mission) && mission.included !== false;
+  return mission.included !== false && canFly(mission);
 }
 
 /**
@@ -525,7 +576,8 @@ function finishCargo(visit, actions = visit.actions) {
     mission[key].find((stop) => stop.location === action.location).completed = true;
     finished.push({ id: mission.id, key, location: action.location });
   }
-  const paid = recordFinished([...new Set(finished.map(({ id }) => id))]);
+  const paid = payFinished(haulPlan(), earnings, finished.map(({ id }) => id), Date.now());
+  takePay(paid);
   renderMissions();
   setStart(state.followGame && gameLocationId ? gameLocationId : visit.location);
   const next = activeRun(state.missions);
@@ -535,12 +587,13 @@ function finishCargo(visit, actions = visit.actions) {
       const stop = state.missions.find((mission) => mission.id === id)?.[key].find((stop) => stop.location === location);
       if (stop) stop.completed = false;
     }
-    for (const id of paid) {
+    paid.missions.forEach((id, index) => {
       const mission = state.missions.find((mission) => mission.id === id);
-      if (!mission) continue;
+      if (!mission) return;
       delete mission.paid;
-      if (!earnings.some((entry) => entry.id === earningId(mission))) state.earnings = removeEntry(state.earnings, earningId(mission));
-    }
+      const entry = paid.entries[index];
+      if (!earnings.some(({ id }) => id === entry)) state.earnings = removeEntry(state.earnings, entry);
+    });
     renderMissions();
     setStart(state.followGame && gameLocationId ? gameLocationId : start);
   });
@@ -550,39 +603,13 @@ function stopsDone({ pickups, deliveries }) {
   return [...pickups, ...deliveries].every(({ completed }) => completed);
 }
 
-/** Record missions the player just finished by hand. Contracts from the game wait for the game to close them. */
-function recordFinished(ids) {
-  const recorded = [];
-  for (const id of ids) {
-    const mission = state.missions.find((mission) => mission.id === id);
-    if (!mission || mission.paid || mission.log || mission.contract || !stopsDone(mission)) continue;
-    const trips = state.missions.filter(({ part }) => part && part.of === mission.part?.of);
-    if (!trips.every(stopsDone)) continue;
-    mission.paid = true;
-    state.earnings = recordCompleted(state.earnings, mission, { at: Date.now(), earned: null });
-    recorded.push(id);
-  }
-  return recorded;
-}
-
-/** Record contracts the game closed. The pay can show up in the balance a little later than the contract. */
-function recordContracts(ended) {
-  const before = state.earnings;
-  for (const { id, outcome, at, earned } of ended) {
-    if (outcome.toLowerCase() !== "complete") continue;
-    const trips = state.missions.filter((mission) => mission.log?.id === id || mission.contract === id);
-    const entry = state.earnings.find((entry) => entry.id === id);
-    const better = entry && entry.source !== "entered" && earned != null && entry.amount !== earned;
-    if (!trips.length) {
-      // The mission was removed before its pay was known.
-      if (better) state.earnings = recordCompleted(state.earnings, { title: entry.title, log: { id } }, { at: entry.at, earned });
-      continue;
-    }
-    if (trips.some(({ paid }) => paid) && !better) continue;
-    state.earnings = recordCompleted(state.earnings, trips[0], { at: at ?? Date.now(), earned: earned ?? null });
-    for (const mission of trips) mission.paid = true;
-  }
-  return state.earnings !== before;
+/** Take over what missions or hauls have earned, and don't count them again. Returns whether there was anything. */
+function takePay({ earnings, missions, hauls }) {
+  const changed = earnings !== state.earnings;
+  state.earnings = earnings;
+  for (const mission of state.missions) if (missions.includes(mission.id)) mission.paid = true;
+  if (hauls.length) state.hauls = { ...state.hauls, ...Object.fromEntries(hauls.map((id) => [id, { ...state.hauls[id], paid: true }])) };
+  return changed;
 }
 
 function describeCargo({ commodity, amount, unit }) {
@@ -993,7 +1020,7 @@ function renderRoute() {
 }
 
 function renderSelection() {
-  const selectable = state.missions.filter(canRoute);
+  const selectable = state.missions.filter(canFly);
   const count = selectable.filter(included).length;
   const all = $("select-missions");
   $("select-all-row").hidden = !state.missions.length;
@@ -1004,7 +1031,7 @@ function renderSelection() {
   all.disabled = !selectable.length;
   $("mission-badge").hidden = !state.missions.length;
   $("mission-badge").textContent = state.missions.length;
-  const removed = loggedHauls.filter(({ id }) => state.dismissedHauls.has(id)).length;
+  const removed = removedHauls().length;
   $("restore-hauls").hidden = !removed;
   $("restore-hauls").textContent = "Restore " + plural(removed, "removed mission");
   const split = state.missions.some(({ run }) => run != null);
@@ -1016,6 +1043,8 @@ function renderSelection() {
 
 /** What still needs the player's attention on a mission, if anything. */
 function missionNote(mission) {
+  const aboutHaul = partNote(mission);
+  if (aboutHaul && !mission.log?.ended) return aboutHaul;
   if (mission.log?.ended) return mission.log.ended === "complete" ? "Completed in game." :
     "This contract ended in game before it was finished. Remove it when you no longer need it.";
   if (mission.log?.needsReview) {
@@ -1057,7 +1086,47 @@ function placeChoice(mission, choice) {
   return group;
 }
 
+/** Take a part of a haul out of the plan, with all of its trips. */
+function removePart(mission, said) {
+  if (mission === editingMission) $("mission-dialog").close();
+  const before = haulPlan();
+  const { id, part } = partOf(mission);
+  const isGone = (other) => partOf(other)?.id === id && partOf(other).part === part;
+  changeHaulPlan(dropPart(before, id, part));
+  toast(said, () => {
+    if (state.missions.some(isGone)) return;
+    const missions = [...state.missions];
+    before.missions.forEach((other, index) => { if (isGone(other)) missions.splice(Math.min(index, missions.length), 0, other); });
+    const splits = { ...state.splits };
+    for (const [key, original] of Object.entries(before.splits)) if (isGone(original)) splits[key] = original;
+    const now = haulPlan();
+    changeHaulPlan(tidyHauls({ ...now, missions, splits, hauls: { ...now.hauls, ...(before.hauls[id] && { [id]: before.hauls[id] }) } }));
+  });
+}
+
+/**
+ * What to ask before this part leaves the plan: "back" while the community counts on the player for it, "sent" while
+ * it may not know that the part is done, or null.
+ */
+function removalQuestion(mission) {
+  if (!mission.haul || mission.haulState || mission.log?.ended) return null;
+  // Trips count together, so the last one that is done doesn't finish the part by itself.
+  if (!tripsOfPart(mission).every(stopsDone)) return "back";
+  // Only the computer knows what was sent.
+  return !hauls || hauls.isBehind() ? "sent" : null;
+}
+
+const tripsOfPart = (mission) => state.missions.filter((other) => partOf(other)?.id === partOf(mission).id && partOf(other).part === partOf(mission).part);
+
 function removeMission(mission) {
+  if (partOf(mission)) {
+    if (removalQuestion(mission)) {
+      givingBack = mission.id;
+      renderMissions();
+      document.querySelector('[data-control="giveback-no"]')?.focus();
+    } else removePart(mission, mission.title + " removed");
+    return;
+  }
   if (mission === editingMission) $("mission-dialog").close();
   const index = state.missions.indexOf(mission);
   if (index < 0) return;
@@ -1103,14 +1172,106 @@ function byRun(rows) {
   });
 }
 
+function controlButton(text, control, handler, style = "") {
+  const node = button(text, handler, style);
+  node.dataset.control = control;
+  return node;
+}
+
+/** A question about a mission, in its row. */
+function rowQuestion(text, ...answers) {
+  const box = element("div", "", "community-confirm");
+  box.setAttribute("role", "group");
+  box.setAttribute("aria-label", text);
+  const actions = element("div", "", "community-row-actions");
+  actions.append(...answers);
+  box.append(element("p", text), actions);
+  return box;
+}
+
+/** Whether the mission is the whole of a haul that the plan has parts of. */
+function wholeChoice(mission, { haul, title, stray }) {
+  const answer = (same) => () => {
+    const before = haulPlan();
+    changeHaulPlan(answerWhole(before, mission, haul, same));
+    toast(same ? "Your plan has only your parts of it now" : "Both stay in your plan");
+  };
+  if (stray.length) {
+    return rowQuestion("Your plan has parts of the haul " + title + ", which is this contract. But cargo from " + nameList(stray.map(name)) +
+      " is marked as aboard here and is in none of your parts, so this stays off your route.",
+    controlButton("Keep only my parts", "whole-yes", answer(true), "primary"));
+  }
+  return rowQuestion("Is this the same contract as the haul " + title + "? Your plan has parts of that one. Until you answer, this stays off your route.",
+    controlButton("Yes, keep only my parts", "whole-yes", answer(true), "primary"), controlButton("No, it's another one", "whole-no", answer(false)));
+}
+
+/** What to do with a part that isn't the player's any more. */
+function lostChoice(mission) {
+  const { id, part } = mission.haul;
+  const actions = element("div", "", "place-choice");
+  if (mission.haulState === "again") {
+    if (hauls?.isMine(mission.haul)) actions.append(controlButton("Go on with it", "goon", () => {
+      hauls.goOn(mission.haul).then(() => toast("The community sees your progress again"), (error) => toast(error.message));
+    }));
+  } else {
+    actions.append(controlButton("Keep it", "keep", () => {
+      changeHaulPlan(dropPart(haulPlan(), id, part, { keep: true }));
+      toast(mission.title + " is a mission of your own now");
+    }));
+  }
+  actions.append(controlButton("Remove it", "drop", () => removePart(mission, mission.title + " removed")));
+  return actions;
+}
+
+/** Asked before a part leaves the plan that others wait for, or whose end they may not know of yet. */
+function giveBackChoice(mission, kind) {
+  const close = () => {
+    givingBack = null;
+    renderMissions();
+    // Back to where the question came from, if the mission is still there.
+    [...document.querySelectorAll('[data-control="trash"]')].find((node) => node.closest(".mission")?.dataset.key === mission.id)?.focus();
+  };
+  const trips = tripsOfPart(mission);
+  const all = trips.length > 1 ? " All " + trips.length + " trips of this part leave your plan together." : "";
+  const drop = (text, style) => controlButton(text, "giveback-drop", () => {
+    givingBack = null;
+    removePart(mission, mission.title + " removed" + (kind === "back" ? ". It is still yours in the community" : ""));
+  }, style);
+  const cancel = controlButton("Cancel", "giveback-no", close);
+  if (kind === "sent") {
+    return rowQuestion((hauls ? "The community doesn't know yet that you finished this part." : "This part is finished, but this device can't see whether the community knows that yet.") +
+      " If you remove it now, it may stay open there." + all, drop("Remove it anyway", "primary"), cancel);
+  }
+  const loaded = trips.some(({ pickups }) => pickups.some(({ completed }) => completed)) ?
+    " You marked cargo of it as picked up. Whoever claims it next starts from the beginning." : "";
+  if (!hauls?.isMine(mission.haul)) {
+    return rowQuestion("You claimed this part in your community. If you remove it here, it stays yours there, and nobody else can claim it until you give it back in the Community window on your computer." + all,
+      drop("Remove it", "primary"), cancel);
+  }
+  return rowQuestion("Give this part back, so that somebody else can claim it?" + loaded + all,
+    controlButton("Give it back", "giveback-yes", ({ currentTarget }) => {
+      currentTarget.disabled = true;
+      hauls.giveBack(mission.haul).then(() => {
+        close();
+        toast("You gave back " + mission.title);
+      }, (error) => {
+        close();
+        toast(error.message);
+      });
+    }, "primary"),
+    drop("Only remove it from my plan"), cancel);
+}
+
 function renderMissions() {
+  if (givingBack && !state.missions.some((mission) => mission.id === givingBack && removalQuestion(mission))) givingBack = null;
   const entries = state.missions.map((mission) => {
     const row = element("li", "", "mission");
     row.dataset.key = mission.id;
     const check = element("input");
     check.type = "checkbox";
-    check.checked = included(mission);
-    check.disabled = !canRoute(mission);
+    const question = haulQuestion(mission);
+    check.checked = !question && included(mission);
+    check.disabled = !canRoute(mission) || Boolean(question);
     check.id = "route-" + mission.id;
     check.dataset.control = "route";
     check.setAttribute("aria-label", "Put " + mission.title + " on the route");
@@ -1130,10 +1291,15 @@ function renderMissions() {
     const objective = mission.telemetry?.objective ? mission.telemetry.objective + progressText(mission.telemetry) :
       mission.log?.objective;
     if (objective) detail.append(element("p", objective, "note"));
-    if (mission.reward) detail.append(element("p", formatAmount(mission.reward) + " aUEC" + (mission.part ? " for the whole contract" : ""), "note"));
+    if (mission.reward) detail.append(element("p", rewardText(mission), "note"));
     const note = missionNote(mission);
     if (note) detail.append(element("p", note, mission.log?.ended ? "note" : "warning"));
     for (const choice of mission.log?.needsReview ? mission.log.choices ?? [] : []) detail.append(placeChoice(mission, choice));
+    // Trips are one thing here, so only the first of them asks.
+    const isFirst = !mission.part || state.missions.find(({ part }) => part?.of === mission.part.of) === mission;
+    if (question && isFirst) detail.append(wholeChoice(mission, question));
+    if (partNote(mission) && !mission.log?.ended && isFirst) detail.append(lostChoice(mission));
+    if (givingBack === mission.id) detail.append(giveBackChoice(mission, removalQuestion(mission)));
     const legs = element("ul", "", "legs");
     for (const role of CARGO_ROLES) {
       for (const stop of mission[cargoKey(role)]) {
@@ -1162,10 +1328,18 @@ function renderMissions() {
     if (mission.part && state.splits[mission.part.of] && !mission.log?.ended) {
       actions.append(button("Join trips", () => joinTrips(mission.part.of), "quiet"));
     }
+    if (partOf(mission) && hauls?.knows(partOf(mission).server, partOf(mission).id)) {
+      actions.append(controlButton("Show haul", "haul", () => hauls.open(partOf(mission).id), "quiet"));
+    }
+    if (hauls?.canPost() && !question && postReason(mission) !== null) {
+      actions.append(controlButton("Post to community", "post", () => hauls.post(mission.id), "quiet"));
+    }
     const edit = button(mission.log?.needsReview ? "Review stops" : "Edit stops", () => editMission(mission));
     edit.dataset.control = "edit";
+    const trash = iconButton("trash", "Remove " + mission.title, () => removeMission(mission));
+    trash.dataset.control = "trash";
     actions.append(edit,
-      iconButton("trash", "Remove " + mission.title, () => removeMission(mission)));
+      trash);
     row.append(target, detail, actions);
     return row;
   });
@@ -1257,18 +1431,30 @@ function showLogStatus(message, missing = false) {
   $("log-banner").hidden = false;
 }
 
-/** Contracts not to import again: those the player removed, and those divided into trips. */
+/** Contracts that the player removed and the game still has. One that is in the plan as parts of a haul isn't removed. */
+function removedHauls() {
+  const covered = coveredContracts(haulPlan());
+  return loggedHauls.filter(({ id }) => state.dismissedHauls.has(id) && !covered.has(id));
+}
+
+/** Contracts not to import again: those the player removed, those divided into trips, and those in parts of a haul. */
 function skippedHauls() {
-  return new Set([...state.dismissedHauls, ...Object.values(state.splits).map(({ log }) => log?.id).filter(Boolean)]);
+  return new Set([...state.dismissedHauls, ...coveredContracts(haulPlan()), ...Object.values(state.splits).map(({ log }) => log?.id).filter(Boolean)]);
 }
 
 function applyGameLog(log) {
   const imported = missionSync.importHauls(state.missions, log, skippedHauls());
   for (const { id } of log.ended) state.dismissedHauls.delete(id);
+  const parts = followLog(haulPlan(), log);
+  if (parts.changed) takeHaulPlan(parts.plan);
   const trips = followContract(state.missions, log.ended);
-  if (trips.changed) state.missions = trips.missions;
-  const paid = recordContracts(log.ended);
-  if (imported || trips.changed) {
+  if (trips.changed) {
+    const editing = editingMission?.id;
+    state.missions = trips.missions;
+    editSameMission(editing);
+  }
+  const paid = takePay(payEnded(haulPlan(), state.earnings, log.ended, Date.now()));
+  if (imported || trips.changed || parts.changed) {
     renderMissions();
     replan();
   } else {
@@ -1312,7 +1498,7 @@ async function syncGameLog(refresh = false) {
 }
 
 function restoreRemovedHauls() {
-  for (const { id } of loggedHauls) state.dismissedHauls.delete(id);
+  for (const { id } of removedHauls()) state.dismissedHauls.delete(id);
   state.dismissedContract = null;
   persist();
   applyGameLog({ hauls: loggedHauls, ended: [] });
@@ -1334,7 +1520,7 @@ function syncTrackedMission() {
   currentContract = key;
   if (key === state.dismissedContract) return;
   dismissContract(null);
-  if (Object.values(state.splits).some(({ telemetry }) => telemetry?.key === key)) return;
+  if (Object.values(state.splits).some(({ telemetry }) => telemetry?.key === key) || coversTracked(haulPlan(), key)) return;
   const change = missionSync.trackContract(state.missions, key, snapshot, loggedHauls, skippedHauls());
   if (!change) return;
   persist();
@@ -1534,7 +1720,8 @@ function editMission(mission) {
   $("contract-import").open = Boolean(mission.telemetry && !mission.pickups.length);
   $("mission-feedback").textContent = mission.log?.needsReview ?
     "Compare these with the itinerary in mobiGlas and fill in what's missing." : mission.telemetry ?
-    "Once saved, these stops stay as you set them when the game's objective changes." : "";
+    "Once saved, these stops stay as you set them when the game's objective changes." : mission.haul ?
+    "This changes your own plan only. The community sees the part as it was posted." : "";
   openMissionDialog();
 }
 
@@ -2123,14 +2310,47 @@ function bind() {
     persist();
     useFlownShip(snapshot?.vehicle);
   });
+  ignoreHeldKeys($("mission-list"));
   bindMoves();
   bindRuns();
   bindUpdates();
-  bindCommunity({
+  hauls = bindCommunity({
     hidden: pairedView || replayView,
     locate: placeOnMap,
     showPlace: showOnMap,
     onMap: showPartyMembers,
+    haulsChanged: () => renderMissions(),
+    plan: {
+      read: haulPlan,
+      write: changeHaulPlan,
+      follow(change) {
+        const before = haulPlan();
+        const next = change(before);
+        if (next !== before) takeHaulPlan(next);
+        const due = payDelivered(haulPlan(), state.earnings);
+        if (due.hauls.length) {
+          takePay(due);
+          takeHaulPlan(tidyHauls(haulPlan()));
+        }
+        if (next === before && !due.hauls.length) return;
+        renderMissions();
+        replan();
+      },
+      newId: missionId,
+      mission: (id) => state.missions.find((mission) => mission.id === id),
+      postKey(id, fresh = false) {
+        const mission = state.missions.find((mission) => mission.id === id);
+        if (fresh || !postKey(mission)) {
+          mission.postKey = missionId();
+          persist();
+        }
+        return postKey(mission);
+      },
+      definition: definitionOf,
+      placeName: name,
+      misfit: (part) => ships.has(state.ship) ? fitProblem(ships.get(state.ship), part) : null,
+      announce: toast,
+    },
   });
   $("choose-ship").addEventListener("click", () => {
     $("cargo-ship").focus();
@@ -2193,7 +2413,7 @@ function bind() {
   });
   function selectMissions(selected) {
     for (const mission of state.missions) {
-      if (!selected || canRoute(mission)) mission.included = selected;
+      if (!selected || canFly(mission)) mission.included = selected;
     }
     renderMissions();
     replan();

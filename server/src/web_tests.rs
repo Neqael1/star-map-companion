@@ -273,7 +273,7 @@ async fn the_first_owner_signs_in() {
     assert_eq!(account["name"], "player0");
     assert_eq!(account["role"], "owner");
     assert_eq!(account["rank"], Value::Null);
-    assert_eq!(account["permissions"].as_array().unwrap().len(), 4);
+    assert_eq!(account["permissions"].as_array().unwrap().len(), 5);
     assert_eq!(account.as_object().unwrap().len(), 5);
     assert!(!answer.text.contains("90000"), "shows the Discord ID");
     assert_eq!(community.discord.access(), (0, 1));
@@ -969,8 +969,12 @@ impl hyper::body::Body for Endless {
     }
 }
 
-async fn send_endless(app: Arc<App>, from: &str, path: &str, token: &str) -> (u16, Value) {
-    let request = Request::post(path)
+/// `what` is a method and a path.
+async fn send_endless(app: Arc<App>, from: &str, what: &str, token: &str) -> (u16, Value) {
+    let (method, path) = what.split_once(' ').unwrap();
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
         .header("x-forwarded-for", from)
         .header("x-star-map-api", "1")
         .header("authorization", format!("Bearer {token}"))
@@ -991,22 +995,31 @@ async fn nobody_is_waited_for_long() {
     let (owner, _) = community.owner().await;
     let link = community.new_link(&owner, 1).await;
     let (member, _) = community.sign_in(user(1), Some(&link)).await;
-    let send = async |path, token: &str| {
-        let started = Instant::now();
-        let (status, error) = send_endless(community.app.clone(), "1.1.1.1", path, token).await;
-        let waited = started.elapsed() > Duration::from_secs(1);
-        (status, error.as_str().unwrap().to_owned(), waited)
+    // From here on time only passes while all wait for it.
+    tokio::time::pause();
+    let send = async |what, token: &str| {
+        let started = tokio::time::Instant::now();
+        let (status, error) = send_endless(community.app.clone(), "1.1.1.1", what, token).await;
+        let error = error.as_str().unwrap().to_owned();
+        (status, error, started.elapsed().as_secs())
     };
     // Whoever may not do it anyway isn't waited for at all.
     for (token, status, error) in [(STATE, 401, "signed_out"), (&member, 403, "not_allowed")] {
-        let answer = send("/v1/invites", token).await;
-        assert_eq!(answer, (status, error.into(), false));
+        let answer = send("POST /v1/invites", token).await;
+        assert_eq!(answer, (status, error.into(), 0));
     }
-    let started = Instant::now();
-    let answers = tokio::join!(send("/v1/invites", &owner), send("/v1/session", ""));
-    let expected = (400, "bad_request".to_owned(), true);
-    assert_eq!(answers, (expected.clone(), expected));
-    assert!(started.elapsed() < BODY_TIME + Duration::from_secs(2));
+    // Not the code of a request that is wrong: this one can be sent again.
+    for (what, token, seconds) in [
+        ("POST /v1/invites", &*owner, 5),
+        ("POST /v1/session", "", 5),
+        ("POST /v1/hauls", &member, 15),
+        ("PUT /v1/hauls/a/close", &member, 5),
+        ("PUT /v1/hauls/a/parts/b/progress", &member, 5),
+        ("DELETE /v1/hauls/a/parts/b/claim", &member, 5),
+    ] {
+        let answer = send(what, token).await;
+        assert_eq!(answer, (408, "too_slow".into(), seconds), "{what}");
+    }
 }
 
 #[tokio::test]
@@ -1021,7 +1034,7 @@ async fn one_client_has_only_so_many_requests_at_once() {
         assert_eq!(status("2001:db8::1").await, 200);
         let app = community.app.clone();
         slow.push(tokio::spawn(async move {
-            send_endless(app, "2001:db8::1", "/v1/session", "").await
+            send_endless(app, "2001:db8::1", "POST /v1/session", "").await
         }));
         tokio::task::yield_now().await;
     }
@@ -1182,6 +1195,8 @@ async fn nothing_secret_is_written_down() {
     }
 }
 
+#[path = "web_hauls_tests.rs"]
+mod hauls;
 #[path = "web_live_tests.rs"]
 mod live;
 #[path = "web_party_tests.rs"]

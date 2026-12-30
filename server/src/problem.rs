@@ -15,6 +15,8 @@ pub enum Problem {
     Blocked,
     CodeInvalid,
     UsernameTaken,
+    PartTaken,
+    HaulClosed,
     WrongPassword,
     ResetInvalid,
     SignedOut,
@@ -25,6 +27,8 @@ pub enum Problem {
     TooOften(&'static str, u64),
     NotFound,
     BadRequest(&'static str),
+    /// Not a `BadRequest`, because the same request may well arrive next time.
+    TooSlow,
     Unavailable,
 }
 
@@ -68,6 +72,16 @@ impl Problem {
                 "Somebody in this community already has this username. Your invite wasn't used. \
                  Start again and choose another username.",
             ),
+            Self::PartTaken => (
+                StatusCode::CONFLICT,
+                "part_taken",
+                "Somebody else has this part of the haul now, or it was freed.",
+            ),
+            Self::HaulClosed => (
+                StatusCode::CONFLICT,
+                "haul_closed",
+                "This haul is closed, so it can't be changed any more.",
+            ),
             // The same whether or not there is such a username.
             Self::WrongPassword => (
                 StatusCode::FORBIDDEN,
@@ -102,6 +116,11 @@ impl Problem {
                 "There is nothing like that here.",
             ),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "bad_request", message),
+            Self::TooSlow => (
+                StatusCode::REQUEST_TIMEOUT,
+                "too_slow",
+                "The rest of this request didn't arrive in time. Try again.",
+            ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",

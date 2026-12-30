@@ -1,0 +1,793 @@
+//! Hauls: cargo that a member posts for others to fly, divided into parts. One
+//! member holds a part at a time, and the first to claim it gets it.
+//!
+//! Each change is one transaction that starts with who asks and how the haul is
+//! at that moment, so nothing here can overtake anything else. Unlike a place or
+//! a ship on the live connection this is kept, because a haul outlasts a restart.
+
+mod posted;
+
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde::{Deserialize, Serialize};
+
+pub use self::posted::NewHaul;
+use self::posted::{Contract, Marked, Place, Stop};
+use super::{
+    Account, DAY, Database, Permission,
+    activity::{self, Event},
+    begin, names, reader,
+};
+use crate::{
+    limits::{Buckets, Rate},
+    problem::Problem,
+    secrets::{self, Hash},
+};
+
+const OPEN: u32 = 200;
+const OPEN_EACH: u32 = 10;
+const CLOSED_SHOWN: u32 = 50;
+const KEPT_DAYS: u64 = 30;
+/// Of closed ones, for a month in which many members post all day.
+const CLOSED_KEPT: u32 = 1_000;
+/// Of those, for each poster. Otherwise a single member could fill the disk and
+/// push out what the others have closed.
+const CLOSED_KEPT_EACH: u32 = 50;
+/// The same for all whose poster is gone, or deleting an account and making
+/// another would get around it.
+const CLOSED_KEPT_ORPHANED: u32 = 100;
+
+const POSTS: Rate = Rate {
+    burst: 10.0,
+    per_second: 1.0 / 60.0,
+};
+const CHANGES: Rate = Rate {
+    burst: 60.0,
+    per_second: 1.0 / 2.0,
+};
+/// Accounts whose allowance is remembered.
+const REMEMBERED: usize = 10_000;
+
+/// How often each account may change something. Only what changes something
+/// counts, so asking again after a lost answer is free.
+pub struct Allowances {
+    /// What the times given here are counted from. It has no other meaning.
+    start: Instant,
+    posts: Buckets<Hash>,
+    changes: Buckets<Hash>,
+}
+
+impl Allowances {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            posts: Buckets::new(POSTS, REMEMBERED),
+            changes: Buckets::new(CHANGES, REMEMBERED),
+        }
+    }
+
+    fn at(&self, now: u64) -> Instant {
+        self.start + Duration::from_millis(now)
+    }
+
+    fn post(&mut self, by: &Account, now: u64) -> Result<(), Problem> {
+        let at = self.at(now);
+        let taken = self.posts.take(secrets::hash(&by.id), at);
+        taken.map_err(Problem::RateLimited)
+    }
+
+    fn change(&mut self, by: &Account, now: u64) -> Result<(), Problem> {
+        let at = self.at(now);
+        let taken = self.changes.take(secrets::hash(&by.id), at);
+        taken.map_err(Problem::RateLimited)
+    }
+
+    fn tidy(&mut self, now: u64) {
+        let at = self.at(now);
+        self.posts.forget_quiet(at);
+        self.changes.forget_quiet(at);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Delivered,
+    Cancelled,
+}
+
+impl Outcome {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn read(row: &Row, column: usize) -> rusqlite::Result<Option<Self>> {
+        let name: Option<String> = row.get(column)?;
+        Ok(name.map(|name| {
+            if name == Self::Delivered.name() {
+                Self::Delivered
+            } else {
+                Self::Cancelled
+            }
+        }))
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Person {
+    id: String,
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Part {
+    pub id: String,
+    pub holder: Option<Person>,
+    /// Only told to the holder, who proves with it that the part is still theirs.
+    pub claim: Option<String>,
+    pickups: Vec<Marked>,
+    deliveries: Vec<Marked>,
+}
+
+/// A haul as one reader sees it.
+#[derive(Debug, Serialize)]
+pub struct Haul {
+    /// Another one after each restore of a backup.
+    epoch: String,
+    pub id: String,
+    pub version: u64,
+    title: String,
+    note: Option<String>,
+    contract: Option<Contract>,
+    pub poster: Option<Person>,
+    posted_at: u64,
+    pub closed_at: Option<u64>,
+    pub outcome: Option<Outcome>,
+    pub parts: Vec<Part>,
+}
+
+/// How the parts of a haul are doing. Each is in at most one of the first three.
+#[derive(Debug, Serialize)]
+struct Counts {
+    parts: u32,
+    free: u32,
+    picked_up: u32,
+    delivered: u32,
+    mine: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Summary {
+    pub id: String,
+    version: u64,
+    title: String,
+    poster: Option<Person>,
+    posted_at: u64,
+    closed_at: Option<u64>,
+    outcome: Option<Outcome>,
+    scu: Option<u32>,
+    from: Vec<Place>,
+    to: Vec<Place>,
+    #[serde(flatten)]
+    counts: Counts,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Board {
+    /// The same as in each haul.
+    epoch: String,
+    pub revision: u64,
+    pub open: Vec<Summary>,
+    pub closed: Vec<Summary>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Stops<T> {
+    pickups: Vec<T>,
+    deliveries: Vec<T>,
+}
+
+/// What decides whether a haul may be changed.
+struct Found {
+    number: i64,
+    title: String,
+    poster: Option<String>,
+    is_closed: bool,
+}
+
+struct FoundPart {
+    id: String,
+    holder: Option<String>,
+    claim: Option<String>,
+    pickups: Vec<bool>,
+    deliveries: Vec<bool>,
+}
+
+fn marks(done: &[bool]) -> String {
+    done.iter()
+        .map(|done| if *done { '1' } else { '0' })
+        .collect()
+}
+
+fn read_marks(row: &Row, column: usize) -> rusqlite::Result<Vec<bool>> {
+    let kept: String = row.get(column)?;
+    Ok(kept.bytes().map(|mark| mark == b'1').collect())
+}
+
+fn kept<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value).expect("a haul is always JSON")
+}
+
+fn read<T: serde::de::DeserializeOwned>(row: &Row, column: usize) -> rusqlite::Result<T> {
+    let kept: String = row.get(column)?;
+    serde_json::from_str(&kept).map_err(|error| {
+        let text = rusqlite::types::Type::Text;
+        rusqlite::Error::FromSqlConversionFailure(column, text, Box::new(error))
+    })
+}
+
+fn person(id: Option<String>, names: &HashMap<String, String>) -> Option<Person> {
+    let id = id?;
+    let name = names.get(&id)?.clone();
+    Some(Person { id, name })
+}
+
+fn find(connection: &Connection, id: &str) -> Result<Found, Problem> {
+    let query = "SELECT number, title, poster, closed_at IS NOT NULL FROM hauls WHERE id = ?1";
+    let found = connection.query_row(query, [id], |row| {
+        Ok(Found {
+            number: row.get(0)?,
+            title: row.get(1)?,
+            poster: row.get(2)?,
+            is_closed: row.get(3)?,
+        })
+    });
+    found.optional()?.ok_or(Problem::NotFound)
+}
+
+impl Found {
+    fn part(&self, connection: &Connection, id: &str) -> Result<FoundPart, Problem> {
+        let query = "SELECT id, holder, claim, pickups_done, deliveries_done
+                     FROM haul_parts WHERE haul = ?1 AND id = ?2";
+        let found = connection.query_row(query, params![self.number, id], |row| {
+            Ok(FoundPart {
+                id: row.get(0)?,
+                holder: row.get(1)?,
+                claim: row.get(2)?,
+                pickups: read_marks(row, 3)?,
+                deliveries: read_marks(row, 4)?,
+            })
+        });
+        found.optional()?.ok_or(Problem::NotFound)
+    }
+
+    fn need_open(&self) -> Result<(), Problem> {
+        if self.is_closed {
+            return Err(Problem::HaulClosed);
+        }
+        Ok(())
+    }
+
+    /// Whoever posted it looks after it, and so do those who may do that for all.
+    fn need_manager(&self, by: &Account) -> Result<(), Problem> {
+        if self.is_posted_by(by) {
+            return Ok(());
+        }
+        by.need(Permission::ManageHauls)
+    }
+
+    fn is_posted_by(&self, account: &Account) -> bool {
+        self.poster.as_ref() == Some(&account.id)
+    }
+
+    /// To be done once with each change, whatever it was.
+    fn has_changed(&self, change: &Transaction) -> rusqlite::Result<()> {
+        change.execute(
+            "UPDATE hauls SET version = version + 1 WHERE number = ?1",
+            [self.number],
+        )?;
+        raise_revision(change)
+    }
+
+    fn close(&self, change: &Transaction, outcome: Outcome, now: u64) -> rusqlite::Result<()> {
+        change.execute(
+            "UPDATE hauls SET closed_at = ?2, outcome = ?3 WHERE number = ?1",
+            params![self.number, now, outcome.name()],
+        )?;
+        let poster = self.poster.as_deref();
+        delete_surplus_of(change, poster, Some(self.number))?;
+        Ok(())
+    }
+
+    /// Whether there is nothing left to do at any stop of any part.
+    fn is_done(&self, connection: &Connection) -> rusqlite::Result<bool> {
+        let query = "SELECT NOT EXISTS (SELECT 1 FROM haul_parts
+             WHERE haul = ?1 AND instr(pickups_done || deliveries_done, '0') > 0)";
+        connection.query_row(query, [self.number], |row| row.get(0))
+    }
+}
+
+impl FoundPart {
+    fn is_held_by(&self, account: &Account) -> bool {
+        self.holder.as_ref() == Some(&account.id)
+    }
+}
+
+fn raise_revision(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute("UPDATE haul_revision SET revision = revision + 1", [])?;
+    Ok(())
+}
+
+pub fn revision(connection: &Connection) -> rusqlite::Result<u64> {
+    connection.query_row("SELECT revision FROM haul_revision", [], |row| row.get(0))
+}
+
+fn epoch(connection: &Connection) -> rusqlite::Result<String> {
+    connection.query_row("SELECT epoch FROM haul_revision", [], |row| row.get(0))
+}
+
+/// Make this database, which is a restored backup, one that apps can tell from
+/// all before it: with a new epoch, and counting on above `other`, which the
+/// replaced one had reached.
+pub fn go_on_from(connection: &Connection, other: u64) -> rusqlite::Result<()> {
+    let query = "UPDATE haul_revision
+                 SET revision = max(revision, ?1) + 1, epoch = lower(hex(randomblob(16)))";
+    connection.execute(query, [other])?;
+    Ok(())
+}
+
+/// Give up all that this account has to do with hauls. To be done before the
+/// account is deleted.
+pub fn forget_account(connection: &Connection, id: &str, now: u64) -> rusqlite::Result<()> {
+    let changed = connection.execute(
+        "UPDATE hauls SET version = version + 1
+         WHERE poster = ?1 OR number IN (SELECT haul FROM haul_parts WHERE holder = ?1)",
+        [id],
+    )?;
+    if changed == 0 {
+        return Ok(());
+    }
+    connection.execute(
+        "UPDATE haul_parts SET pickups_done = replace(pickups_done, '1', '0'),
+             deliveries_done = replace(deliveries_done, '1', '0')
+         WHERE holder = ?1 AND haul IN (SELECT number FROM hauls WHERE closed_at IS NULL)",
+        [id],
+    )?;
+    connection.execute(
+        "UPDATE haul_parts SET holder = NULL, claim = NULL WHERE holder = ?1",
+        [id],
+    )?;
+    connection.execute(
+        "UPDATE hauls SET closed_at = ?2, outcome = 'cancelled'
+         WHERE poster = ?1 AND closed_at IS NULL",
+        params![id, now],
+    )?;
+    connection.execute(
+        "UPDATE hauls SET poster = NULL, post_key = NULL WHERE poster = ?1",
+        [id],
+    )?;
+    delete_surplus_of(connection, None, None)?;
+    raise_revision(connection)
+}
+
+/// Delete the oldest closed hauls of one poster, or of all who are gone, beyond
+/// what is kept for them. `spared` was closed just now: it stays even if the
+/// clock was set back, or whoever closed it would be told that it isn't there.
+fn delete_surplus_of(
+    connection: &Connection,
+    poster: Option<&str>,
+    spared: Option<i64>,
+) -> rusqlite::Result<usize> {
+    let kept = match poster {
+        Some(_) => CLOSED_KEPT_EACH,
+        None => CLOSED_KEPT_ORPHANED,
+    };
+    connection.execute(
+        "DELETE FROM hauls WHERE number IS NOT ?3 AND number IN (
+             SELECT number FROM hauls WHERE poster IS ?1 AND closed_at IS NOT NULL
+             ORDER BY closed_at DESC, number DESC LIMIT -1 OFFSET ?2)",
+        params![poster, kept, spared],
+    )
+}
+
+/// Delete what was closed long ago, and what is too much in all. What is too much
+/// of one poster goes whenever one of theirs is closed.
+pub fn tidy(database: &mut Database, now: u64) -> Result<(), Problem> {
+    database.allowances.tidy(now);
+    let change = begin(&mut database.connection)?;
+    let deleted = change.execute(
+        "DELETE FROM hauls WHERE closed_at <= ?1 OR number IN (
+             SELECT number FROM hauls WHERE closed_at IS NOT NULL
+             ORDER BY closed_at DESC, number DESC LIMIT -1 OFFSET ?2)",
+        params![now.saturating_sub(KEPT_DAYS * DAY), CLOSED_KEPT],
+    )?;
+    if deleted > 0 {
+        raise_revision(&change)?;
+    }
+    Ok(change.commit()?)
+}
+
+/// The haul as `by` sees it.
+fn show(connection: &Connection, id: &str, by: &Account) -> Result<Haul, Problem> {
+    let names = names(connection)?;
+    let epoch = epoch(connection)?;
+    let query = "SELECT number, id, version, title, note, contract, contract_definition, poster,
+                 posted_at, closed_at, outcome FROM hauls WHERE id = ?1";
+    let found = connection.query_row(query, [id], |row| {
+        let contract: Option<String> = row.get(5)?;
+        let definition = row.get(6)?;
+        let haul = Haul {
+            epoch: String::new(),
+            id: row.get(1)?,
+            version: row.get(2)?,
+            title: row.get(3)?,
+            note: row.get(4)?,
+            contract: contract.map(|id| Contract { id, definition }),
+            poster: person(row.get(7)?, &names),
+            posted_at: row.get(8)?,
+            closed_at: row.get(9)?,
+            outcome: Outcome::read(row, 10)?,
+            parts: Vec::new(),
+        };
+        Ok((row.get::<_, i64>(0)?, haul))
+    });
+    let (number, mut haul) = found.optional()?.ok_or(Problem::NotFound)?;
+    haul.epoch = epoch;
+    let mut query = connection.prepare(
+        "SELECT id, holder, claim, pickups_done, deliveries_done, stops
+         FROM haul_parts WHERE haul = ?1 ORDER BY position",
+    )?;
+    let marked = |stops: Vec<Stop>, done: Vec<bool>| {
+        let stops = stops.into_iter().zip(done);
+        stops.map(|(stop, done)| Marked { stop, done }).collect()
+    };
+    let parts = query.query_map([number], |row| {
+        let holder: Option<String> = row.get(1)?;
+        let is_theirs = holder.as_ref() == Some(&by.id);
+        let stops: Stops<Stop> = read(row, 5)?;
+        Ok(Part {
+            id: row.get(0)?,
+            claim: row.get::<_, Option<String>>(2)?.filter(|_| is_theirs),
+            holder: person(holder, &names),
+            pickups: marked(stops.pickups, read_marks(row, 3)?),
+            deliveries: marked(stops.deliveries, read_marks(row, 4)?),
+        })
+    })?;
+    haul.parts = parts.collect::<Result<_, _>>()?;
+    Ok(haul)
+}
+
+/// The hauls that `which` picks, in its order. Two steps, because the parts of
+/// one haul at a time are found at once and the stops are never read.
+fn summaries(
+    connection: &Connection,
+    by: &Account,
+    names: &HashMap<String, String>,
+    which: &str,
+) -> rusqlite::Result<Vec<Summary>> {
+    // Without a holder a part is only delivered or picked up if they are gone
+    // since. A part without pickups is on its way as soon as somebody has it.
+    let mut counting = connection.prepare(
+        "SELECT count(*),
+             sum(NOT delivered AND NOT picked_up AND holder IS NULL),
+             sum(NOT delivered AND picked_up), sum(delivered), sum(holder IS ?2)
+         FROM (SELECT holder,
+                 instr(pickups_done || deliveries_done, '0') = 0 AS delivered,
+                 instr(pickups_done, '0') = 0
+                     AND (pickups_done <> '' OR holder IS NOT NULL) AS picked_up
+             FROM haul_parts WHERE haul = ?1)",
+    )?;
+    let mut query = connection.prepare(&format!(
+        "SELECT number, id, version, title, poster, posted_at, closed_at, outcome, scu, origins,
+             destinations
+         FROM hauls {which}"
+    ))?;
+    let hauls = query.query_map([], |row| {
+        let number: i64 = row.get(0)?;
+        let counts = counting.query_row(params![number, by.id], |row| {
+            Ok(Counts {
+                parts: row.get(0)?,
+                free: row.get(1)?,
+                picked_up: row.get(2)?,
+                delivered: row.get(3)?,
+                mine: row.get(4)?,
+            })
+        })?;
+        Ok(Summary {
+            id: row.get(1)?,
+            version: row.get(2)?,
+            title: row.get(3)?,
+            poster: person(row.get(4)?, names),
+            posted_at: row.get(5)?,
+            closed_at: row.get(6)?,
+            outcome: Outcome::read(row, 7)?,
+            scu: row.get(8)?,
+            from: read(row, 9)?,
+            to: read(row, 10)?,
+            counts,
+        })
+    })?;
+    hauls.collect()
+}
+
+fn insert(change: &Transaction, new: &NewHaul, by: &Account, now: u64) -> rusqlite::Result<String> {
+    let id = secrets::public_id();
+    let contract = new.contract.as_ref();
+    change.execute(
+        "INSERT INTO hauls (id, post_key, poster, posted_at, title, note, contract,
+             contract_definition, scu, origins, destinations)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            id,
+            new.key,
+            by.id,
+            now,
+            new.title,
+            new.note,
+            contract.map(|contract| &contract.id),
+            contract.and_then(|contract| contract.definition.as_ref()),
+            new.scu(),
+            kept(&new.origins()),
+            kept(&new.destinations()),
+        ],
+    )?;
+    let number = change.last_insert_rowid();
+    let mut query = change.prepare(
+        "INSERT INTO haul_parts (id, haul, position, holder, claim, pickups_done,
+             deliveries_done, stops)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    for (position, part) in new.parts.iter().enumerate() {
+        let done = |stops: &[Marked]| {
+            let done: Vec<_> = stops.iter().map(|marked| marked.done).collect();
+            marks(&done)
+        };
+        let stops = Stops {
+            pickups: part.pickups.iter().map(|marked| &marked.stop).collect(),
+            deliveries: part.deliveries.iter().map(|marked| &marked.stop).collect(),
+        };
+        query.execute(params![
+            secrets::public_id(),
+            number,
+            position as i64,
+            part.mine.then_some(&by.id),
+            part.mine.then(secrets::public_id),
+            done(&part.pickups),
+            done(&part.deliveries),
+            kept(&stops),
+        ])?;
+    }
+    Ok(id)
+}
+
+impl Database {
+    pub fn haul_revision(&self) -> Result<u64, Problem> {
+        Ok(revision(&self.connection)?)
+    }
+
+    /// All open hauls and the last closed ones, newest first.
+    pub fn hauls(&mut self, by: &str) -> Result<Board, Problem> {
+        let change = self.connection.transaction()?;
+        let by = reader(&change, by)?;
+        let names = names(&change)?;
+        let open = "WHERE closed_at IS NULL ORDER BY posted_at DESC, number DESC";
+        let closed = format!(
+            "WHERE closed_at IS NOT NULL ORDER BY closed_at DESC, number DESC LIMIT {CLOSED_SHOWN}"
+        );
+        Ok(Board {
+            epoch: epoch(&change)?,
+            revision: revision(&change)?,
+            open: summaries(&change, &by, &names, open)?,
+            closed: summaries(&change, &by, &names, &closed)?,
+        })
+    }
+
+    pub fn haul(&mut self, by: &str, id: &str) -> Result<Haul, Problem> {
+        let change = self.connection.transaction()?;
+        let by = reader(&change, by)?;
+        show(&change, id, &by)
+    }
+
+    /// Post a haul, or find the one that was posted with the same key. Returns
+    /// whether it is new.
+    pub fn post_haul(&mut self, by: &str, new: NewHaul, now: u64) -> Result<(Haul, bool), Problem> {
+        let new = new.checked()?;
+        let change = begin(&mut self.connection)?;
+        let by = reader(&change, by)?;
+        // Before all limits: the app only asks again because it had no answer.
+        let query = "SELECT id FROM hauls WHERE poster = ?1 AND post_key = ?2";
+        let known: Option<String> = change
+            .query_row(query, [&by.id, &new.key], |row| row.get(0))
+            .optional()?;
+        if let Some(id) = known {
+            return Ok((show(&change, &id, &by)?, false));
+        }
+        let query = "SELECT count(*), count(*) FILTER (WHERE poster = ?1)
+                     FROM hauls WHERE closed_at IS NULL";
+        let (open, theirs): (u32, u32) =
+            change.query_row(query, [&by.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        if theirs >= OPEN_EACH {
+            return Err(Problem::NotAllowed(
+                "You already have 10 open hauls. Close one of them first.",
+            ));
+        }
+        if open >= OPEN {
+            return Err(Problem::NotAllowed(
+                "This community already has 200 open hauls. Some have to be closed first.",
+            ));
+        }
+        let event = Event::HaulPosted { title: &new.title };
+        activity::record_by(&change, now, event, &by, None)?;
+        self.allowances.post(&by, now)?;
+        let id = insert(&change, &new, &by, now)?;
+        raise_revision(&change)?;
+        let haul = find(&change, &id)?;
+        // Only if the poster flew all of it already.
+        if haul.is_done(&change)? {
+            haul.close(&change, Outcome::Delivered, now)?;
+        }
+        let shown = show(&change, &id, &by)?;
+        change.commit()?;
+        Ok((shown, true))
+    }
+
+    /// Take a part that nobody has.
+    pub fn claim_part(
+        &mut self,
+        by: &str,
+        id: &str,
+        part: &str,
+        now: u64,
+    ) -> Result<Haul, Problem> {
+        let change = begin(&mut self.connection)?;
+        let by = reader(&change, by)?;
+        let haul = find(&change, id)?;
+        let part = haul.part(&change, part)?;
+        haul.need_open()?;
+        if part.is_held_by(&by) {
+            return show(&change, id, &by);
+        }
+        if part.holder.is_some() {
+            return Err(Problem::PartTaken);
+        }
+        self.allowances.change(&by, now)?;
+        change.execute(
+            "UPDATE haul_parts SET holder = ?2, claim = ?3 WHERE id = ?1",
+            params![part.id, by.id, secrets::public_id()],
+        )?;
+        haul.has_changed(&change)?;
+        let shown = show(&change, id, &by)?;
+        change.commit()?;
+        Ok(shown)
+    }
+
+    /// Give one's own part back, or take it from somebody else. With `claim`,
+    /// only as long as that is the one it is held by.
+    pub fn free_part(
+        &mut self,
+        by: &str,
+        id: &str,
+        part: &str,
+        claim: Option<&str>,
+        now: u64,
+    ) -> Result<Haul, Problem> {
+        let change = begin(&mut self.connection)?;
+        let by = reader(&change, by)?;
+        let haul = find(&change, id)?;
+        let part = haul.part(&change, part)?;
+        haul.need_open()?;
+        if claim.is_some() && part.claim.as_deref() != claim {
+            return Err(Problem::PartTaken);
+        }
+        let Some(holder) = &part.holder else {
+            return show(&change, id, &by);
+        };
+        if !part.is_held_by(&by) {
+            haul.need_manager(&by)?;
+            let title = &haul.title;
+            activity::record_by(&change, now, Event::PartFreed { title }, &by, Some(holder))?;
+        }
+        self.allowances.change(&by, now)?;
+        change.execute(
+            "UPDATE haul_parts SET holder = NULL, claim = NULL,
+                 pickups_done = replace(pickups_done, '1', '0'),
+                 deliveries_done = replace(deliveries_done, '1', '0')
+             WHERE id = ?1",
+            [&part.id],
+        )?;
+        haul.has_changed(&change)?;
+        let shown = show(&change, id, &by)?;
+        change.commit()?;
+        Ok(shown)
+    }
+
+    /// Note at which stops the holder of a part is done. The haul closes with
+    /// the last one.
+    pub fn set_progress(
+        &mut self,
+        by: &str,
+        id: &str,
+        part: &str,
+        progress: &Progress,
+        now: u64,
+    ) -> Result<Haul, Problem> {
+        let change = begin(&mut self.connection)?;
+        let by = reader(&change, by)?;
+        let haul = find(&change, id)?;
+        let part = haul.part(&change, part)?;
+        let is_theirs = part.is_held_by(&by) && part.claim.as_ref() == Some(&progress.claim);
+        let same = part.pickups == progress.pickups && part.deliveries == progress.deliveries;
+        // Also once the haul is closed: that may be what this very progress did,
+        // and the app had no answer.
+        if is_theirs && same {
+            return show(&change, id, &by);
+        }
+        haul.need_open()?;
+        if !is_theirs {
+            return Err(Problem::PartTaken);
+        }
+        let is_whole = part.pickups.len() == progress.pickups.len()
+            && part.deliveries.len() == progress.deliveries.len();
+        if !is_whole {
+            return Err(Problem::BadRequest(
+                "This part of the haul has another number of stops.",
+            ));
+        }
+        self.allowances.change(&by, now)?;
+        let (pickups, deliveries) = (marks(&progress.pickups), marks(&progress.deliveries));
+        change.execute(
+            "UPDATE haul_parts SET pickups_done = ?2, deliveries_done = ?3 WHERE id = ?1",
+            [&part.id, &pickups, &deliveries],
+        )?;
+        if haul.is_done(&change)? {
+            haul.close(&change, Outcome::Delivered, now)?;
+        }
+        haul.has_changed(&change)?;
+        let shown = show(&change, id, &by)?;
+        change.commit()?;
+        Ok(shown)
+    }
+
+    pub fn close_haul(
+        &mut self,
+        by: &str,
+        id: &str,
+        outcome: Outcome,
+        now: u64,
+    ) -> Result<Haul, Problem> {
+        let change = begin(&mut self.connection)?;
+        let by = reader(&change, by)?;
+        let haul = find(&change, id)?;
+        haul.need_manager(&by)?;
+        if haul.is_closed {
+            return show(&change, id, &by);
+        }
+        if !haul.is_posted_by(&by) {
+            let title = &haul.title;
+            let event = Event::HaulClosed { title, outcome };
+            activity::record_by(&change, now, event, &by, haul.poster.as_deref())?;
+        }
+        self.allowances.change(&by, now)?;
+        haul.close(&change, outcome, now)?;
+        haul.has_changed(&change)?;
+        let shown = show(&change, id, &by)?;
+        change.commit()?;
+        Ok(shown)
+    }
+}
+
+/// Which stops of a part are done: all of them each time, so that it doesn't
+/// matter if this comes twice.
+#[derive(Deserialize)]
+pub struct Progress {
+    pub claim: String,
+    pub pickups: Vec<bool>,
+    pub deliveries: Vec<bool>,
+}

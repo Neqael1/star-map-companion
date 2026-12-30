@@ -8,6 +8,7 @@ export const PERMISSIONS = [
   ["remove_members", "Remove members", "Remove members below their rank, at most 20 a day, let those back in whom no owner removed, and see on which day members were last there."],
   ["assign_ranks", "Give ranks", "Give members below their rank another one that is below their own and allows no more."],
   ["view_log", "Read activity", "See the log of what has been done."],
+  ["manage_hauls", "Manage hauls", "Close any haul, and free parts that others have claimed."],
 ];
 
 export const may = (account, permission) => account?.role === "owner" || Boolean(account?.permissions?.includes(permission));
@@ -74,6 +75,7 @@ export function logParts({ kind, actor = null, subject = null, detail = {} }) {
   const whom = subject ? named(subject) : "a former member";
   const Whom = subject ? named(subject) : "A former member";
   const rank = (name) => named(name ?? "");
+  const title = named(detail.title ?? "");
   const count = (number, one) => number + " " + one + (number === 1 ? "" : "s");
   switch (kind) {
     case "joined": return actor ? line`${Whom} joined with an invite from ${who}.` : line`${Whom} joined.`;
@@ -92,6 +94,12 @@ export function logParts({ kind, actor = null, subject = null, detail = {} }) {
     case "owner_made": return actor ? line`${who} made ${whom} an owner.` : line`${Whom} became an owner.`;
     // No name can mean the server itself or an owner who has since left.
     case "password_reset_made": return actor ? line`${who} made a link for ${whom} to set a new password.` : line`A link was made for ${whom} to set a new password.`;
+    case "haul_posted": return line`${who} posted the haul ${title}.`;
+    case "haul_closed": {
+      const outcome = detail.outcome === "delivered" ? "delivered" : "cancelled";
+      return line`${who} closed the haul ${title} of ${whom} as ${outcome}.`;
+    }
+    case "part_freed": return line`${who} freed a part of the haul ${title} that ${whom} had claimed.`;
     case "owner_stepped_down": return line`${actor ? who : Whom} stepped down as owner.`;
     default: return ["Something happened that this version of the app can't describe."];
   }
@@ -126,8 +134,9 @@ export function logDays(entries, now) {
  * `recheck` asks who we are again, `settled` follows a late redraw. `share(link)` and `featureNew` are for
  * showing a new invite large, and `subheading` is the level under the sections' headings. `resetPasswords` offers
  * owners a link for members who forgot their password, which is of use only where private accounts exist.
+ * `hasHauls()` tells whether the server has hauls: one without them refuses a rank with that permission.
  */
-export function createCommunityPanel({ root, call, recheck, settled = () => {}, share = null, featureNew = false, subheading = "h4", resetPasswords = false }) {
+export function createCommunityPanel({ root, call, recheck, settled = () => {}, share = null, featureNew = false, subheading = "h4", resetPasswords = false, hasHauls = () => true }) {
   const $ = (id) => root.querySelector("#" + id);
   let account = null;
   let section = null; // Which list is shown, "all" for a server without ranks, or none.
@@ -414,7 +423,8 @@ export function createCommunityPanel({ root, call, recheck, settled = () => {}, 
     label.append(name);
     const fields = element("fieldset");
     fields.append(element("legend", "What this rank may do"));
-    const boxes = PERMISSIONS.map(([key, title, explained]) => {
+    const offered = PERMISSIONS.filter(([key]) => key !== "manage_hauls" || hasHauls());
+    const boxes = offered.map(([key, title, explained]) => {
       const check = element("label", undefined, "check");
       const box = element("input");
       box.type = "checkbox";
@@ -449,9 +459,10 @@ export function createCommunityPanel({ root, call, recheck, settled = () => {}, 
         return;
       }
       void change(async () => {
-        // Permissions this version doesn't know are not ours to take away.
-        const unknown = (rank?.permissions ?? []).filter((key) => !PERMISSIONS.some(([known]) => known === key));
-        const body = { name: name.value.trim(), permissions: [...boxes.filter((box) => box.checked).map((box) => box.value), ...unknown] };
+        // Permissions that weren't offered are not ours to take away. The server leaves those alone that it isn't told of.
+        const knows = offered.map(([key]) => key);
+        const unknown = (rank?.permissions ?? []).filter((key) => !knows.includes(key));
+        const body = { name: name.value.trim(), permissions: [...boxes.filter((box) => box.checked).map((box) => box.value), ...unknown], ...rank && { knows } };
         const saved = await call(rank ? "/ranks/" + encodeURIComponent(rank.id) : "/ranks", rank ? "PUT" : "POST", body);
         data.ranks = rank ? data.ranks.map((other) => other.id === rank.id ? saved : other) : [...data.ranks.slice(0, -1), saved, data.ranks.at(-1)];
         // Said first, so that the focus is scrolled clear of the message.

@@ -39,11 +39,12 @@ class Element extends EventTarget {
       yield* child.all();
     }
   }
-  /** Only an ID, a class, or one attribute with its value. */
+  /** Only an ID, a class, a tag, or one attribute with its value. */
   querySelector(selector) {
-    const [, id, className, attribute, value] = /^(?:#([\w-]+)|\.([\w-]+)|\[data-([\w-]+)="(.*)"\])$/.exec(selector);
+    const [, id, className, data, attribute, value, tag] = /^(?:#([\w-]+)|\.([\w-]+)|\[(data-)?([\w-]+)="(.*)"\]|(\w+))$/.exec(selector);
     for (const node of this.all()) {
-      if (id ? node.id === id : className ? node.className.split(" ").includes(className) : node.dataset[attribute] === value) return node;
+      if (id ? node.id === id : className ? node.className.split(" ").includes(className) : tag ? node.tagName === tag :
+        (data ? node.dataset[attribute] : node.getAttribute(attribute)) === value) return node;
     }
     return null;
   }
@@ -58,30 +59,34 @@ class Element extends EventTarget {
   }
   focus() { if (this.getClientRects().length) focused = this; }
   select() {}
+  showModal() { this.open = true; }
+  close() { this.open = false; }
   click() { this.dispatchEvent(new Event("click")); }
 }
 
-/** The element with this ID from index.html, in a page of its own. */
-export function pageWith(id) {
+/** The element with this ID from index.html, in a page of its own, with others after it. */
+export function pageWith(id, ...others) {
   const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8").replaceAll(/<svg[\s\S]*?<\/svg>/g, "");
   const body = new Element("body");
   const events = new EventTarget();
   globalThis.CSS = { escape: String };
   globalThis.document = Object.assign(events, { body, hidden: false, createElement: (tag) => new Element(tag) });
   Object.defineProperty(document, "activeElement", { get: () => focused && body.contains(focused) && focused.getClientRects().length ? focused : body });
-  const from = html.search(new RegExp("<\\w+ id=\"" + id + "\""));
-  const open = [body];
-  for (const [, end, tag, attributes, text] of html.slice(from).matchAll(/<(\/?)(\w+)([^>]*)>([^<]*)/g)) {
-    if (end) open.pop();
-    else {
-      const node = new Element(tag);
-      for (const [, name, value] of attributes.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) node.setAttribute(name, value ?? "");
-      node.className = node.getAttribute("class") ?? "";
-      open.at(-1).append(node);
-      if (!VOID.has(tag)) open.push(node);
+  for (const each of [id, ...others]) {
+    const from = html.search(new RegExp("<\\w+ id=\"" + each + "\""));
+    const open = [body];
+    for (const [, end, tag, attributes, text] of html.slice(from).matchAll(/<(\/?)(\w+)([^>]*)>([^<]*)/g)) {
+      if (end) open.pop();
+      else {
+        const node = new Element(tag);
+        for (const [, name, value] of attributes.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) node.setAttribute(name, value ?? "");
+        node.className = node.getAttribute("class") ?? "";
+        open.at(-1).append(node);
+        if (!VOID.has(tag)) open.push(node);
+      }
+      if (open.length === 1) break;
+      if (text.trim()) open.at(-1).append(text);
     }
-    if (open.length === 1) break;
-    if (text.trim()) open.at(-1).append(text);
   }
   return body.firstChild;
 }

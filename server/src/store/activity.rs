@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{Account, DAY, Database, Permission, Role, names, reader};
+use super::{Account, DAY, Database, Permission, Role, hauls::Outcome, names, reader};
 use crate::problem::Problem;
 
 const KEPT_DAYS: u64 = 90;
@@ -15,6 +15,8 @@ const KEPT: u32 = 20_000;
 /// Of these, joining and leaving. Nobody's limit counts them, so somebody could
 /// repeat them until everything else is gone.
 const KEPT_VISITS: u32 = 5_000;
+/// And hauls that were posted. Everybody may do that, whatever their rank.
+const KEPT_POSTS: u32 = 5_000;
 /// Entries a member may cause within a day. Without a limit, they could push out
 /// what they don't want anyone to read. Owners have none.
 const EACH_DAY: u32 = 300;
@@ -24,7 +26,7 @@ const REMOVALS_EACH_DAY: u32 = 20;
 const LONGEST_WAIT: u64 = 60 * 60;
 const PAGE: usize = 50;
 
-/// Rank names are written down as they were at the time.
+/// Rank names and titles are written down as they were at the time.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "detail")]
 pub enum Event<'a> {
@@ -61,6 +63,18 @@ pub enum Event<'a> {
     OwnerMade,
     OwnerSteppedDown,
     PasswordResetMade,
+    HaulPosted {
+        title: &'a str,
+    },
+    /// Somebody else's haul.
+    HaulClosed {
+        title: &'a str,
+        outcome: Outcome,
+    },
+    /// Somebody else's part of a haul.
+    PartFreed {
+        title: &'a str,
+    },
 }
 
 #[derive(Serialize)]
@@ -155,12 +169,17 @@ pub fn tidy(connection: &Connection, now: u64) -> rusqlite::Result<()> {
          OR id <= (SELECT id FROM activity ORDER BY id DESC LIMIT 1 OFFSET ?2)",
         params![now.saturating_sub(KEPT_DAYS * DAY), KEPT],
     )?;
-    connection.execute(
-        "DELETE FROM activity WHERE kind IN ('joined', 'left')
-         AND id <= (SELECT id FROM activity WHERE kind IN ('joined', 'left')
-                    ORDER BY id DESC LIMIT 1 OFFSET ?1)",
-        [KEPT_VISITS],
-    )?;
+    for (kinds, most) in [
+        ("kind IN ('joined', 'left')", KEPT_VISITS),
+        ("kind = 'haul_posted'", KEPT_POSTS),
+    ] {
+        let delete = format!(
+            "DELETE FROM activity WHERE {kinds}
+             AND id <= (SELECT id FROM activity WHERE {kinds}
+                        ORDER BY id DESC LIMIT 1 OFFSET ?1)"
+        );
+        connection.execute(&delete, [most])?;
+    }
     Ok(())
 }
 

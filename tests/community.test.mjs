@@ -5,9 +5,9 @@ import test from "node:test";
 const read = (file) => readFileSync(new URL("../web/" + file, import.meta.url), "utf8");
 const panel = read("community-panel.js");
 const live = read("community-live.js");
-const source = read("community.js") + live + panel;
-const module = (text) => "data:text/javascript," + encodeURIComponent(text);
-const { describe, hostOf, isSignInUrl, inviteSummary, memberSummary, removedSummary, rankSummary, permissionNames, movedOrder, logParts, logSentence, logDays, sectionsFor, may, PERMISSIONS } = await import(module(read("community.js").replaceAll('"./community-panel.js"', JSON.stringify(module(panel))).replaceAll('"./community-live.js"', JSON.stringify(module(live)))));
+const hauls = read("community-hauls.js");
+const source = read("community.js") + live + hauls + panel;
+const { describe, hostOf, isSignInUrl, inviteSummary, memberSummary, removedSummary, rankSummary, permissionNames, movedOrder, logParts, logSentence, logDays, sectionsFor, may, PERMISSIONS } = await import("../web/community.js");
 
 const server = { name: "Hauliers", host: "club.example.org" };
 const account = { id: "a1", name: "Ada", role: "member" };
@@ -131,7 +131,7 @@ test("members, invites and ranks are summed up with their rank", () => {
   assert.equal(rankSummary({ members: 1, default: true }), "1 member · New players get this rank");
   assert.equal(permissionNames({ permissions: [] }), "No extra permissions");
   assert.equal(permissionNames({ permissions: ["view_log", "invite", "unheard_of"] }), "May: invite people, read activity");
-  assert.deepEqual(PERMISSIONS.map(([key]) => key), ["invite", "remove_members", "assign_ranks", "view_log"]);
+  assert.deepEqual(PERMISSIONS.map(([key]) => key), ["invite", "remove_members", "assign_ranks", "view_log", "manage_hauls"]);
 });
 
 test("a rank moves one step, and never past the default", () => {
@@ -162,6 +162,12 @@ test("the activity log reads as sentences, also about players who have left", ()
   assert.equal(say("owner_stepped_down", "Andy", null), "Andy stepped down as owner.");
   assert.equal(say("password_reset_made", "Andy", "Bo"), "Andy made a link for Bo to set a new password.");
   assert.equal(say("password_reset_made", null, "Bo"), "A link was made for Bo to set a new password.");
+  assert.equal(say("haul_posted", "Andy", null, { title: "Ore run" }), "Andy posted the haul Ore run.");
+  assert.equal(say("haul_closed", "Andy", "Bo", { title: "Ore run", outcome: "cancelled" }), "Andy closed the haul Ore run of Bo as cancelled.");
+  assert.equal(say("haul_closed", "Andy", null, { title: "Ore run", outcome: "delivered" }), "Andy closed the haul Ore run of a former member as delivered.");
+  assert.equal(say("part_freed", "Andy", "Bo", { title: "Ore run" }), "Andy freed a part of the haul Ore run that Bo had claimed.");
+  // So can't a title.
+  assert.deepEqual(logParts({ kind: "haul_posted", actor: "Ada", detail: { title: "X. Bo left" } }), [{ name: "Ada" }, " posted the haul ", { name: "X. Bo left" }, "."]);
   for (const kind of ["invite_deleted", "rank_made", "rank_deleted", "ranks_ordered"]) assert.match(say(kind, "Andy", null, { name: "Chief" }), /^Andy .+\.$/, kind);
   assert.match(say("something_new", "Andy", "Bo"), /can't describe/);
 });
@@ -189,7 +195,7 @@ test("what can be done to somebody comes from the server, and the risky things a
   assert.match(source, /rank\.assignable/);
   for (const words of [/Make " \+ member\.name \+ " an owner\? /, /Step down as owner\? /, /Delete the rank " \+ rank\.name \+ "\? /]) assert.match(source, words);
   const page = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
-  for (const name of ["online", "account", "members", "invites", "ranks", "activity"]) assert.match(page, new RegExp('data-section="' + name + '"'));
+  for (const name of ["online", "hauls", "account", "members", "invites", "ranks", "activity"]) assert.match(page, new RegExp('data-section="' + name + '"'));
   assert.match(page, /see your name, rank and when you joined/);
   assert.match(page, /activity log keeps what was done for 90 days/);
 });

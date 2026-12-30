@@ -365,7 +365,7 @@ impl Share {
     }
 }
 
-async fn changed<T>(source: &mut Option<watch::Receiver<T>>) {
+pub async fn changed<T>(source: &mut Option<watch::Receiver<T>>) {
     if let Some(source) = source
         && source.changed().await.is_ok()
     {
@@ -406,7 +406,7 @@ impl Community {
     }
 
     /// Who is signed in, with their account's ID.
-    fn signed_in_as(&self) -> Option<(Key, String)> {
+    pub(super) fn signed_in_as(&self) -> Option<(Key, String)> {
         let state = self.state();
         let session = state.session.as_ref()?;
         Some((session.key.clone()?, session.account.id.clone()))
@@ -613,7 +613,8 @@ impl Community {
     /// The companion is closing.
     pub async fn close(&self) {
         self.0.share.on.send_replace(None);
-        let _ = timeout(LAST_WORD, self.stop_sharing()).await;
+        let stopping = timeout(LAST_WORD, self.stop_sharing());
+        let _ = tokio::join!(stopping, self.keep_settled());
     }
 
     async fn save_sharing(&self, account: Option<String>) -> Result<(), String> {

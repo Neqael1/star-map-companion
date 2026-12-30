@@ -1,10 +1,13 @@
 //! The one flight plan that every open device shows and changes.
 //!
-//! The server never looks inside the plan. It hands out a revision with it and
-//! refuses a change based on an older one, so that the device merges first and
-//! nobody's work is overwritten.
+//! The companion hands out a revision with it and refuses a change based on an
+//! older one, so that the device merges first and nobody's work is overwritten.
+//! It looks inside the plan for one thing only: which stops are finished in the
+//! parts of community hauls that the player flies, see `flown`. Nothing else in
+//! the plan means anything here, and nothing in it is ever changed or logged.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -37,11 +40,62 @@ struct Stored {
     plan: Option<Plan>,
 }
 
+/// The places of one kind of stop, and whether it is finished there.
+pub type Stops = BTreeMap<String, bool>;
+
+/// What ties a mission to the part of a haul that the player has claimed.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct Claim {
+    /// For which account of which community.
+    pub server: String,
+    pub id: String,
+    pub part: String,
+    pub claim: String,
+}
+
+/// How far the player is with a part.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Progress {
+    pub pickups: Stops,
+    pub deliveries: Stops,
+}
+
+/// The parts of hauls in one revision of the plan.
+pub struct Flown {
+    pub revision: u64,
+    pub parts: BTreeMap<Claim, Progress>,
+}
+
+/// How far the player was with a part when it was taken out of the plan.
 #[derive(Clone)]
-struct Current {
+pub struct Left {
+    /// The last one that had it.
+    pub revision: u64,
+    pub progress: Progress,
+}
+
+fn parts_in(plan: Option<&Plan>) -> BTreeMap<Claim, Progress> {
+    let mut parts: BTreeMap<Claim, Progress> = BTreeMap::new();
+    let missions = plan.and_then(|plan| plan.get("missions"));
+    for mission in missions.and_then(Value::as_array).into_iter().flatten() {
+        let Ok(claim) = Claim::deserialize(&mission["haul"]) else {
+            continue;
+        };
+        let part = parts.entry(claim).or_default();
+        add_stops(&mut part.pickups, &mission["pickups"]);
+        add_stops(&mut part.deliveries, &mission["deliveries"]);
+    }
+    parts
+}
+
+#[derive(Clone)]
+pub struct Current {
     stored: Arc<Stored>,
     /// Set when the app is quitting, so nothing keeps waiting for a change.
     closed: bool,
+    /// Parts of hauls that were taken out of the plan since `take_left`, even if
+    /// they are back by now.
+    left: BTreeMap<Claim, Left>,
 }
 
 struct SaveFile {
@@ -94,6 +148,7 @@ impl SharedPlan {
         let (current, _) = watch::channel(Current {
             stored: Arc::new(stored),
             closed: false,
+            left: BTreeMap::new(),
         });
         Self(Arc::new(Shared {
             file: Mutex::new(SaveFile { path, unreadable }),
@@ -107,6 +162,38 @@ impl SharedPlan {
             .route("/api/shared-plan", get(read_plan).put(change_plan))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .layer(Extension(self.clone()))
+    }
+
+    /// Told of every change to the plan.
+    pub fn watch(&self) -> watch::Receiver<Current> {
+        self.0.current.subscribe()
+    }
+
+    /// The parts of hauls in the plan. One can be divided into several trips. A
+    /// stop is finished once every trip has finished it.
+    pub fn flown(&self) -> Flown {
+        let stored = self.0.current.borrow().stored.clone();
+        Flown {
+            revision: stored.revision,
+            parts: parts_in(stored.plan.as_ref()),
+        }
+    }
+
+    /// The same, with the parts that have been taken out of the plan since the
+    /// last time. No change is ever missed, however fast they follow each other.
+    pub fn take_left(&self) -> (Flown, BTreeMap<Claim, Left>) {
+        let mut taken = None;
+        self.0.current.send_if_modified(|current| {
+            let left = std::mem::take(&mut current.left);
+            taken = Some((current.stored.clone(), left));
+            false
+        });
+        let (stored, left) = taken.expect("it has just been taken");
+        let flown = Flown {
+            revision: stored.revision,
+            parts: parts_in(stored.plan.as_ref()),
+        };
+        (flown, left)
     }
 
     /// Answer every waiting request now, so that quitting doesn't wait for them.
@@ -139,10 +226,27 @@ impl SharedPlan {
             plan: Some(plan),
         };
         file.save(&next).map_err(|_| Refused::NotSaved)?;
-        self.0
-            .current
-            .send_modify(|current| current.stored = Arc::new(next));
+        let mut left = parts_in(stored.plan.as_ref());
+        let still = parts_in(next.plan.as_ref());
+        left.retain(|claim, _| !still.contains_key(claim));
+        self.0.current.send_modify(|current| {
+            for (claim, progress) in left {
+                let revision = base;
+                current.left.insert(claim, Left { revision, progress });
+            }
+            current.stored = Arc::new(next);
+        });
         Ok(base + 1)
+    }
+}
+
+fn add_stops(known: &mut Stops, stops: &Value) {
+    for stop in stops.as_array().into_iter().flatten() {
+        if let Some(place) = stop["location"].as_str() {
+            let completed = stop["completed"] == true;
+            let known = known.entry(place.to_owned()).or_insert(true);
+            *known &= completed;
+        }
     }
 }
 

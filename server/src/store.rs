@@ -1,5 +1,5 @@
-//! Accounts, sessions and invites in one SQLite file, and its backups. Ranks and
-//! the activity log, in the same file, have modules of their own.
+//! Accounts, sessions and invites in one SQLite file, and its backups. Ranks,
+//! hauls and the activity log, in the same file, have modules of their own.
 //!
 //! `DATA_DIR` holds `community.db`, a folder `backups`, and
 //! `removed-accounts.txt`. The last one stays out of the backups on purpose: it
@@ -8,6 +8,7 @@
 //! players were let back in, so that such a database doesn't block them again.
 
 mod activity;
+mod hauls;
 mod presence;
 mod private;
 mod ranks;
@@ -34,6 +35,7 @@ use self::{
 };
 pub use self::{
     activity::Page,
+    hauls::{Board, Haul, NewHaul, Outcome, Progress},
     private::{KNOWN_DAYS, Login, Reset},
     ranks::{Permission, Permissions, ShownRank},
 };
@@ -51,10 +53,16 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema-2.sql"),
     include_str!("schema-3.sql"),
     include_str!("schema-4.sql"),
+    include_str!("schema-5.sql"),
 ];
 
 /// The version since which members can appear offline.
 const CHOICES_SINCE: usize = 4;
+/// The same for hauls.
+const HAULS_SINCE: usize = 5;
+/// Added to the number that counts changes of hauls when the one to go on from
+/// can't be read. More changes than there are between two backups.
+const FAR_AHEAD: u64 = 1_000_000;
 
 const DATABASE: &str = "community.db";
 const REMOVED: &str = "removed-accounts.txt";
@@ -172,9 +180,12 @@ pub struct Store {
 
 impl Store {
     pub fn new(database: Database) -> Self {
+        let live = Live::default();
+        // What can't be read now is told with the next change.
+        live.tell_hauls(database.haul_revision().unwrap_or_default());
         Self {
             database: Arc::new(Mutex::new(database)),
-            live: Arc::default(),
+            live: Arc::new(live),
         }
     }
 
@@ -211,6 +222,7 @@ pub struct Database {
     /// Who has just got a new password, until the live connection has heard.
     /// Their sessions have ended, but they are expected back.
     new_password: Option<String>,
+    allowances: hauls::Allowances,
 }
 
 impl Database {
@@ -233,6 +245,7 @@ impl Database {
             connection: connect(&path).map_err(|error| unusable(&error))?,
             folder: folder.to_owned(),
             new_password: None,
+            allowances: hauls::Allowances::new(),
         };
         database.migrate(now, migrations)?;
         database
@@ -287,7 +300,7 @@ impl Database {
                 }
                 _ => {}
             }
-            removed += change.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
+            removed += delete_account(&change, id, now)?;
         }
         activity::forget_strangers(&change)?;
         change.commit()?;
@@ -566,7 +579,7 @@ impl Database {
                  one. Make somebody else an owner first.",
             ));
         }
-        change.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
+        delete_account(&change, id, now)?;
         activity::forget_strangers(&change)?;
         let rank = account.rank.as_ref();
         let rank = match rank.filter(|rank| rank.id != DEFAULT_RANK) {
@@ -586,7 +599,7 @@ impl Database {
         let (by, removed) = check(&change, by, Act::Remove, id)?;
         activity::record_by(&change, now, Event::Removed, &by, Some(&removed.id))?;
         block(&change, &removed.id, by.role == Role::Owner, now)?;
-        change.execute("DELETE FROM accounts WHERE id = ?1", [&removed.id])?;
+        delete_account(&change, &removed.id, now)?;
         // Before the commit, like a deletion.
         remember(&self.folder, &removed.id, "blocked")?;
         Ok(change.commit()?)
@@ -734,7 +747,8 @@ impl Database {
         Ok(change.commit()?)
     }
 
-    /// Forget sessions, invites and what was done, once they have run out.
+    /// Forget sessions, invites, closed hauls and what was done, once they have
+    /// run out.
     pub fn tidy(&mut self, now: u64) -> Result<(), Problem> {
         self.connection.execute(
             "DELETE FROM sessions WHERE last_used_at < ?1 OR web_until <= ?2",
@@ -744,6 +758,7 @@ impl Database {
             .execute("DELETE FROM invites WHERE expires_at <= ?1", [now])?;
         private::tidy(&self.connection, now)?;
         activity::tidy(&self.connection, now)?;
+        hauls::tidy(self, now)?;
         // What was deleted can still be read in SQLite's log until it is emptied.
         let empty_log = "PRAGMA wal_checkpoint(TRUNCATE)";
         self.connection.query_row(empty_log, [], |_| Ok(()))?;
@@ -880,6 +895,13 @@ fn block(change: &Transaction, id: &str, by_owner: bool, now: u64) -> rusqlite::
         params![id, day(now), by_owner],
     )?;
     Ok(())
+}
+
+/// Delete an account and all that belongs to it. Hauls outlast it, without its
+/// name. Returns how many there were.
+fn delete_account(connection: &Connection, id: &str, now: u64) -> rusqlite::Result<usize> {
+    hauls::forget_account(connection, id, now)?;
+    connection.execute("DELETE FROM accounts WHERE id = ?1", [id])
 }
 
 /// Add a line to the list that a restored database is brought up to date from.
@@ -1142,11 +1164,14 @@ pub fn restore(folder: &Path, name: &str, now: u64) -> Result<String, String> {
     let current = folder.join(DATABASE);
     let blocks = read_blocks(&current);
     let choices = read_choices(&current);
+    let revision = read_haul_revision(&current);
     prepare_restored(
         &folder.join(BACKUPS).join(name),
         &restored,
         blocks.as_deref().unwrap_or_default(),
         choices.as_deref().unwrap_or_default(),
+        revision.ok(),
+        now,
     )
     .map_err(failed)?;
 
@@ -1221,14 +1246,27 @@ fn read_choices(database: &Path) -> rusqlite::Result<Vec<(String, bool)>> {
     choices.collect()
 }
 
+/// How many changes of hauls apps may have heard of: none if it is from before
+/// there were any.
+fn read_haul_revision(database: &Path) -> rusqlite::Result<u64> {
+    let connection = open_replaced(database)?;
+    if version(&connection)? < HAULS_SINCE {
+        return Ok(0);
+    }
+    hauls::revision(&connection)
+}
+
 /// Copy a backup, check it and add `blocks` and `choices`. Sessions and invites
 /// are left out: some of them may have been ended since because they fell into
-/// the wrong hands.
+/// the wrong hands. Changes of hauls are counted on from `revision`, if that is
+/// known.
 fn prepare_restored(
     backup: &Path,
     restored: &Path,
     blocks: &[Block],
     choices: &[(String, bool)],
+    revision: Option<u64>,
+    now: u64,
 ) -> Result<(), Failure> {
     remove_if_there(restored)?;
     private_file(restored)?;
@@ -1247,6 +1285,8 @@ fn prepare_restored(
     connection.pragma_update(None, "foreign_keys", true)?;
     connection.execute_batch("DELETE FROM sessions; DELETE FROM invites;")?;
     private::forget_secrets(&connection)?;
+    // An older backup first needs the places for what follows.
+    update(&mut connection, MIGRATIONS)?;
     for block in blocks {
         connection.execute(
             "INSERT OR REPLACE INTO blocked (discord_id, id, name, blocked_at)
@@ -1254,11 +1294,21 @@ fn prepare_restored(
             block.clone(),
         )?;
         // Under an ID the list of removed accounts may say something else about.
-        connection.execute("DELETE FROM accounts WHERE discord_id = ?1", [&block.0])?;
+        let query = "SELECT id FROM accounts WHERE discord_id = ?1";
+        let account = connection.query_row(query, [&block.0], |row| row.get(0));
+        if let Some(account) = account.optional()? {
+            let account: String = account;
+            delete_account(&connection, &account, now)?;
+        }
     }
+    // An app that saw the replaced hauls must notice that these are others.
+    let reached = match revision {
+        Some(revision) => revision,
+        None => hauls::revision(&connection)? + FAR_AHEAD,
+    };
+    hauls::go_on_from(&connection, reached)?;
     // Nobody who chose to appear offline since the backup may be shown again
-    // without knowing. An older backup first needs the place for that choice.
-    update(&mut connection, MIGRATIONS)?;
+    // without knowing.
     for (id, visible) in choices {
         connection.execute(
             "UPDATE accounts SET visible = ?2 WHERE id = ?1",

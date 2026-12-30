@@ -1,11 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     env,
     fs::{self, File},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
+
+use crate::shared_plan::{Claim, Progress};
 
 const CHANNELS: [&str; 4] = ["LIVE", "PTU", "EPTU", "TECH-PREVIEW"];
 const NO_FOLDER: &str = "Could not find the user settings folder.";
@@ -23,9 +26,41 @@ struct Settings {
     shares_as: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     community: Option<Community>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    haul_progress: Vec<HaulProgress>,
     /// Kept as found, so going back a version does not lose newer settings.
     #[serde(flatten)]
     other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Which stops of a claimed part of a haul were finished in the plan when that
+/// was last settled with the community server. What differs from it since is the
+/// player's doing, and what the server says otherwise isn't.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct HaulProgress {
+    #[serde(flatten)]
+    pub claim: Claim,
+    /// Of the plan at that time.
+    pub revision: u64,
+    /// Of the server at that time. If it has another one, it was restored from a
+    /// backup and may have lost all of this.
+    #[serde(default)]
+    pub epoch: String,
+    #[serde(flatten)]
+    pub done: Places,
+    /// Where something else has been sent since, and may have got there or not.
+    #[serde(default)]
+    pub sending: Places,
+    /// What still has to be sent although the mission isn't in the plan any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Progress>,
+}
+
+/// Some of the stops of a part.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Places {
+    pub pickups: BTreeSet<String>,
+    pub deliveries: BTreeSet<String>,
 }
 
 /// The community server the player used last. Its key is never kept here.
@@ -57,6 +92,7 @@ impl Default for Settings {
             auto_update: true,
             shares_as: None,
             community: None,
+            haul_progress: Vec::new(),
             other: serde_json::Map::new(),
         }
     }
@@ -163,6 +199,22 @@ pub fn set_community(file: &Path, community: Option<Community>) -> Result<(), St
         return Ok(());
     }
     settings.community = community;
+    save_to(file, &settings)
+}
+
+pub fn haul_progress(file: &Path) -> Vec<HaulProgress> {
+    load_from(file).map_or_else(|_| Vec::new(), |settings| settings.haul_progress)
+}
+
+pub fn set_haul_progress(file: &Path, progress: Vec<HaulProgress>) -> Result<(), String> {
+    let _lock = SETTINGS_LOCK
+        .lock()
+        .map_err(|_| "Could not access the community setting.")?;
+    let mut settings = load_from(file)?;
+    if settings.haul_progress == progress {
+        return Ok(());
+    }
+    settings.haul_progress = progress;
     save_to(file, &settings)
 }
 

@@ -947,6 +947,15 @@ fn common_routes() -> Router<Arc<Catalog>> {
             }),
         )
         .route(
+            "/community-hauls.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/community-hauls.js"),
+                )
+            }),
+        )
+        .route(
             "/community-live.js",
             get(|| async {
                 (
@@ -979,6 +988,15 @@ fn common_routes() -> Router<Arc<Catalog>> {
                 (
                     [(header::CONTENT_TYPE, "text/javascript")],
                     include_str!("../web/mobile-share.js"),
+                )
+            }),
+        )
+        .route(
+            "/hauls.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/hauls.js"),
                 )
             }),
         )
@@ -1323,6 +1341,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     updater.start();
     community.start();
     community.share(&telemetry);
+    community.haul(&shared_plan);
     let quit = async {
         if no_tray {
             std::future::pending::<()>().await;

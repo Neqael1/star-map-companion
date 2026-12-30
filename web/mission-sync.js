@@ -18,6 +18,12 @@ function cleanTitle(title) {
   return normalizeLocation((title ?? "").replace(/\[[^\]]*\]/g, ""));
 }
 
+/** Whether two titles are the same as far as a community keeps them. */
+export const sameTitle = (a, b) => {
+  const [one, other] = [a, b].map((title) => cleanTitle(String(title ?? "").trim().slice(0, 100)));
+  return Boolean(one) && one === other;
+};
+
 export function matchingHauls(hauls, definition, title) {
   const byDefinition = definition && hauls.filter((haul) =>
     haul.definition.toLowerCase() === definition.toLowerCase());

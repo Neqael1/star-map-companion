@@ -835,7 +835,14 @@ async fn sessions_end_after_ninety_unused_days() {
 
 #[tokio::test]
 async fn too_many_requests_are_refused_by_client() {
-    let community = Community::new().await;
+    let mut community = Community::new().await;
+    // It doesn't come back while a slow machine is still sending them.
+    let slow = |rate: Rate| Rate {
+        per_second: 0.001,
+        ..rate
+    };
+    Arc::get_mut(&mut community.app).unwrap().other_limit =
+        Limiter::new(slow(OTHER_CLIENT), slow(OTHER_NETWORK));
     let path = format!(
         "/v1/sign-in?port={PORT}&state={STATE}&challenge={}",
         secrets::challenge(VERIFIER)

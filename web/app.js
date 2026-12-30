@@ -17,6 +17,7 @@ import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
 import { createPlanSync } from "/plan-sync.js";
 import { bindCommunity } from "/community.js";
 import { ignoreHeldKeys } from "/community-hauls.js";
+import { describePlanner, rememberError, reportProblem } from "/feedback.js";
 import {
   answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, partNote, partOf, payDelivered, payEnded, payFinished, postKey, postReason, rewardText, tidyHauls, wholeQuestion,
 } from "/hauls.js";
@@ -466,6 +467,9 @@ async function post(path, data) {
   return result;
 }
 
+/** Whether an error of the planner is worth a report. Too many stops are the player's own choice. */
+const isFault = (message) => Boolean(message) && !/^at most /i.test(message);
+
 async function replan() {
   persist();
   const request = ++requestNumber;
@@ -494,6 +498,7 @@ async function replan() {
     if (request !== requestNumber) return;
     planProblem = error.message;
     $("route-status").textContent = planProblem;
+    rememberError("Route: " + planProblem);
   } finally {
     clearTimeout(waiting);
   }
@@ -902,10 +907,11 @@ function renderTask(visit, action, loading, canFinish) {
     line.append(element("strong", describeCargo(item)));
     body.append(line);
   }
-  if (!lots.length && !cargo.length) {
+  const controls = element("div", "", "task-controls");
+  const unlisted = !lots.length && !cargo.length;
+  if (unlisted) {
     body.append(element("p", isPickup ? "Cargo not listed. Enter its boxes to plan where they go." : "Cargo not listed.", "task-cargo note"));
   }
-  const controls = element("div", "", "task-controls");
   if (canFinish) {
     const done = button("Done", () => finishCargo(visit, [action]));
     done.disabled = !isPickup && mission.pickups.some(({ completed }) => !completed);
@@ -927,9 +933,23 @@ function renderTask(visit, action, loading, canFinish) {
   if (ship?.bays.length > 1) {
     for (const { lot } of lots) controls.append(moveButton(lot, lots.length > 1 ? "Change bay of " + lot.commodity : "Change bay"));
   }
+  // What the player typed in themselves isn't the app's mistake.
+  if (unlisted && fromGame(mission)) {
+    controls.append(reportButton(mission, "cargo", "The cargo isn't listed. " + (isPickup ? "Pick up at " : "Deliver to ") + name(action.location) + "."));
+  }
   if (controls.childElementCount) body.append(controls);
   task.append(body);
   return task;
+}
+
+const fromGame = (mission) => Boolean(mission.log?.id || mission.telemetry);
+
+/** Reports what the planner got wrong about a mission, with that filled in. */
+function reportButton(mission, kind, what) {
+  const report = button("Report this", () => reportProblem({ kind, mission: mission.id, what }), "quiet");
+  report.dataset.control = "report-" + kind;
+  report.setAttribute("aria-label", "Report a problem with " + mission.title);
+  return report;
 }
 
 function boxesButton(mission, pickup) {
@@ -1014,6 +1034,7 @@ function renderRoute() {
   $("plan-empty").hidden = Boolean(first);
   $("plan-empty-action").hidden = !state.plan || Boolean(state.plan.end);
   $("plan-empty-action").textContent = state.missions.length ? "Choose missions" : "Add a mission";
+  $("route-report").hidden = !isFault(planProblem);
   updateList("stops", visits.map((visit) => renderStop(visit, first, loading, navigation)));
   renderMap();
   updateCargoDiagram(loading);
@@ -1063,6 +1084,18 @@ function missionNote(mission) {
     return "Pickup location missing. Edit the stops if you still need to collect the cargo.";
   }
   return "";
+}
+
+/** What to report about places of a mission that the planner couldn't find, or "" if it found them or leaves a choice. */
+function placeProblem(mission) {
+  if (!fromGame(mission) || mission.log?.ended || partNote(mission)) return "";
+  if (mission.log?.needsReview) {
+    const { unresolvedPickups: pickups = 0, unresolvedDeliveries: deliveries = 0, choices = [] } = mission.log;
+    if (choices.length === pickups + deliveries && choices.length) return "";
+    const missing = [pickups && plural(pickups, "pickup"), deliveries && (deliveries === 1 ? "1 delivery" : deliveries + " deliveries")].filter(Boolean);
+    return "The planner couldn't place " + (missing.join(" and ") || "a stop") + " of this mission.";
+  }
+  return hasStops(mission) ? "" : "The planner found no stops for this mission.";
 }
 
 /** Buttons for the few places a stop can be at. */
@@ -1338,6 +1371,8 @@ function renderMissions() {
     edit.dataset.control = "edit";
     const trash = iconButton("trash", "Remove " + mission.title, () => removeMission(mission));
     trash.dataset.control = "trash";
+    const lost = placeProblem(mission);
+    if (lost) actions.append(reportButton(mission, "mission", lost));
     actions.append(edit,
       trash);
     row.append(target, detail, actions);
@@ -1999,6 +2034,7 @@ async function openRuns() {
   $("runs-list").replaceChildren();
   $("runs-problems").replaceChildren();
   $("runs-feedback").textContent = "";
+  $("runs-report").hidden = true;
   $("runs-subtitle").textContent = "Working out what fits the " + ship.name + "…";
   if (!$("runs-dialog").open) $("runs-dialog").showModal();
   try {
@@ -2027,6 +2063,8 @@ async function openRuns() {
     if (request !== runsRequest) return;
     $("runs-subtitle").textContent = "";
     $("runs-feedback").textContent = error.message;
+    rememberError("Runs: " + error.message);
+    $("runs-report").hidden = !isFault(error.message);
   }
 }
 
@@ -2187,6 +2225,7 @@ function renderUpdate(status) {
   $("update-label").textContent = ready ? "Restart to update" : available ? "Update available" : "";
   $("open-update").classList.toggle("quiet", !ready && !available);
   $("open-update").setAttribute("aria-label", $("update-label").textContent || "App updates");
+  if (phase === "failed" && $("update-status").dataset.phase !== phase) rememberError("Update: it couldn't be installed. " + (message ?? ""));
   $("update-status").dataset.phase = phase;
   $("update-status").textContent = message ?? {
     off: "You have version " + version + ". Update checks are turned off.",
@@ -2199,6 +2238,7 @@ function renderUpdate(status) {
   $("restart-update").hidden = $("restart-note").hidden = !ready;
   $("install-update").hidden = !available || !canInstall;
   $("check-update").hidden = ready || phase === "downloading" || phase === "off";
+  $("update-report").hidden = phase !== "failed";
   $("update-link").hidden = !url;
   if (url) $("update-link").href = url;
   $("auto-update").checked = automatic;
@@ -2311,6 +2351,13 @@ function bind() {
     useFlownShip(snapshot?.vehicle);
   });
   ignoreHeldKeys($("mission-list"));
+  $("runs-report").addEventListener("click", () =>
+    reportProblem({ kind: "route", what: "The missions couldn't be split into runs: " + $("runs-feedback").textContent }));
+  $("update-report").addEventListener("click", () => reportProblem({ kind: "other", what: "The update couldn't be installed." }));
+  describePlanner(() => {
+    const { earnings, ...plan } = planData();
+    return { plan, missions: state.missions.map(({ id, title }) => ({ id, title })), ship: ships.get(state.ship)?.name ?? null, placeName: name, announce: toast };
+  });
   bindMoves();
   bindRuns();
   bindUpdates();
@@ -2552,12 +2599,17 @@ function bind() {
   });
 }
 
+// Not with the other buttons, which are missing when the planner can't start.
+let started = true;
+$("route-report").addEventListener("click", () => reportProblem(started ?
+  { kind: "route", what: "The route couldn't be worked out: " + planProblem } : { kind: "other", what: "The planner couldn't start." }));
+
 window.addEventListener("hashchange", showView);
 wideLayout.addEventListener("change", showView);
 
 try {
   const responses = await Promise.all([fetch("/api/map"), fetch("/api/cargo-ships")]);
-  if (responses.some((response) => !response.ok)) throw new Error();
+  if (responses.some(({ ok }) => !ok)) throw new Error("The map or the ships didn't load (" + responses.map(({ status }) => status).join(", ") + ").");
   const [mapData, shipData] = await Promise.all(responses.map((response) => response.json()));
   catalog = mapData;
   ships = new Map(shipData.ships.map((ship) => [ship.id, ship]));
@@ -2610,4 +2662,7 @@ try {
   $("plan-empty").hidden = false;
   $("plan-empty-action").hidden = true;
   $("route-status").textContent = "The planner couldn't load its map. Restart Star Map Companion, then refresh this page.";
+  rememberError(error);
+  started = false;
+  $("route-report").hidden = false;
 }

@@ -153,7 +153,7 @@ test("the page says that others see who is online, and has the section first", (
   assert.match(page, /other members see when this app is running, unless you choose to appear offline/);
   assert.ok(page.indexOf('data-section="online"') < page.indexOf('data-section="account"'));
   assert.match(page, /id="community-live" class="community-block" hidden>/);
-  assert.match(page, /nothing from the game unless you share your ship and location with a party, or post or claim a haul/);
+  assert.match(page, /nothing from the game unless you share your ship and location with a party, post or claim a haul, or send a problem report/);
   assert.match(page, /id="community-share" class="community-block" hidden>/);
   assert.doesNotMatch(page.match(/<input[^>]*id="community-share-on"[^>]*>/)[0], /checked/);
 });

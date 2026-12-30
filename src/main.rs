@@ -974,6 +974,15 @@ fn common_routes() -> Router<Arc<Catalog>> {
             }),
         )
         .route(
+            "/feedback.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/feedback.js"),
+                )
+            }),
+        )
+        .route(
             "/live-telemetry.js",
             get(|| async {
                 (

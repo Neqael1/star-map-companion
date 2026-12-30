@@ -947,6 +947,15 @@ fn common_routes() -> Router<Arc<Catalog>> {
             }),
         )
         .route(
+            "/community-live.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/community-live.js"),
+                )
+            }),
+        )
+        .route(
             "/community-panel.js",
             get(|| async {
                 (

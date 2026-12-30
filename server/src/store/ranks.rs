@@ -97,7 +97,7 @@ pub struct ShownRank {
 
 /// What `account` reads, from accounts and their ranks.
 pub const ACCOUNTS: &str = "SELECT accounts.id, accounts.name, role, ranks.id, ranks.name,
-     permissions, position, joined_at, last_seen_at, discord_id
+     permissions, position, joined_at, last_seen_at, discord_id, seen_before
      FROM accounts JOIN ranks ON ranks.id = accounts.rank";
 
 pub fn account(row: &Row) -> rusqlite::Result<Account> {

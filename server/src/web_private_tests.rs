@@ -1,6 +1,9 @@
 //! Accounts with a username and a password: signing in to the app and in a
 //! browser, guessing, and forgotten passwords.
 
+#[path = "web_private_live_tests.rs"]
+mod live;
+
 use super::*;
 use crate::passwords::Password;
 

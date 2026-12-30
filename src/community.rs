@@ -1,10 +1,13 @@
-//! Signing in to an invite-only community server with Discord. The browser
-//! does the Discord part; the server then sends it back to `/signed-in` on this
-//! computer with a one-time code, which only this process can swap for a key.
+//! Signing in to an invite-only community server. That happens in the browser,
+//! with Discord or a private account, whichever the server offers. The server
+//! then sends it back to `/signed-in` on this computer with a one-time code,
+//! which only this process can swap for a key.
 //!
 //! The key goes to the address that issued it and nowhere else: never to the
 //! page, a paired phone, a log or an error. It is kept in the system keyring.
 //! Everything else in the companion works without any of this.
+mod live;
+
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -59,7 +62,7 @@ const UNLOCK_TO_SAVE: Duration = Duration::from_secs(30);
 
 const STOPPED: &str = "This sign-in was cancelled or replaced by a newer one.";
 const TOO_LATE: &str = "The sign-in took too long or was already used. Start again.";
-const FAILED: &str = "The sign-in with Discord didn't work. Try again.";
+const FAILED: &str = "The sign-in didn't work. Try again.";
 const OTHER_SERVER: &str = "The answer came from a different community server than the one you chose, so the sign-in was stopped and nothing was sent. Be careful with that invite and ask the person who gave it to you.";
 const UPDATE_REQUIRED: &str =
     "This community needs a newer version of Star Map Companion. Update it and try again.";
@@ -197,7 +200,7 @@ struct Session {
 }
 
 enum Stage {
-    /// The player is with Discord in the browser.
+    /// The player is signing in in the browser.
     Browser,
     /// The server is asked for a key, or that key is being stored.
     Exchanging,
@@ -254,6 +257,7 @@ struct Inner {
     asked: AsyncMutex<Option<Instant>>,
     /// Told when the background check has something new to wait for.
     wake: Notify,
+    live: live::Live,
 }
 
 #[derive(Serialize)]
@@ -296,6 +300,46 @@ impl Trouble {
             Self::Refused { code, .. } => code,
         }
     }
+}
+
+/// A request to the server at `address`. The key must be one for this address.
+fn request(
+    address: &Address,
+    method: Method,
+    path: &str,
+    key: Option<&Key>,
+    body: Option<&Value>,
+) -> Option<(Uri, Request<Full<Bytes>>)> {
+    if key.is_some_and(|key| key.address != *address) {
+        return None;
+    }
+    let url: Uri = format!("{}{path}", address.0).parse().ok()?;
+    let mut request = Request::builder()
+        .method(method)
+        .header(header::ACCEPT, "application/json")
+        .header("x-star-map-api", API)
+        .header("x-star-map-app", env!("CARGO_PKG_VERSION"));
+    if let Some(key) = key {
+        let mut value = HeaderValue::from_str(&format!("Bearer {}", key.token)).ok()?;
+        value.set_sensitive(true);
+        request = request.header(header::AUTHORIZATION, value);
+    }
+    if body.is_some() {
+        request = request.header(header::CONTENT_TYPE, "application/json");
+    }
+    let body = body.map(Value::to_string).unwrap_or_default();
+    Some((url, request.body(Full::new(Bytes::from(body))).ok()?))
+}
+
+/// For how long the server asked to be left alone.
+fn asked_to_wait(headers: &HeaderMap) -> Option<Duration> {
+    let seconds = headers
+        .get(header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok();
+    seconds.map(|seconds| Duration::from_secs(seconds).min(RECHECK))
 }
 
 fn unexpected(address: &Address) -> Trouble {
@@ -475,12 +519,14 @@ impl Community {
             kept: AsyncMutex::new(kept),
             asked: AsyncMutex::new(None),
             wake: Notify::new(),
+            live: live::Live::default(),
         }))
     }
 
     /// Pick up an earlier sign-in, and keep an eye on it for as long as the
     /// companion runs. Without one this only waits.
     pub fn start(&self) {
+        tokio::spawn(live::follow(self.clone()));
         let community = self.clone();
         tokio::spawn(async move {
             community.restore().await;
@@ -537,10 +583,17 @@ impl Community {
             .route("/api/community/log", get(read_log))
             .route("/api/community/blocked", get(list_blocked))
             .route("/api/community/blocked/{id}", delete(unblock))
+            .merge(live::routes())
             .layer(middleware::from_fn(refuse_other_sites))
             // Another site sends the browser here, so this one checks for itself.
             .route("/signed-in", get(signed_in))
             .layer(Extension(self.clone()))
+    }
+
+    /// Tell the tasks in the background that the sign-in is another one now.
+    fn wake(&self) {
+        self.0.wake.notify_one();
+        self.0.live.wake();
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -593,9 +646,6 @@ impl Community {
         key: Option<&Key>,
         body: Option<&Value>,
     ) -> Result<Value, Trouble> {
-        if key.is_some_and(|key| key.address != *address) {
-            return Err(unexpected(address));
-        }
         let unreachable = || {
             Trouble::Unreachable(format!(
                 "Could not reach the community server at {}. Check the internet connection or try again later.",
@@ -603,27 +653,8 @@ impl Community {
             ))
         };
         let asking = async {
-            let url: Uri = format!("{}{path}", address.0)
-                .parse()
-                .map_err(|_| unexpected(address))?;
-            let mut request = Request::builder()
-                .method(method)
-                .header(header::ACCEPT, "application/json")
-                .header("x-star-map-api", API)
-                .header("x-star-map-app", env!("CARGO_PKG_VERSION"));
-            if let Some(key) = key {
-                let mut value = HeaderValue::from_str(&format!("Bearer {}", key.token))
-                    .map_err(|_| unexpected(address))?;
-                value.set_sensitive(true);
-                request = request.header(header::AUTHORIZATION, value);
-            }
-            if body.is_some() {
-                request = request.header(header::CONTENT_TYPE, "application/json");
-            }
-            let body = body.map(Value::to_string).unwrap_or_default();
-            let request = request
-                .body(Full::new(Bytes::from(body)))
-                .map_err(|_| unexpected(address))?;
+            let (url, request) =
+                request(address, method, path, key, body).ok_or_else(|| unexpected(address))?;
             let response = https::send(&url, request)
                 .await
                 .map_err(|_| unreachable())?;
@@ -640,11 +671,7 @@ impl Community {
                     address.host()
                 )));
             }
-            let wait = response
-                .headers()
-                .get(header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok()?.parse().ok())
-                .map(|seconds| Duration::from_secs(seconds).min(RECHECK));
+            let wait = asked_to_wait(response.headers());
             let mut answer = Vec::new();
             https::read_body(response, ANSWER_LIMIT, |piece| {
                 answer.extend_from_slice(piece);
@@ -723,6 +750,7 @@ impl Community {
         };
         match found {
             Some(key) => {
+                self.0.live.wake();
                 let mut kept = self.0.kept.lock().await;
                 if *kept == Kept::Unknown {
                     *kept = Kept::Key(key);
@@ -737,6 +765,7 @@ impl Community {
         // A sign-in on its way is left to finish, and brings the account.
         if self.state().attempt.is_none() {
             self.refresh_unless_asked_within(REFRESH_EVERY).await;
+            self.0.live.hurry();
         }
     }
 
@@ -772,6 +801,14 @@ impl Community {
             // The server is there, but there is nothing to do with it like this.
             _ => Trouble::Unreachable(trouble.into_message()),
         });
+        if let Err(Trouble::Refused {
+            wait: Some(wait), ..
+        }) = &answer
+            && let Some(session) = self.state().session.as_mut()
+            && session.key.as_ref() == Some(&key)
+        {
+            session.quiet_until = Some(Instant::now() + *wait);
+        }
         self.note(&key, answer.as_ref().err()).await;
         match answer {
             Ok(account) => {
@@ -795,14 +832,6 @@ impl Community {
     /// Record what an answer to `key` says about the sign-in. Only the server
     /// itself can end one; being unreachable or broken never does.
     async fn note(&self, key: &Key, trouble: Option<&Trouble>) {
-        if let Some(Trouble::Refused {
-            wait: Some(wait), ..
-        }) = trouble
-            && let Some(session) = self.state().session.as_mut()
-            && session.key.as_ref() == Some(key)
-        {
-            session.quiet_until = Some(Instant::now() + *wait);
-        }
         let (standing, message) = match trouble {
             None => (Some(Standing::Good), None),
             Some(Trouble::Unreachable(message)) => (Some(Standing::Unreachable), Some(message)),
@@ -831,7 +860,7 @@ impl Community {
             }
             state.message = message.cloned();
             if was_good && standing != Some(Standing::Good) {
-                self.0.wake.notify_one();
+                self.wake();
             }
         }
         if standing.is_none() {
@@ -1088,7 +1117,7 @@ impl Community {
             if state.turn == turn {
                 state.attempt = None;
             }
-            self.0.wake.notify_one();
+            self.wake();
         }
     }
 
@@ -1179,7 +1208,7 @@ impl Community {
             state.message = None;
             (session, state.turn)
         };
-        self.0.wake.notify_one();
+        self.wake();
         let kept = self.keep().await;
         let told = match &session.key {
             Some(key) => {
@@ -1245,7 +1274,7 @@ impl Community {
             state.message = None;
             state.turn += 1;
         }
-        self.0.wake.notify_one();
+        self.wake();
         // The key is worthless now, so it doesn't matter if it stays behind.
         let _ = self.keep().await;
         Ok(())
@@ -1283,7 +1312,7 @@ fn refusal(status: StatusCode, answer: &Value, wait: Option<Duration>) -> Option
         "invite_invalid" => {
             "That invite doesn't work. It may be mistyped, used up or expired. Ask for a new one."
         }
-        "blocked" => "The owner of this community has blocked your Discord account.",
+        "blocked" => "You were removed from this community, so you can't join it again.",
         "code_invalid" => TOO_LATE,
         "signed_out" => "Your sign-in has ended. Sign in again.",
         "rate_limited" => "That was too often for the server. Wait a minute and try again.",
@@ -1374,7 +1403,7 @@ fn outcome(community: &Community) -> Response {
     tab(title, &text)
 }
 
-/// A page of its own for the browser tab that Discord was in.
+/// A page of its own for the browser tab in which the player signed in.
 fn tab(title: &str, text: &str) -> Response {
     let text = text
         .replace('&', "&amp;")
@@ -1720,6 +1749,8 @@ async fn read_log(
 
 #[cfg(test)]
 mod tests {
+    mod live;
+
     use super::*;
     use crate::{
         Catalog, MobileShare, PhoneSharing, SharedPlan, TelemetryService, update::Updater,
@@ -1798,6 +1829,7 @@ mod tests {
         /// The bodies of requests made with a key, by `METHOD /path`.
         sent: Vec<(String, Value)>,
         hold: Option<Arc<Notify>>,
+        live: live::Script,
     }
 
     #[derive(Clone)]
@@ -1940,6 +1972,9 @@ mod tests {
                 return json_answer(401, json!({"error": "signed_out", "message": "x"}));
             }
             script.sent.push((line.clone(), body.clone()));
+            if let Some(answer) = script.live.answer(&line, &token) {
+                return answer;
+            }
             match line.as_str() {
                 "GET /v1/me" => json_answer(200, account),
                 "PUT /v1/accounts/a1/role" => {
@@ -2512,7 +2547,7 @@ mod tests {
         assert_eq!(app.keyring.uses.load(Ordering::SeqCst), 0);
     }
 
-    const ROUTES: [(&str, &str); 24] = [
+    const ROUTES: [(&str, &str); 31] = [
         ("GET", "/api/community"),
         ("DELETE", "/api/community"),
         ("POST", "/api/community/sign-in"),
@@ -2536,6 +2571,13 @@ mod tests {
         ("PUT", "/api/community/ranks/r1"),
         ("DELETE", "/api/community/ranks/r1"),
         ("GET", "/api/community/log?before=41"),
+        ("GET", "/api/community/live"),
+        ("PUT", "/api/community/live/visible"),
+        ("POST", "/api/community/party"),
+        ("DELETE", "/api/community/party"),
+        ("POST", "/api/community/party/join"),
+        ("DELETE", "/api/community/party/members/a2"),
+        ("PUT", "/api/community/party/leader"),
         ("GET", "/signed-in"),
     ];
 
@@ -2556,7 +2598,8 @@ mod tests {
                     request = request.header(*name, *value);
                 }
                 let body = r#"{"link":null,"everywhere":true,"uses":1,"days":1,
-                    "rank":"member","role":"member","name":"x","permissions":[],"order":[]}"#;
+                    "rank":"member","role":"member","name":"x","permissions":[],"order":[],
+                    "visible":true,"code":"x","id":"a2"}"#;
                 request.body(Body::from(body)).unwrap()
             };
             for headers in [
@@ -3097,16 +3140,21 @@ mod tests {
         refresh(&app).await;
         assert_eq!(asked(), 4);
 
-        // A rest asked for while doing something else counts too.
-        fake.fault(Some(Fault::Busy(60)));
-        app.refused("GET", "/api/community/ranks", Value::Null)
-            .await;
+        // What was refused for something else has limits of its own, such as so
+        // many removals a day, and says nothing about this.
+        fake.fault(Some(Fault::Busy(900)));
+        for (method, path) in [
+            ("GET", "/api/community/ranks"),
+            ("DELETE", "/api/community/accounts/a2"),
+        ] {
+            app.refused(method, path, Value::Null).await;
+        }
         fake.fault(None);
         later(&app).await;
         refresh(&app).await;
-        assert_eq!(asked(), 4);
+        assert_eq!(asked(), 5);
 
-        app.community.state().session.as_mut().unwrap().quiet_until = None;
+        later(&app).await;
         fake.script().tokens.clear();
         let status = refresh(&app).await;
         assert_eq!(status["state"], "signed_out");

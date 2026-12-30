@@ -7,6 +7,7 @@ mod discord;
 mod guessable;
 mod guesses;
 mod limits;
+mod live;
 mod passwords;
 mod pending;
 mod portal;
@@ -122,8 +123,16 @@ async fn run_until_stopped(config: Config) -> Result<(), String> {
     let data = config.data.clone();
     let app = Arc::new(App::new(config, database));
     let upkeep = tokio::spawn(upkeep(app.clone(), data));
+    let live = app.store().live().clone();
+    let keeper = tokio::spawn(live.clone().keep());
+    let stop = async move {
+        stop.await;
+        // These would never end by themselves.
+        live.close();
+    };
     serve::serve(listener, web::router(app), serve::CONNECTIONS, stop).await;
     upkeep.abort();
+    keeper.abort();
     println!("The server has stopped.");
     Ok(())
 }

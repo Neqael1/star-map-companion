@@ -8,6 +8,7 @@
 //! players were let back in, so that such a database doesn't block them again.
 
 mod activity;
+mod presence;
 mod private;
 mod ranks;
 
@@ -38,6 +39,7 @@ pub use self::{
 };
 use crate::{
     discord::{self, Player},
+    live::Live,
     problem::Problem,
     secrets::{self, Hash},
     text,
@@ -48,7 +50,11 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("schema-2.sql"),
     include_str!("schema-3.sql"),
+    include_str!("schema-4.sql"),
 ];
+
+/// The version since which members can appear offline.
+const CHOICES_SINCE: usize = 4;
 
 const DATABASE: &str = "community.db";
 const REMOVED: &str = "removed-accounts.txt";
@@ -159,11 +165,23 @@ pub struct Invite {
 /// The one connection, shared by all requests. Its work blocks, so it runs on
 /// threads of its own.
 #[derive(Clone)]
-pub struct Store(Arc<Mutex<Database>>);
+pub struct Store {
+    database: Arc<Mutex<Database>>,
+    live: Arc<Live>,
+}
 
 impl Store {
     pub fn new(database: Database) -> Self {
-        Self(Arc::new(Mutex::new(database)))
+        Self {
+            database: Arc::new(Mutex::new(database)),
+            live: Arc::default(),
+        }
+    }
+
+    /// Who is online. It hears of every change to the database before anything
+    /// else can happen there, so nobody stays online whose session has ended.
+    pub fn live(&self) -> &Arc<Live> {
+        &self.live
     }
 
     /// Nothing else touches the database while `work` runs. Once started it is
@@ -172,9 +190,15 @@ impl Store {
         &self,
         work: impl FnOnce(&mut Database) -> Result<T, Problem> + Send + 'static,
     ) -> Result<T, Problem> {
-        let database = self.0.clone();
+        let Self { database, live } = self.clone();
         tokio::task::spawn_blocking(move || {
-            work(&mut database.lock().unwrap_or_else(PoisonError::into_inner))
+            let mut database = database.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = database.connection.total_changes();
+            let result = work(&mut database);
+            if database.connection.total_changes() != before {
+                live.follow_changes(&mut database);
+            }
+            result
         })
         .await
         .unwrap_or(Err(Problem::Unavailable))
@@ -184,6 +208,9 @@ impl Store {
 pub struct Database {
     connection: Connection,
     folder: PathBuf,
+    /// Who has just got a new password, until the live connection has heard.
+    /// Their sessions have ended, but they are expected back.
+    new_password: Option<String>,
 }
 
 impl Database {
@@ -205,6 +232,7 @@ impl Database {
         let mut database = Self {
             connection: connect(&path).map_err(|error| unusable(&error))?,
             folder: folder.to_owned(),
+            new_password: None,
         };
         database.migrate(now, migrations)?;
         database
@@ -234,15 +262,7 @@ impl Database {
             )?;
         }
         let failed = |error| format!("The database could not be updated: {error}.");
-        // All steps or none, so that a failure leaves the old version usable.
-        let change = begin(&mut self.connection).map_err(failed)?;
-        for migration in &migrations[version..] {
-            change.execute_batch(migration).map_err(failed)?;
-        }
-        change
-            .pragma_update(None, "user_version", migrations.len())
-            .map_err(failed)?;
-        change.commit().map_err(failed)
+        update(&mut self.connection, migrations).map_err(failed)
     }
 
     /// Delete accounts that were deleted before, in case this is an old
@@ -416,10 +436,10 @@ impl Database {
                     activity::record(&change, now, Event::OwnerMade, None, Some(&id))?;
                 }
                 change.execute(
-                    "UPDATE accounts SET name = coalesce(?2, name), role = ?3, last_seen_at = ?4
-                     WHERE id = ?1",
-                    params![id, name, role_name(role), day(now)],
+                    "UPDATE accounts SET name = coalesce(?2, name), role = ?3 WHERE id = ?1",
+                    params![id, name, role_name(role)],
                 )?;
+                seen(&change, &id, day(now))?;
                 id
             }
             None => {
@@ -432,8 +452,9 @@ impl Database {
                 let id = new_id;
                 change.execute(
                     "INSERT INTO accounts
-                         (id, discord_id, name, role, joined_at, last_seen_at, rank)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                         (id, discord_id, name, role, joined_at, last_seen_at, seen_before,
+                          rank)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
                     params![id, key, name, role_name(role), now, day(now), DEFAULT_RANK],
                 )?;
                 if let Entrant::New { username, hash } = &who {
@@ -508,10 +529,7 @@ impl Database {
                 "UPDATE sessions SET last_used_at = ?2 WHERE token_hash = ?1",
                 params![token, today],
             )?;
-            change.execute(
-                "UPDATE accounts SET last_seen_at = ?2 WHERE id = ?1",
-                params![account.id, today],
-            )?;
+            seen(&change, &account.id, today)?;
             change.commit()?;
         }
         Ok(account)
@@ -614,7 +632,7 @@ impl Database {
     }
 
     /// Everybody, as the account `by` sees them: owners first, then by rank.
-    pub fn accounts(&mut self, by: &str) -> Result<Vec<Member>, Problem> {
+    pub fn accounts(&mut self, by: &str, now: u64) -> Result<Vec<Member>, Problem> {
         let change = self.connection.transaction()?;
         let by = reader(&change, by)?;
         let owners = owners(&change)?;
@@ -622,8 +640,12 @@ impl Database {
         let names = names(&change)?;
         let mut query = change.prepare(ACCOUNTS)?;
         let accounts = query.query_map([], |row| {
-            let last_seen_at: u64 = row.get(8)?;
-            Ok((account(row)?, row.get(7)?, last_seen_at))
+            let (last_seen_at, before): (u64, u64) = (row.get(8)?, row.get(10)?);
+            // A day only counts once it is over. Otherwise this would tell that
+            // somebody has just connected, also of those who appear offline.
+            let is_over = last_seen_at < day(now);
+            let shown = if is_over { last_seen_at } else { before };
+            Ok((account(row)?, row.get(7)?, shown))
         })?;
         let mut accounts: Vec<(Account, u64, u64)> = accounts.collect::<Result<_, _>>()?;
         accounts.sort_by_cached_key(|(account, ..)| {
@@ -748,8 +770,30 @@ fn begin(connection: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
     connection.transaction_with_behavior(TransactionBehavior::Immediate)
 }
 
+/// Bring a database up to date. All steps or none, so that a failure leaves the
+/// old version usable.
+fn update(connection: &mut Connection, migrations: &[&str]) -> rusqlite::Result<()> {
+    let change = begin(connection)?;
+    for migration in &migrations[version(&change)?..] {
+        change.execute_batch(migration)?;
+    }
+    change.pragma_update(None, "user_version", migrations.len())?;
+    change.commit()
+}
+
 fn version(connection: &Connection) -> rusqlite::Result<usize> {
     connection.query_row("PRAGMA user_version", [], |row| row.get(0))
+}
+
+/// Remember on which day an account was last there, and on which one before.
+fn seen(connection: &Connection, id: &str, today: u64) -> rusqlite::Result<()> {
+    connection.execute(
+        "UPDATE accounts SET last_seen_at = ?2,
+             seen_before = iif(last_seen_at < ?2, last_seen_at, seen_before)
+         WHERE id = ?1",
+        params![id, today],
+    )?;
+    Ok(())
 }
 
 fn day(now: u64) -> u64 {
@@ -865,10 +909,7 @@ fn insert_invite(
 ) -> Result<Invite, Problem> {
     let invite = Invite {
         id: secrets::public_id(),
-        code: secrets::random::<INVITE_LENGTH>()
-            .map(|byte| char::from(INVITE_DIGITS[usize::from(byte % 32)]))
-            .iter()
-            .collect(),
+        code: new_code::<INVITE_LENGTH>(),
         uses_left: uses,
         expires_at,
         by: creator.map(|creator| creator.name.clone()),
@@ -924,22 +965,29 @@ fn use_up(change: &Transaction, invite: &str) -> rusqlite::Result<()> {
 /// The code from an invite as typed or pasted: in lower case, with dashes, with
 /// letters that look like digits, or as the whole link.
 fn read_invite_code(text: &str) -> Option<String> {
+    read_code(text.trim().rsplit('/').next()?, INVITE_LENGTH)
+}
+
+pub fn read_code(text: &str, length: usize) -> Option<String> {
     let code: String = text
-        .trim()
-        .rsplit('/')
-        .next()?
         .chars()
         .filter(|character| *character != '-')
-        .take(INVITE_LENGTH + 1)
+        .take(length + 1)
         .map(|character| match character.to_ascii_uppercase() {
             'O' => '0',
             'I' | 'L' => '1',
             other => other,
         })
         .collect();
-    let valid =
-        code.len() == INVITE_LENGTH && code.bytes().all(|byte| INVITE_DIGITS.contains(&byte));
+    let valid = code.len() == length && code.bytes().all(|byte| INVITE_DIGITS.contains(&byte));
     valid.then_some(code)
+}
+
+pub fn new_code<const LENGTH: usize>() -> String {
+    secrets::random::<LENGTH>()
+        .map(|byte| char::from(INVITE_DIGITS[usize::from(byte % 32)]))
+        .iter()
+        .collect()
 }
 
 /// Make sure a file exists that only this user can read.
@@ -1093,10 +1141,12 @@ pub fn restore(folder: &Path, name: &str, now: u64) -> Result<String, String> {
     let restored = folder.join("restoring.db");
     let current = folder.join(DATABASE);
     let blocks = read_blocks(&current);
+    let choices = read_choices(&current);
     prepare_restored(
         &folder.join(BACKUPS).join(name),
         &restored,
         blocks.as_deref().unwrap_or_default(),
+        choices.as_deref().unwrap_or_default(),
     )
     .map_err(failed)?;
 
@@ -1129,6 +1179,12 @@ pub fn restore(folder: &Path, name: &str, now: u64) -> Result<String, String> {
              this backup was made are no longer blocked.",
         );
     }
+    if choices.is_err() {
+        replaced.push_str(
+            " Who appears offline could not be read from it either, so members who chose that \
+             after this backup was made are shown as online again.",
+        );
+    }
     Ok(replaced)
 }
 
@@ -1138,23 +1194,46 @@ type Block = (String, String, String, u64);
 /// Who is kept out in the database about to be replaced. The backup may never
 /// have heard of them.
 fn read_blocks(database: &Path) -> rusqlite::Result<Vec<Block>> {
-    // Not creating it, and writing only so far as SQLite's log needs it.
-    let connection = Connection::open_with_flags(
-        database,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let connection = open_replaced(database)?;
     let mut query = connection.prepare("SELECT discord_id, id, name, blocked_at FROM blocked")?;
     let blocks = query.query_map([], |row| row.try_into())?;
     blocks.collect()
 }
 
-/// Copy a backup, check it and add `blocks`. Sessions and invites are left out:
-/// some of them may have been ended since because they fell into the wrong hands.
-fn prepare_restored(backup: &Path, restored: &Path, blocks: &[Block]) -> Result<(), Failure> {
+/// Open the database about to be replaced. This doesn't create it, and writes
+/// only so far as SQLite's log needs it.
+fn open_replaced(database: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+}
+
+/// Which accounts others may see online. Nothing if it is from before there was
+/// that choice.
+fn read_choices(database: &Path) -> rusqlite::Result<Vec<(String, bool)>> {
+    let connection = open_replaced(database)?;
+    if version(&connection)? < CHOICES_SINCE {
+        return Ok(Vec::new());
+    }
+    let mut query = connection.prepare("SELECT id, visible FROM accounts")?;
+    let choices = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    choices.collect()
+}
+
+/// Copy a backup, check it and add `blocks` and `choices`. Sessions and invites
+/// are left out: some of them may have been ended since because they fell into
+/// the wrong hands.
+fn prepare_restored(
+    backup: &Path,
+    restored: &Path,
+    blocks: &[Block],
+    choices: &[(String, bool)],
+) -> Result<(), Failure> {
     remove_if_there(restored)?;
     private_file(restored)?;
     fs::write(restored, fs::read(backup)?)?;
-    let connection = Connection::open(restored)?;
+    let mut connection = Connection::open(restored)?;
     let health: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if health != "ok" {
         return Err("this backup is damaged".into());
@@ -1176,6 +1255,15 @@ fn prepare_restored(backup: &Path, restored: &Path, blocks: &[Block]) -> Result<
         )?;
         // Under an ID the list of removed accounts may say something else about.
         connection.execute("DELETE FROM accounts WHERE discord_id = ?1", [&block.0])?;
+    }
+    // Nobody who chose to appear offline since the backup may be shown again
+    // without knowing. An older backup first needs the place for that choice.
+    update(&mut connection, MIGRATIONS)?;
+    for (id, visible) in choices {
+        connection.execute(
+            "UPDATE accounts SET visible = ?2 WHERE id = ?1",
+            params![id, visible],
+        )?;
     }
     connection.close().map_err(|(_, error)| error)?;
     File::open(restored)?.sync_all()?;

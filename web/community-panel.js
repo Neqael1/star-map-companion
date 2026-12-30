@@ -5,7 +5,7 @@ const MOST_RANKS = 20;
 
 export const PERMISSIONS = [
   ["invite", "Invite people", "Make invite links, and see and remove the ones they made."],
-  ["remove_members", "Remove members", "Remove members below their rank, at most 20 a day, let those back in whom no owner removed, and see when members were last seen."],
+  ["remove_members", "Remove members", "Remove members below their rank, at most 20 a day, let those back in whom no owner removed, and see on which day members were last there."],
   ["assign_ranks", "Give ranks", "Give members below their rank another one that is below their own and allows no more."],
   ["view_log", "Read activity", "See the log of what has been done."],
 ];
@@ -24,12 +24,23 @@ export function inviteSummary({ uses_left: uses, expires_at: expires, by }) {
   return uses + (uses === 1 ? " use left" : " uses left") + " · expires " + day(expires) + (by ? " · made by " + by : "");
 }
 
-export function memberSummary({ role, rank, joined_at: joined, last_seen_at: seen }, self) {
-  return [self ? "You" : "", role === "owner" ? "Owner" : rank?.name ?? "Member", joined ? "joined " + day(joined) : "", seen ? "last seen " + day(seen) : ""].filter(Boolean).join(" · ");
+// Which day the server names must not shift with the time zone.
+const utcDay = (time) => new Date(time).toLocaleDateString(undefined, { dateStyle: "medium", timeZone: "UTC" });
+
+/**
+ * A server only names a day once it is over, so somebody who is there right now was "last seen" earlier. Older
+ * servers name today too.
+ */
+function lastSeen(time, now) {
+  const today = now - now % 86_400_000;
+  return time < today ? "last seen before today: " + utcDay(time) : "seen today";
 }
 
-// The server only names the day, so it must not shift with the time zone.
-export const removedSummary = ({ blocked_at: at }) => "Removed " + new Date(at).toLocaleDateString(undefined, { dateStyle: "medium", timeZone: "UTC" });
+export function memberSummary({ role, rank, joined_at: joined, last_seen_at: seen }, self, now = Date.now()) {
+  return [self ? "You" : "", role === "owner" ? "Owner" : rank?.name ?? "Member", joined ? "joined " + day(joined) : "", seen ? lastSeen(seen, now) : ""].filter(Boolean).join(" · ");
+}
+
+export const removedSummary = ({ blocked_at: at }) => "Removed " + utcDay(at);
 
 export function rankSummary({ members, default: given }) {
   const count = members === 0 ? "No members" : members === 1 ? "1 member" : members + " members";

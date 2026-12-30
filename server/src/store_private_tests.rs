@@ -1,6 +1,8 @@
 //! Private accounts in the database: updates from older versions, backups and
 //! what is restored from them.
 
+use rusqlite::types::Value;
+
 use super::*;
 
 const LINK: &str = "0123456789AB";
@@ -88,6 +90,107 @@ fn communities_of_both_older_versions_go_on_and_can_have_private_accounts() {
         assert!(database.login_of("ada").unwrap().is_none());
         assert!(is_free(&mut database, "Ada"));
         assert!(!is_free(&mut database, "Bob"));
+    }
+}
+
+#[test]
+fn a_community_of_version_2_or_3_goes_on_with_everything_it_had() {
+    for old in [2, 3] {
+        let folder = Folder::new();
+        second_version(&folder);
+        let token = secrets::hash("a key");
+        let mut before = Vec::new();
+        {
+            // What the server of that version would do with it.
+            let database = Database::open_with(&folder.0, NOW, &MIGRATIONS[..old]).unwrap();
+            let connection = &database.connection;
+            let session = "INSERT INTO sessions (token_hash, account, device, last_used_at)
+                           VALUES (?1, 'a1', 'PC', ?2)";
+            connection
+                .execute(session, params![token, day(NOW)])
+                .unwrap();
+            if old == 3 {
+                connection
+                    .execute_batch(&format!(
+                        "INSERT INTO accounts VALUES
+                             ('a4', 'private:a4', 'Cy-3', 'member', {NOW}, {NOW}, 'member');
+                         INSERT INTO passwords VALUES ('a4', 'cy-3', 'the hash of Cy');"
+                    ))
+                    .unwrap();
+                let link = "INSERT INTO password_resets VALUES (?1, 'a4', 'a0', ?2)";
+                connection
+                    .execute(link, params![secrets::hash(LINK), NOW + DAY])
+                    .unwrap();
+                before.push(LINK);
+            }
+        }
+        let rows = |connection: &Connection, table: &str, columns: usize| {
+            let mut query = connection
+                .prepare(&format!("SELECT * FROM {table}"))
+                .unwrap();
+            let rows = query.query_map([], |row| {
+                (0..columns)
+                    .map(|at| row.get(at))
+                    .collect::<rusqlite::Result<Vec<Value>>>()
+            });
+            rows.unwrap().map(Result::unwrap).collect::<Vec<_>>()
+        };
+        let columns = |connection: &Connection, table: &str| {
+            let query = connection
+                .prepare(&format!("SELECT * FROM {table}"))
+                .unwrap();
+            query.column_count()
+        };
+        let connection = connect(&folder.0.join(DATABASE)).unwrap();
+        let names = "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name";
+        let tables: Vec<String> = (connection.prepare(names).unwrap())
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|name: &String| !name.starts_with("sqlite_"))
+            .collect();
+        let kept: Vec<_> = tables
+            .iter()
+            .map(|table| {
+                let count = columns(&connection, table);
+                (table, count, rows(&connection, table, count))
+            })
+            .collect();
+        drop(connection);
+        for name in ["accounts", "sessions", "blocked", "invites"] {
+            assert!(
+                kept.iter()
+                    .any(|(table, _, rows)| *table == name && !rows.is_empty())
+            );
+        }
+
+        let mut database = open(&folder);
+        for (table, count, rows_before) in &kept {
+            assert_eq!(
+                &rows(&database.connection, table, *count),
+                rows_before,
+                "{table}"
+            );
+        }
+        let version: usize = (database.connection)
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+        let made = backups(&folder);
+        assert!(made.last().unwrap().ends_with("-before-v4.db"), "{made:?}");
+        // Everybody is still signed in, and can be seen until they choose not to.
+        assert_eq!(database.session(&token, NOW).unwrap().id, "a1");
+        assert!(database.is_visible("a1").unwrap());
+        database.set_visible("a1", false).unwrap();
+        for code in &before {
+            assert_eq!(
+                database.reset_for(code, NOW).unwrap().hash,
+                "the hash of Cy"
+            );
+        }
+        drop(database);
+        assert!(!open(&folder).is_visible("a1").unwrap());
+        assert_eq!(backups(&folder), made);
     }
 }
 

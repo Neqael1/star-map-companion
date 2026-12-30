@@ -559,6 +559,7 @@ fn a_damaged_database_is_reported_and_can_be_replaced() {
 
     let told = restore(&folder.0, &backup, NOW).unwrap();
     assert!(told.contains("no longer blocked"), "{told}");
+    assert!(told.contains("Who appears offline"), "{told}");
     let kept = format!("replaced-{NOW}.db");
     assert!(told.contains(&kept), "{told}");
     assert_eq!(fs::read_to_string(folder.0.join(kept)).unwrap(), garbage);
@@ -814,7 +815,7 @@ fn nobody_acts_in_anothers_name() {
     let removal = removal.unwrap();
     assert_eq!(removal.actor.as_ref(), Some(&told_apart));
     assert_eq!(removal.subject.as_deref(), Some("player2"));
-    let shown: Vec<_> = database.accounts(&owner.id).unwrap();
+    let shown: Vec<_> = database.accounts(&owner.id, NOW).unwrap();
     let shown: Vec<_> = shown.iter().map(|member| &*member.name).collect();
     let real = format!("player0 ({})", &owner.id[..5]);
     assert_eq!(shown, [&*real, &*told_apart]);
@@ -828,7 +829,7 @@ fn nobody_acts_in_anothers_name() {
         name: format!("player0 ({})", &owner.id[..5]),
     };
     database.sign_in(&faked, None, "", NOW).unwrap();
-    let shown = database.accounts(&owner.id).unwrap();
+    let shown = database.accounts(&owner.id, NOW).unwrap();
     let shown: Vec<_> = shown.iter().map(|member| &*member.name).collect();
     let both = format!("{real} ({})", &officer[..5]);
     assert_eq!(shown, [&*real, &*both]);
@@ -840,7 +841,7 @@ fn nobody_acts_in_anothers_name() {
         log.entries[0].detail,
         serde_json::json!({ "rank": "Officer" })
     );
-    let left = database.accounts(&owner.id).unwrap();
+    let left = database.accounts(&owner.id, NOW).unwrap();
     assert_eq!(left[0].name, "player0");
 }
 
@@ -894,4 +895,80 @@ fn a_backup_from_before_an_update_or_a_restore_isnt_that_days() {
     restore(&folder.0, &backups(&folder)[0], NOW).unwrap();
     back_up_daily(&folder.0, NOW + 1000).unwrap();
     assert_eq!(backups(&folder).len(), 3, "{:?}", backups(&folder));
+}
+
+#[test]
+fn a_restore_shows_nobody_who_has_chosen_to_appear_offline() {
+    // A backup of today, and one from before there was that choice.
+    for since in [MIGRATIONS.len(), CHOICES_SINCE - 1] {
+        let folder = Folder::new();
+        drop(open_version(&folder, since));
+        let connection = connect(&folder.0.join(DATABASE)).unwrap();
+        for number in 0..4 {
+            let role = if number == 0 { "owner" } else { "member" };
+            let account = "INSERT INTO accounts
+                     (id, discord_id, name, role, joined_at, last_seen_at, rank)
+                 VALUES ('a' || ?1, '9000' || ?1, 'player' || ?1, ?2, 0, 0, 'member')";
+            connection.execute(account, params![number, role]).unwrap();
+        }
+        if since >= CHOICES_SINCE {
+            let hide = "UPDATE accounts SET visible = 0 WHERE id = 'a2'";
+            connection.execute(hide, []).unwrap();
+        }
+        drop(connection);
+        back_up_daily(&folder.0, NOW).unwrap();
+        let backup = backups(&folder)[0].clone();
+
+        let mut database = open(&folder);
+        database.set_visible("a1", false).unwrap();
+        database.set_visible("a2", true).unwrap();
+        database.delete_own_account("a3", NOW).unwrap();
+        // Unknown to the backup.
+        let (_, late) = join(&mut database, 4);
+        database.set_visible(&late.id, false).unwrap();
+        // As after a crash, so that some of this is only in SQLite's log.
+        std::mem::forget(database);
+
+        // Twice, because the second one replaces what the first one made.
+        for now in [NOW + 1000, NOW + 2000] {
+            let told = restore(&folder.0, &backup, now).unwrap();
+            assert!(!told.contains("appears offline"), "{told}");
+        }
+        let database = open(&folder);
+        assert_eq!(names(&database), ["player0", "player1", "player2"]);
+        assert!(!database.is_visible("a1").unwrap(), "from version {since}");
+        assert!(database.is_visible("a2").unwrap(), "from version {since}");
+    }
+}
+
+fn open_version(folder: &Folder, version: usize) -> Database {
+    Database::open_with(&folder.0, NOW, &MIGRATIONS[..version]).unwrap()
+}
+
+#[test]
+fn an_update_changes_no_day_on_which_somebody_was_last_there() {
+    let folder = Folder::new();
+    let long_ago = day(NOW) - 5 * DAY;
+    drop(open_version(&folder, CHOICES_SINCE - 1));
+    connect(&folder.0.join(DATABASE))
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO accounts VALUES
+                 ('a0', '90000', 'player0', 'owner', 0, {today}, 'member'),
+                 ('a1', '90001', 'player1', 'member', 0, {long_ago}, 'member');",
+            today = day(NOW)
+        ))
+        .unwrap();
+    let mut database = open(&folder);
+    let days = |database: &mut Database, now| {
+        let accounts = database.accounts("a0", now).unwrap();
+        [0, 1].map(|at| accounts[at].last_seen_at.unwrap())
+    };
+    assert_eq!(days(&mut database, NOW), [day(NOW), long_ago]);
+    // On several devices, which each have a session of their own.
+    for _ in 0..2 {
+        database.sign_in(&player(1), None, "PC", NOW).unwrap();
+        assert_eq!(days(&mut database, NOW), [day(NOW), long_ago]);
+    }
+    assert_eq!(days(&mut database, NOW + DAY), [day(NOW); 2]);
 }

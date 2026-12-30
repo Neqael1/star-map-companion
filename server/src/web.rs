@@ -29,6 +29,7 @@ use crate::{
     config::Config,
     guesses::{Guesser, Guesses},
     limits::{Crowding, Limiter, Rate, Shared, client_key},
+    live,
     passwords::Hashing,
     pending::{Attempt, FIRST_USE, Goal, Kept, PATIENCE, Pending, Ticket},
     portal,
@@ -78,6 +79,16 @@ const OTHER_NETWORK: Rate = Rate {
     burst: 960.0,
     per_second: 16.0,
 };
+/// An app with a live connection asks once a minute, and hundreds of them may
+/// share one address. Apart from the others, so that neither uses the other up.
+const HERE_CLIENT: Rate = Rate {
+    burst: 480.0,
+    per_second: 16.0,
+};
+const HERE_NETWORK: Rate = Rate {
+    burst: 960.0,
+    per_second: 32.0,
+};
 /// Discord limits how often this server may ask it who somebody is.
 const DISCORD: Rate = Rate {
     burst: 60.0,
@@ -91,6 +102,7 @@ pub struct App {
     tickets: Pending<Ticket>,
     sign_in_limit: Limiter,
     other_limit: Limiter,
+    here_limit: Limiter,
     discord_limit: Shared,
     guesses: Guesses,
     hashing: Hashing,
@@ -111,6 +123,7 @@ impl App {
             tickets: Pending::new(),
             sign_in_limit: Limiter::new(SIGN_IN_CLIENT, SIGN_IN_NETWORK),
             other_limit: Limiter::new(OTHER_CLIENT, OTHER_NETWORK),
+            here_limit: Limiter::new(HERE_CLIENT, HERE_NETWORK),
             discord_limit: Shared::new(DISCORD),
             guesses: Guesses::new(),
             hashing: Hashing::new(),
@@ -135,7 +148,7 @@ impl App {
         let now = self.now();
         self.attempts.tidy(now);
         self.tickets.tidy(now);
-        for limit in [&self.sign_in_limit, &self.other_limit] {
+        for limit in [&self.sign_in_limit, &self.other_limit, &self.here_limit] {
             limit.tidy(Instant::now());
         }
         self.guesses.tidy(Instant::now());
@@ -149,7 +162,7 @@ impl App {
     }
 
     /// Do `work` for the account the request is signed in to.
-    async fn signed_in<T: Send + 'static>(
+    pub async fn signed_in<T: Send + 'static>(
         &self,
         caller: Caller,
         work: impl FnOnce(&mut Database, Account, Hash) -> Result<T, Problem> + Send + 'static,
@@ -174,7 +187,7 @@ impl App {
 
     /// Check who asks before waiting for the rest of a request. What they ask
     /// for checks it again, because it may have changed by then.
-    async fn may_ask(
+    pub async fn may_ask(
         &self,
         caller: Caller,
         check: impl FnOnce(&Account) -> Result<(), Problem> + Send + 'static,
@@ -217,7 +230,9 @@ pub fn router(app: Arc<App>) -> Router {
             post(private::make_reset),
         );
     }
-    let api = api.route_layer(middleware::from_fn(check_version));
+    let api = api
+        .merge(live::routes())
+        .route_layer(middleware::from_fn(check_version));
     let mut pages = portal::routes(&app.config.name, portal, private);
     if !portal {
         pages = pages.route("/invite/{code}", get(invite_page));
@@ -275,8 +290,11 @@ async fn guard(
             );
         });
     }
+    let still_here = path == live::HERE;
     let limiter = if signing_in {
         &app.sign_in_limit
+    } else if still_here {
+        &app.here_limit
     } else {
         &app.other_limit
     };
@@ -286,7 +304,12 @@ async fn guard(
         Ok(None)
     } else {
         limiter.check(client, Instant::now()).and_then(|()| {
-            // Kept until the answer is there.
+            // Answered at once, so there is never a crowd.
+            if still_here {
+                return Ok(None);
+            }
+            // Kept until the answer is there. The live connection has limits
+            // of its own, because many players can share one address.
             app.crowding.enter(client).map(Some).ok_or(1)
         })
     };
@@ -697,7 +720,7 @@ struct Session {
 
 /// Read what the app sent. Check first whatever can be checked without it:
 /// until it is all there, the request takes up a connection.
-async fn body<T: DeserializeOwned>(request: Request) -> Result<T, Problem> {
+pub async fn body<T: DeserializeOwned>(request: Request) -> Result<T, Problem> {
     let Json(body) = timeout(BODY_TIME, Json::from_request(request, &()))
         .await
         .map_err(|_| Problem::BadRequest("The rest of this request didn't arrive in time."))?
@@ -800,7 +823,7 @@ async fn delete_me(State(app): State<Arc<App>>, caller: Caller) -> Result<Respon
 // same turn as it does what they ask.
 
 /// The ID in an address. One that can't be read belongs to nothing.
-struct Id(String);
+pub struct Id(pub String);
 
 impl<S: Send + Sync> FromRequestParts<S> for Id {
     type Rejection = Problem;
@@ -885,9 +908,10 @@ async fn delete_invite(
 }
 
 async fn accounts(State(app): State<Arc<App>>, caller: Caller) -> Result<Json<Value>, Problem> {
+    let now = app.now();
     let mut accounts = app
-        .signed_in(caller, |database, account, _| {
-            database.accounts(&account.id)
+        .signed_in(caller, move |database, account, _| {
+            database.accounts(&account.id, now)
         })
         .await?;
     if !app.config.private {

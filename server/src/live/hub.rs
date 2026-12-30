@@ -1,0 +1,604 @@
+//! Who is online and who is in which party. Nothing here waits or reads the
+//! clock: every step is told what time it is.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    convert::Infallible,
+    sync::Arc,
+    time::Duration,
+};
+
+use serde::Serialize;
+use tokio::{sync::oneshot, time::Instant};
+
+use crate::{
+    problem::Problem,
+    secrets::Hash,
+    store::{new_code, read_code},
+};
+
+/// Of one account. More only cost memory, so the oldest is closed then.
+pub const STREAMS_EACH: usize = 4;
+/// How long somebody stays online without a stream, so that a new connection
+/// after a broken one doesn't show.
+pub const GRACE: Duration = Duration::from_secs(30);
+/// An app says every minute that it is still there. Without a word for this long
+/// its PC is off or asleep, even if the reverse proxy keeps the stream open.
+pub const SILENCE: Duration = Duration::from_secs(150);
+/// How long somebody stays in a party after going offline.
+pub const PARTY_PATIENCE: Duration = Duration::from_secs(15 * 60);
+pub const PARTY_SIZE: usize = 50;
+const CODE_LENGTH: usize = 6;
+/// Wrong codes an account may try at once, and how fast that comes back. There
+/// are a billion codes, so this is no way to find a party.
+type Guesses = Allowance<10, 60>;
+/// How often a member may stop appearing offline. Everybody who is online is
+/// told of it, so this must not go on and on.
+type Shows = Allowance<5, 60>;
+
+type Id = Arc<str>;
+
+/// Whose request something is.
+#[derive(Clone)]
+pub struct Who {
+    pub account: Id,
+    pub session: Hash,
+    /// A browser only watches.
+    pub web: bool,
+    pub visible: bool,
+}
+
+/// A stream that has been opened. It is over when `ended` says so.
+pub struct Opened {
+    pub number: u64,
+    pub ended: oneshot::Receiver<Infallible>,
+}
+
+struct Stream {
+    number: u64,
+    /// When its app last said that it is there. Browsers aren't asked to.
+    heard: Option<Instant>,
+    /// Dropped to end the stream.
+    _open: oneshot::Sender<Infallible>,
+}
+
+/// One session: an app that is signed in, or a browser.
+struct Device {
+    /// Nothing once the session has ended for a new password.
+    session: Option<Hash>,
+    web: bool,
+    streams: Vec<Stream>,
+    /// After its last stream closed.
+    online_until: Option<Instant>,
+}
+
+/// What each account may do `MOST` times at once. One time comes back every
+/// `SECONDS`.
+#[derive(Default)]
+struct Allowance<const MOST: u32, const SECONDS: u64> {
+    /// What is left, as of when. Only of those who don't have all of it.
+    left: HashMap<Id, (f64, Instant)>,
+}
+
+impl<const MOST: u32, const SECONDS: u64> Allowance<MOST, SECONDS> {
+    fn left(&self, account: &str, now: Instant) -> f64 {
+        let most = f64::from(MOST);
+        self.left.get(account).map_or(most, |(left, at)| {
+            let passed = now.saturating_duration_since(*at).as_secs_f64();
+            (left + passed / SECONDS as f64).min(most)
+        })
+    }
+
+    /// How many seconds to wait, if there is nothing left.
+    fn wait(&self, account: &str, now: Instant) -> Option<u64> {
+        let missing = 1.0 - self.left(account, now);
+        (missing > 0.0).then(|| (missing * SECONDS as f64).ceil().max(1.0) as u64)
+    }
+
+    fn take(&mut self, account: &str, now: Instant) {
+        let left = self.left(account, now) - 1.0;
+        self.left.insert(account.into(), (left, now));
+    }
+
+    fn settle(&mut self, now: Instant) {
+        let full = |id: &Id| self.left(id, now) >= f64::from(MOST);
+        let full: Vec<_> = self.left.keys().filter(|id| full(id)).cloned().collect();
+        for id in full {
+            self.left.remove(&id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Member {
+    visible: bool,
+    party: Option<u64>,
+    devices: Vec<Device>,
+    /// `None` while online.
+    offline_since: Option<Instant>,
+}
+
+impl Member {
+    /// When this member goes offline, unless a stream is open. In the past for
+    /// one who is offline.
+    fn online_until(&self) -> Option<Instant> {
+        let apps = self.devices.iter().filter(|device| !device.web);
+        apps.filter_map(|device| device.online_until).max()
+    }
+
+    fn is_connected(&self) -> bool {
+        let mut apps = self.devices.iter().filter(|device| !device.web);
+        apps.any(|device| !device.streams.is_empty())
+    }
+
+    fn is_online(&self, now: Instant) -> bool {
+        self.is_connected() || self.online_until().is_some_and(|until| until > now)
+    }
+
+    fn device(&mut self, who: &Who) -> &mut Device {
+        let known = |device: &Device| device.session == Some(who.session);
+        let at = self.devices.iter().position(known).unwrap_or_else(|| {
+            self.devices.push(Device {
+                session: Some(who.session),
+                web: who.web,
+                streams: Vec::new(),
+                online_until: None,
+            });
+            self.devices.len() - 1
+        });
+        &mut self.devices[at]
+    }
+
+    /// Its streams from which there has been no word for too long.
+    fn silent(&self, now: Instant) -> Vec<u64> {
+        let streams = self.devices.iter().flat_map(|device| &device.streams);
+        let silent = streams.filter(|it| it.heard.is_some_and(|at| at + SILENCE <= now));
+        silent.map(|stream| stream.number).collect()
+    }
+
+    /// Close one stream, if it is still open.
+    fn close(&mut self, number: u64, now: Instant) {
+        self.devices.retain_mut(|device| {
+            let before = device.streams.len();
+            device.streams.retain(|stream| stream.number != number);
+            let was_last = device.streams.is_empty() && before > 0;
+            if was_last {
+                device.online_until = Some(now + GRACE);
+            }
+            !(was_last && device.web)
+        });
+    }
+}
+
+struct Party {
+    code: String,
+    leader: Id,
+    /// The one who has been there longest comes first.
+    members: Vec<(Id, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ShownMember {
+    id: Id,
+    name: String,
+    online: bool,
+}
+
+/// A party as its members see it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ShownParty {
+    code: String,
+    leader: Id,
+    members: Vec<ShownMember>,
+}
+
+/// All that a stream tells. It must stay the same for whoever may not know what
+/// has changed, because nothing is sent then.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct State {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    online: Vec<Id>,
+    visible: bool,
+    party: Option<ShownParty>,
+}
+
+#[derive(Default)]
+pub struct Hub {
+    /// Only those who are online, watch or belong to a party.
+    members: BTreeMap<Id, Member>,
+    parties: HashMap<u64, Party>,
+    guesses: Guesses,
+    shows: Shows,
+    /// Numbers streams and parties.
+    count: u64,
+    closed: bool,
+}
+
+impl Hub {
+    /// Bring everything up to `now`. To be done before and after every change.
+    pub fn settle(&mut self, now: Instant) {
+        let mut late = Vec::new();
+        for (id, member) in &mut self.members {
+            for number in member.silent(now) {
+                member.close(number, now);
+            }
+            member.offline_since = if member.is_online(now) {
+                None
+            } else {
+                // Without any stream so far, it counts from now.
+                let since = || member.online_until().unwrap_or(now);
+                Some(member.offline_since.unwrap_or_else(since))
+            };
+            let gone = member.offline_since;
+            if member.party.is_some() && gone.is_some_and(|since| since + PARTY_PATIENCE <= now) {
+                late.push(id.clone());
+            }
+        }
+        for id in late {
+            self.leave(&id, now);
+        }
+        self.members.retain(|_, member| {
+            let watches = |device: &Device| !device.streams.is_empty();
+            member.party.is_some()
+                || member.offline_since.is_none()
+                || member.devices.iter().any(watches)
+        });
+        self.guesses.settle(now);
+        self.shows.settle(now);
+    }
+
+    /// When time alone will change something. Only right after `settle`.
+    pub fn next(&self) -> Option<Instant> {
+        let devices = self.members.values().flat_map(|member| &member.devices);
+        let heard = devices.flat_map(|device| device.streams.iter().filter_map(|it| it.heard));
+        let silent = heard.map(|at| at + SILENCE);
+        silent.chain(self.next_to_leave()).min()
+    }
+
+    /// When the next one goes offline or leaves their party without a stream.
+    fn next_to_leave(&self) -> Option<Instant> {
+        let next = |member: &Member| match member.offline_since {
+            None if member.is_connected() => None,
+            None => member.online_until(),
+            Some(since) => member.party.map(|_| since + PARTY_PATIENCE),
+        };
+        self.members.values().filter_map(next).min()
+    }
+
+    /// The app with this session is still there. Returns whether it has a
+    /// stream. Only the newest one counts: any before it are left over from
+    /// connections that the app has given up.
+    pub fn here(&mut self, session: &Hash, now: Instant) -> bool {
+        let mut devices = self.members.values_mut().flat_map(|it| &mut it.devices);
+        let device = devices.find(|device| !device.web && device.session == Some(*session));
+        let newest = device.and_then(|device| device.streams.last_mut());
+        newest.map(|stream| stream.heard = Some(now)).is_some()
+    }
+
+    /// End everything, because the server stops.
+    pub fn close_all(&mut self) {
+        *self = Self {
+            closed: true,
+            ..Self::default()
+        };
+    }
+
+    fn number(&mut self) -> u64 {
+        self.count += 1;
+        self.count
+    }
+
+    fn member(&mut self, who: &Who) -> &mut Member {
+        let member = self.members.entry(who.account.clone()).or_default();
+        member.visible = who.visible;
+        member
+    }
+
+    pub fn open(&mut self, who: &Who, now: Instant) -> Result<Opened, Problem> {
+        if self.closed {
+            return Err(Problem::Unavailable);
+        }
+        let number = self.number();
+        let member = self.member(who);
+        // Browsers are counted apart, so that they can't push out the app.
+        let same_kind = member.devices.iter().filter(|it| it.web == who.web);
+        let streams = same_kind.flat_map(|device| &device.streams);
+        let mut numbers: Vec<_> = streams.map(|stream| stream.number).collect();
+        numbers.sort_unstable();
+        let too_many = (numbers.len() + 1).saturating_sub(STREAMS_EACH);
+        for oldest in &numbers[..too_many] {
+            member.close(*oldest, now);
+        }
+        let (open, ended) = oneshot::channel();
+        let stream = Stream {
+            number,
+            heard: (!who.web).then_some(now),
+            _open: open,
+        };
+        member.device(who).streams.push(stream);
+        Ok(Opened { number, ended })
+    }
+
+    pub fn close(&mut self, account: &str, number: u64, now: Instant) {
+        if let Some(member) = self.members.get_mut(account) {
+            member.close(number, now);
+        }
+    }
+
+    /// The sessions of all devices known here.
+    pub fn sessions(&self) -> Vec<Hash> {
+        let devices = self.members.values().flat_map(|member| &member.devices);
+        devices.filter_map(|device| device.session).collect()
+    }
+
+    /// Forget the devices whose session has ended. Who signs out of the last
+    /// one they were online with is gone at once, also from their party. With
+    /// `new_password` it is only as if the connection had broken: the player has
+    /// to sign in again, and finds their place in the party kept for a while.
+    pub fn end(&mut self, sessions: &[Hash], new_password: Option<&str>, now: Instant) {
+        let has_ended = |device: &Device| device.session.is_some_and(|it| sessions.contains(&it));
+        let mut gone = Vec::new();
+        for (id, member) in &mut self.members {
+            if !member.devices.iter().any(has_ended) {
+                continue;
+            }
+            if new_password == Some(&**id) {
+                member
+                    .devices
+                    .retain(|device| !(device.web && has_ended(device)));
+                for device in member.devices.iter_mut().filter(|device| has_ended(device)) {
+                    device.session = None;
+                    if !device.streams.is_empty() {
+                        device.streams.clear();
+                        device.online_until = Some(now + GRACE);
+                    }
+                }
+                continue;
+            }
+            let was_online = member.is_online(now);
+            member.devices.retain(|device| !has_ended(device));
+            let is_app = |device: &Device| !device.web && device.session.is_some();
+            let no_app = !member.devices.iter().any(is_app);
+            if no_app || was_online && !member.is_online(now) {
+                // Also what is left from before a new password.
+                member.devices.retain(|device| device.session.is_some());
+                gone.push(id.clone());
+            }
+        }
+        for id in gone {
+            self.leave(&id, now);
+        }
+    }
+
+    /// The accounts of all members known here.
+    pub fn accounts(&self) -> Vec<String> {
+        self.members.keys().map(|id| id.to_string()).collect()
+    }
+
+    /// Forget these accounts, which are gone, also where they were only expected
+    /// back after a new password.
+    pub fn forget(&mut self, accounts: &[String], now: Instant) {
+        for account in accounts {
+            self.leave(account, now);
+            self.members.remove(&**account);
+        }
+    }
+
+    /// Whether this account may stop appearing offline once more. Appearing
+    /// offline needs no leave: it is never refused, and comes no more often.
+    pub fn show_again(&mut self, account: &str, now: Instant) -> Result<(), Problem> {
+        if self.shows.wait(account, now).is_some() {
+            // The app would only say of a limit that it was reached.
+            return Err(Problem::NotAllowed(
+                "You switched this too often, so you still appear offline. Wait a minute and try \
+                 again.",
+            ));
+        }
+        self.shows.take(account, now);
+        Ok(())
+    }
+
+    pub fn set_visible(&mut self, account: &str, visible: bool) {
+        if let Some(member) = self.members.get_mut(account) {
+            member.visible = visible;
+        }
+    }
+
+    /// What `account` may see now, if it is still here.
+    pub fn view(&self, account: &str) -> Option<State> {
+        let member = self.members.get(account)?;
+        let online = self.members.iter().filter(|(id, other)| {
+            other.offline_since.is_none() && (other.visible || ***id == *account)
+        });
+        let party = member.party.and_then(|number| self.parties.get(&number));
+        Some(State {
+            kind: "state",
+            online: online.map(|(id, _)| id.clone()).collect(),
+            visible: member.visible,
+            party: party.map(|party| self.show(party)),
+        })
+    }
+
+    // Parties. Who isn't in one is told nothing about it, not even whether
+    // somebody is online.
+
+    fn show(&self, party: &Party) -> ShownParty {
+        let online = |id: &Id| {
+            let member = self.members.get(id);
+            member.is_some_and(|member| member.offline_since.is_none())
+        };
+        let members = party.members.iter().map(|(id, name)| ShownMember {
+            id: id.clone(),
+            name: name.clone(),
+            online: online(id),
+        });
+        ShownParty {
+            code: party.code.clone(),
+            leader: party.leader.clone(),
+            members: members.collect(),
+        }
+    }
+
+    fn unused_code(&self) -> String {
+        loop {
+            let code = new_code::<CODE_LENGTH>();
+            if self.parties.values().all(|party| party.code != code) {
+                return code;
+            }
+        }
+    }
+
+    /// The number of the party this account is in.
+    fn own(&self, account: &str) -> Result<u64, Problem> {
+        let member = self.members.get(account);
+        member
+            .and_then(|member| member.party)
+            .ok_or(Problem::BadRequest("You aren't in a party."))
+    }
+
+    /// The party this account leads.
+    fn led_by(&mut self, account: &str) -> Result<&mut Party, Problem> {
+        let number = self.own(account)?;
+        let party = self.parties.get_mut(&number);
+        party
+            .filter(|party| *party.leader == *account)
+            .ok_or(Problem::NotAllowed(
+                "Only the leader of a party can do that.",
+            ))
+    }
+
+    pub fn party(&self, account: &str) -> Result<ShownParty, Problem> {
+        let number = self.own(account)?;
+        let party = self.parties.get(&number).ok_or(Problem::NotFound)?;
+        Ok(self.show(party))
+    }
+
+    fn enter(&mut self, who: &Who, number: u64) {
+        let member = self.member(who);
+        // Known from now on, so that the end of the session ends this too.
+        member.device(who);
+        member.party = Some(number);
+    }
+
+    /// Start a party, which its maker leads.
+    pub fn make(&mut self, who: &Who, name: String, now: Instant) -> Result<(), Problem> {
+        if self.closed {
+            return Err(Problem::Unavailable);
+        }
+        self.leave(&who.account, now);
+        let number = self.number();
+        let party = Party {
+            code: self.unused_code(),
+            leader: who.account.clone(),
+            members: vec![(who.account.clone(), name)],
+        };
+        self.parties.insert(number, party);
+        self.enter(who, number);
+        Ok(())
+    }
+
+    /// Enter the party with this code, and leave the one before.
+    pub fn join(
+        &mut self,
+        who: &Who,
+        name: String,
+        code: &str,
+        now: Instant,
+    ) -> Result<(), Problem> {
+        // Before looking, or right codes would still be told from wrong ones.
+        if let Some(wait) = self.guesses.wait(&who.account, now) {
+            return Err(Problem::RateLimited(wait));
+        }
+        let code = read_code(code.trim(), CODE_LENGTH);
+        let mut parties = self.parties.iter();
+        let Some((&number, party)) =
+            code.and_then(|code| parties.find(|(_, party)| party.code == code))
+        else {
+            self.guesses.take(&who.account, now);
+            return Err(Problem::BadRequest(
+                "No party has this code. Check it, or ask for a new one.",
+            ));
+        };
+        if self.own(&who.account) == Ok(number) {
+            return Ok(());
+        }
+        if party.members.len() >= PARTY_SIZE {
+            return Err(Problem::NotAllowed(
+                "This party is full. It has 50 members.",
+            ));
+        }
+        self.leave(&who.account, now);
+        if let Some(party) = self.parties.get_mut(&number) {
+            party.members.push((who.account.clone(), name));
+            self.enter(who, number);
+        }
+        Ok(())
+    }
+
+    /// Leave the party, if there is one. It ends with its last member.
+    pub fn leave(&mut self, account: &str, now: Instant) {
+        let member = self.members.get_mut(account);
+        let Some(number) = member.and_then(|member| member.party.take()) else {
+            return;
+        };
+        let Some(party) = self.parties.get_mut(&number) else {
+            return;
+        };
+        party.members.retain(|(id, _)| **id != *account);
+        let Some((longest, _)) = party.members.first() else {
+            self.parties.remove(&number);
+            return;
+        };
+        if *party.leader == *account {
+            let online = |id: &Id| self.members.get(id).is_some_and(|it| it.is_online(now));
+            let mut ids = party.members.iter().map(|(id, _)| id);
+            party.leader = ids.find(|id| online(id)).unwrap_or(longest).clone();
+        }
+    }
+
+    /// Take somebody out of the party that `by` leads. It gets a new code, or
+    /// they would be back with the old one.
+    pub fn remove(&mut self, by: &str, id: &str, now: Instant) -> Result<(), Problem> {
+        let party = self.led_by(by)?;
+        if by == id {
+            return Err(Problem::NotAllowed(
+                "You can't remove yourself. Leave the party instead.",
+            ));
+        }
+        // The same for everybody else, whether or not there is such an account.
+        if !party.members.iter().any(|(member, _)| **member == *id) {
+            return Err(Problem::NotFound);
+        }
+        self.leave(id, now);
+        let code = self.unused_code();
+        self.led_by(by)?.code = code;
+        Ok(())
+    }
+
+    pub fn lead(&mut self, by: &str, id: &str) -> Result<(), Problem> {
+        let party = self.led_by(by)?;
+        let mut ids = party.members.iter().map(|(id, _)| id);
+        let next = ids.find(|member| ***member == *id);
+        party.leader = next.ok_or(Problem::NotFound)?.clone();
+        Ok(())
+    }
+
+    pub fn has_parties(&self) -> bool {
+        !self.parties.is_empty()
+    }
+
+    /// Somebody may have a new name, or one that looks like another's.
+    pub fn rename(&mut self, names: &HashMap<String, String>) {
+        let members = self.parties.values_mut().flat_map(|it| &mut it.members);
+        for (id, name) in members {
+            if let Some(new) = names.get(&**id) {
+                *name = new.clone();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "hub_tests.rs"]
+mod tests;

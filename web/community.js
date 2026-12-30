@@ -1,4 +1,5 @@
 // The Community window: signing in to an invite-only server, and its members, invites, ranks and activity.
+import { createCommunityLive, withOnline } from "./community-live.js";
 import { createCommunityPanel, sectionsFor } from "./community-panel.js";
 
 export * from "./community-panel.js";
@@ -48,7 +49,7 @@ export function describe(status) {
     return { ...view, intro: true, form: server ? "remembered" : "link", forget: Boolean(server), problem: Boolean(message) };
   }
   if (state === "signing_in") {
-    return { ...view, waiting: true, cancel: true, message: message ?? "Finish signing in to " + serverName(server) + " with Discord in your browser. This window updates by itself." };
+    return { ...view, waiting: true, cancel: true, message: message ?? "Finish signing in to " + serverName(server) + " in your browser. This window updates by itself." };
   }
   view.account = account && { name: account.name, server: serverName(server), role: account.role === "owner" ? "Owner" : account.rank ?? "Member" };
   view.signOut = Boolean(account);
@@ -82,7 +83,8 @@ export function bindCommunity({ hidden }) {
   let problem = "";
   let signInUrl = null;
   let tabOpened = false;
-  let section = "account";
+  let section = "online";
+  let chosen = null; // The section the player went to, which is shown again the next time.
   const say = (id, text) => {
     // Unchanged text stays put, so a screen reader doesn't repeat it at every check.
     if ($(id).textContent !== text) $(id).textContent = text;
@@ -93,8 +95,8 @@ export function bindCommunity({ hidden }) {
       method, cache: "no-store",
       ...body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
     });
-    const result = response.status === 204 ? {} : await response.json().catch(() => null);
-    if (!response.ok || !result) throw new Error(result?.message ?? result?.error ?? "The companion could not reach the community.");
+    const result = response.status === 204 ? {} : await response.json().catch(() => undefined);
+    if (!response.ok || result === undefined) throw new Error(result?.message ?? result?.error ?? "The companion could not reach the community.");
     return result;
   }
 
@@ -111,18 +113,18 @@ export function bindCommunity({ hidden }) {
     state.dataset.phase = problem || view?.problem ? "blocked" : "";
     say("community-status", problem || (view ? view.message : "Checking…"));
     $("community-sign-in").hidden = !view?.form;
-    $("community-intro").hidden = $("community-privacy").hidden = !view?.intro;
+    $("community-intro").hidden = $("community-privacy").hidden = $("community-live-privacy").hidden = !view?.intro;
     $("community-link-field").hidden = view?.form === "remembered";
-    say("community-continue", view?.form === "invite" ? "Continue" : "Sign in with Discord");
+    say("community-continue", view?.form === "invite" ? "Continue" : "Sign in");
     showHost();
     const link = $("community-open-link");
     link.hidden = !view?.waiting || !signInUrl;
     if (signInUrl) link.href = signInUrl;
     say("community-open-link", tabOpened ? "Open the sign-in page again" : "Open the sign-in page");
     $("community-cancel").hidden = !view?.cancel;
-    const sections = view?.sections ?? [];
-    if (view && !sections.includes(section)) section = "account";
+    const sections = withOnline(view?.sections ?? [], live.news());
     const tabbed = sections.length > 0;
+    if (tabbed && !sections.includes(section)) section = "account";
     $("community-tabs").hidden = !tabbed;
     for (const tab of $("community-tabs").children) {
       tab.hidden = !sections.includes(tab.dataset.section);
@@ -143,10 +145,12 @@ export function bindCommunity({ hidden }) {
     $("community-updates").hidden = !view?.updates;
     // A server without ranks shows its owner the three lists below the account.
     const signedIn = view?.account && status.state === "signed_in" ? status.account : null;
-    const lists = tabbed ? section !== "account" && section : view?.owner && "all";
+    const lists = tabbed ? !["online", "account"].includes(section) && section : view?.owner && "all";
+    const identity = signedIn ? status.server.host + " " + signedIn.id : null;
+    live.show({ account: signedIn, identity, open: dialog.open, shown: dialog.open && tabbed && section === "online" });
     panel.show({
       account: signedIn,
-      identity: signedIn ? status.server.host + " " + signedIn.id : null,
+      identity,
       section: signedIn && lists || null,
       visible: dialog.open,
     });
@@ -242,10 +246,12 @@ export function bindCommunity({ hidden }) {
   }
 
   const panel = createCommunityPanel({ root: $("community-panels"), call, recheck: () => check(true), settled: keepFocus });
+  const live = createCommunityLive({ root: $("community-live"), opener: open, call, changed: () => status && render(), settled: keepFocus });
 
   open.addEventListener("click", () => {
     dialog.showModal();
     problem = "";
+    section = chosen ?? "online";
     render();
     void check(true);
   });
@@ -254,11 +260,12 @@ export function bindCommunity({ hidden }) {
     clearTimeout(timer);
     $("community-delete-confirm").hidden = true;
     panel.close();
+    live.show({ account: null, identity: null, open: false, shown: false });
   });
   $("community-tabs").addEventListener("click", (event) => {
-    const chosen = event.target.dataset.section;
-    if (!chosen || chosen === section) return;
-    section = chosen;
+    const next = event.target.dataset.section;
+    if (!next || next === section) return;
+    section = chosen = next;
     render();
     dialog.scrollTop = 0;
   });
@@ -294,7 +301,7 @@ export function bindCommunity({ hidden }) {
     $("open-update").click();
   });
   $("community-delete").addEventListener("click", () => {
-    say("community-delete-question", "Delete your account on " + serverName(status.server) + "? This removes the account, your Discord name and ID, and your sign-ins on all devices. Copies can stay in the server's backups for up to 14 days. "
+    say("community-delete-question", "Delete your account on " + serverName(status.server) + "? This removes the account, what you sign in with (your Discord name and ID, or your username and password), and your sign-ins on all devices. Copies can stay in the server's backups for up to 14 days. "
       + "Your plan, missions and earnings on this computer are kept. You'd need a new invite to join again.");
     $("community-delete-confirm").hidden = false;
     $("community-delete-no").focus();

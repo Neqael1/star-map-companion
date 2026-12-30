@@ -127,6 +127,14 @@ the app out. Players still need an invite and have to sign in. If its connector
 (Newt) runs in Docker on the same machine, see the note on that
 [below](#which-proxy-to-trust).
 
+The app keeps one request to `/v1/live` open for as long as it runs, to show who is
+online. The proxy must pass on each line of the answer at once and not collect
+("buffer") them, and must not end the request while there is something every 25
+seconds. The examples above do both without further settings: nginx follows the
+`X-Accel-Buffering: no` that the server sends. If you changed `proxy_read_timeout`, keep it
+well above 25 seconds, and don't set `proxy_ignore_headers X-Accel-Buffering`. If the
+proxy gets it wrong, nobody is shown as online for long, and the rest keeps working.
+
 Only the proxy should reach port 30480. Don't forward it in your router, and keep
 the machine's own address in front of it in the `ports:` line: with only
 `30480:8080`, Docker opens the port on every network the machine is in.
@@ -227,7 +235,7 @@ ranks, rename and order them, and choose what each allows:
 | Permission | What it allows |
 | --- | --- |
 | Invite people | Make invite links, and see and delete one's own. Owners see all of them. |
-| Remove members | Remove members with a lower rank, at most 20 a day. See removed players, and let those back in whom no owner removed. See on which day members were last there. |
+| Remove members | Remove members with a lower rank, at most 20 a day. See removed players, and let those back in whom no owner removed. See on which day members were last there, once that day is over. |
 | Give ranks | Give members with a lower rank another one, as long as that is also below one's own and allows nothing one's own doesn't. |
 | Read activity | See what was done, by whom and to whom. |
 
@@ -255,6 +263,32 @@ Owners have no such limit. Joining and leaving don't count, but only the newest
 deletes their account or is let back in after a removal, their name disappears from
 all entries. If somebody with a higher rank than the lowest deletes their account, the
 log says which rank they had.
+
+### Who is online, and parties
+
+While the app runs and is signed in, it stays connected to the server. In the app,
+members then see who else is online, and can form a party of up to 50 with a code of six
+characters. A browser never counts as online.
+
+The server knows who is connected, since when, and who is in which party. It holds this in
+memory only: it isn't in the database, the backups, the activity log or the server's log,
+so not even owners can look it up later. Restarting or updating the server ends all
+parties. The apps connect again by themselves, most within seconds and all within a few minutes.
+
+- Somebody stays online for 30 seconds after the connection ends, so that a short
+  break doesn't show. The app says every minute that it is still there, so a PC that
+  loses its power or network, or goes to sleep, is shown as offline after about three minutes at most.
+- Members can choose to **appear offline**. Only that choice is stored. They are then missing from the
+  others' list, except that the members of one party always see each other. Owners, and
+  members who may remove others, can still see on which day somebody was last there. For
+  everyone alike, a day is only shown once it is over (at midnight UTC), so it doesn't tell who is there now.
+- Nobody can stop appearing offline more than five times in a row, and then once a
+  minute, because everyone who is online is told each time. Appearing offline always works.
+- Whoever is offline for 15 minutes is out of the party. If its leader leaves, the
+  member who has been in it longest and is online leads it. Removing somebody gives the
+  party a new code.
+- Signing out, being removed and deleting the account end all of it at once. After a new
+  password the player has to sign in again, and keeps the place in the party meanwhile.
 
 ## 7. The page for browsers
 
@@ -360,14 +394,14 @@ incomplete. The files in `backups` are always whole.
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.3.0 restore
+     ghcr.io/neqael1/star-map-server:0.4.0 restore
    ```
 
 3. Run the same command again with the name of the one you want at the end:
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.3.0 restore community-2026-12-27-001500.db
+     ghcr.io/neqael1/star-map-server:0.4.0 restore community-2026-12-27-001500.db
    ```
 
 4. **Start** the app.
@@ -393,6 +427,10 @@ After a restore:
   no longer blocked. They still need an invite, so be careful with new links, and
   remove them again if they turn up. Only an owner can let blocked players back in then,
   also those an officer removed.
+- **Whoever appears offline still does**, and whoever chose to be seen again is seen: the
+  choice is taken over from the database that is replaced. If that one can't be read, or
+  you restore with a version before 0.4.0, the choices made after the backup are lost.
+  Then tell your members, because those who chose to appear offline since are shown as online again.
 - Players who joined after the backup need a new invite.
 - **Ranks and owners are as they were when the backup was made.** Somebody whose rank
   you lowered, or who stepped down as an owner, has the old one again. Look through
@@ -416,7 +454,8 @@ After a restore:
 | Per browser in which the right password was used, the newest five: a hash of the secret in its cookie and when that ends | to let the player in there while others guess at the password | the password is changed, or a year after the last sign-in there |
 | A random account ID, the rank and whether the player is an owner | to know what they may do | the account is deleted |
 | When the player joined | shown to all members | the account is deleted |
-| The day the player was last seen, without a time | shown to owners and to members who may remove others | the account is deleted |
+| Whether the player chose to appear offline | to keep the choice | the account is deleted |
+| The last two days on which the player was there, without a time | the latest one that is over is shown to owners and to members who may remove others | the account is deleted |
 | Per signed-in browser: a hash of the secret in its cookie, that it is a browser, the day it was last used and when its session ends | to keep it signed in | signing out, or 7 days after signing in |
 | Per signed-in app: a hash of its key, what kind of device it is (such as "Windows PC") and the day it was last used | to keep it signed in | signing out, or 90 days without use |
 | Invites: the code, how many uses are left, when it ends and who made it | shown to owners and to who made it | it is used up, deleted or has ended, or whoever made it is gone or may no longer invite people |
@@ -424,7 +463,8 @@ After a restore:
 | Activity log: what was done and when, with the random account IDs of who did it and to whom | shown with names to owners and to members who may see the log | 90 days, or 20,000 newer entries. The ID of a player who deletes their account or is let back in is wiped at once |
 | For deleted accounts: the random account ID, whether the player was removed and whether they were let back in | to delete them again after a restore | you delete `removed-accounts.txt` |
 
-All members see each other's name, rank and when they joined, and who is an owner.
+All members see each other's name, rank and when they joined, and who is an owner. In the
+app they also see who is online, except for members who chose to appear offline.
 
 The pages for browsers set three cookies, all only for signing in: one for the way to
 Discord and back, which lasts 10 minutes, one that keeps the browser signed in for 7 days,
@@ -444,8 +484,8 @@ Each guess takes a lot of memory and time, which protects good passwords but not
 So keep the backups as private as the database, and if a copy does get out, have everyone
 with a private account change their password, also wherever else they use the same.
 
-Not stored: email addresses, passwords themselves, IP addresses, messages, or anything from
-the game. IP addresses are held in memory for the limits on requests and on
+Not stored: who is online or was, parties, email addresses, passwords themselves, IP
+addresses, messages, or anything from the game. IP addresses are held in memory for the limits on requests and on
 wrong passwords, for an hour or two at most. Access to the player's Discord account is
 given back right after reading the ID and name.
 

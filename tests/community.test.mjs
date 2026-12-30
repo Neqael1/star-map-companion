@@ -4,9 +4,10 @@ import test from "node:test";
 
 const read = (file) => readFileSync(new URL("../web/" + file, import.meta.url), "utf8");
 const panel = read("community-panel.js");
-const source = read("community.js") + panel;
+const live = read("community-live.js");
+const source = read("community.js") + live + panel;
 const module = (text) => "data:text/javascript," + encodeURIComponent(text);
-const { describe, hostOf, isSignInUrl, inviteSummary, memberSummary, removedSummary, rankSummary, permissionNames, movedOrder, logParts, logSentence, logDays, sectionsFor, may, PERMISSIONS } = await import(module(read("community.js").replaceAll('"./community-panel.js"', JSON.stringify(module(panel)))));
+const { describe, hostOf, isSignInUrl, inviteSummary, memberSummary, removedSummary, rankSummary, permissionNames, movedOrder, logParts, logSentence, logDays, sectionsFor, may, PERMISSIONS } = await import(module(read("community.js").replaceAll('"./community-panel.js"', JSON.stringify(module(panel))).replaceAll('"./community-live.js"', JSON.stringify(module(live)))));
 
 const server = { name: "Hauliers", host: "club.example.org" };
 const account = { id: "a1", name: "Ada", role: "member" };
@@ -70,7 +71,19 @@ test("only a secure page, or one on this computer, is opened to sign in", () => 
 test("invites and members are summed up in words", () => {
   assert.match(inviteSummary({ uses_left: 1, expires_at: 1e12 }), /^1 use left · expires /);
   assert.match(inviteSummary({ uses_left: 3, expires_at: 1e12 }), /^3 uses left/);
-  assert.match(memberSummary({ role: "owner", joined_at: 1e12, last_seen_at: 1e12 }, true), /^You · Owner · joined .* · last seen /);
+});
+
+test("the day a member was last there doesn't read as if they weren't there now", () => {
+  const today = Date.UTC(2026, 11, 28);
+  const member = (last_seen_at) => memberSummary({ role: "owner", joined_at: 1e12, last_seen_at }, true, today + 5e6);
+  // In every time zone the day that the server means.
+  const day = new Date(2026, 11, 27).toLocaleDateString(undefined, { dateStyle: "medium" });
+  assert.ok(member(today - 864e5).endsWith(" · last seen before today: " + day), member(today - 864e5));
+  assert.match(member(today - 864e5), /^You · Owner · joined /);
+  // Older servers name today, and every server does for whoever has just joined.
+  assert.ok(member(today).endsWith(" · seen today"));
+  const page = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+  assert.match(page, /id="community-appear-offline-note">[^<]* can still see on which day you were last there/);
 });
 
 test("a removed player is listed with the day, and the owner is told what letting them back takes", () => {
@@ -176,7 +189,21 @@ test("what can be done to somebody comes from the server, and the risky things a
   assert.match(source, /rank\.assignable/);
   for (const words of [/Make " \+ member\.name \+ " an owner\? /, /Step down as owner\? /, /Delete the rank " \+ rank\.name \+ "\? /]) assert.match(source, words);
   const page = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
-  for (const name of ["account", "members", "invites", "ranks", "activity"]) assert.match(page, new RegExp('data-section="' + name + '"'));
+  for (const name of ["online", "account", "members", "invites", "ranks", "activity"]) assert.match(page, new RegExp('data-section="' + name + '"'));
   assert.match(page, /see your name, rank and when you joined/);
   assert.match(page, /activity log keeps what was done for 90 days/);
+});
+
+test("signing in is described truly for Discord and for private accounts", () => {
+  const page = read("index.html");
+  const app = readFileSync(new URL("../src/community.rs", import.meta.url), "utf8").split("mod tests {")[0];
+  // Wherever Discord is named to a player, so is the other way.
+  assert.match(page, /id="community-continue"[^>]*>Sign in</);
+  assert.match(page, /with Discord or with a private account, whichever that community offers/);
+  assert.match(page, /stores your username and a hash of your password/);
+  assert.doesNotMatch(page, /no email address or password/);
+  assert.match(source, /your Discord name and ID, or your username and password/);
+  assert.doesNotMatch(source, /[Ss]ign(ing)? in [^"]*with Discord|that Discord user/);
+  assert.deepEqual([...app.matchAll(/"[^"\n]*Discord[^"\n]*"/g)].map(([text]) => text), []);
+  assert.doesNotMatch(describe(status("signing_in")).message, /Discord/);
 });

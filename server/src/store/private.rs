@@ -226,7 +226,9 @@ impl Database {
             params![account, session],
         )?;
         forget_old_password(&change, account)?;
-        Ok(change.commit()?)
+        change.commit()?;
+        self.new_password = Some(account.into());
+        Ok(())
     }
 
     /// A link with which this member can set a new password.
@@ -295,6 +297,7 @@ impl Database {
         )?;
         change.execute("DELETE FROM sessions WHERE account = ?1", [&account])?;
         change.commit()?;
+        self.new_password = Some(account.clone());
         Ok(Entrant::Private { account, hash })
     }
 

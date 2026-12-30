@@ -157,7 +157,7 @@ impl Live {
 
     /// The time of day, which goes on while the PC sleeps. What waits doesn't
     /// notice that on every system.
-    fn clock(&self) -> SystemTime {
+    pub fn clock(&self) -> SystemTime {
         let now = SystemTime::now();
         #[cfg(test)]
         let now = now + *self.slept.lock().unwrap();
@@ -165,15 +165,18 @@ impl Live {
     }
 
     /// Wait until the PC has been asleep. If only somebody has set its clock, a
-    /// new connection does no harm.
-    async fn woken(&self) {
+    /// new connection does no harm. `looked` is the last time it was awake, and
+    /// goes from one call to the next: what breaks when the PC wakes up ends the
+    /// call that would have noticed.
+    pub async fn woken(&self, looked: &mut SystemTime) {
         loop {
-            let before = self.clock();
-            sleep(LOOK_EVERY).await;
-            let passed = self.clock().duration_since(before).unwrap_or_default();
+            let now = self.clock();
+            let passed = now.duration_since(*looked).unwrap_or_default();
+            *looked = now;
             if passed >= LOOK_EVERY + SLEPT {
                 return;
             }
+            sleep(LOOK_EVERY).await;
         }
     }
 
@@ -276,13 +279,14 @@ async fn stay_connected(community: &Community, key: &Key) {
     let live = &community.0.live;
     let mut failures = 0;
     let mut woken: Option<Instant> = None;
+    let mut looked = live.clock();
     loop {
         let started = Instant::now();
         // After a sleep the server has long given up on the stream, which the
         // stream itself might not show for a minute.
         let end = tokio::select! {
             end = connect(community, key) => end,
-            () = live.woken() => {
+            () = live.woken(&mut looked) => {
                 woken = Some(Instant::now());
                 End::Broken
             }
@@ -302,8 +306,12 @@ async fn stay_connected(community: &Community, key: &Key) {
             End::Missing => {
                 live.forget();
                 sleep(RECHECK).await;
+                looked = live.clock();
             }
-            End::Wait(wait) => sleep(wait.max(wait_after(failures))).await,
+            End::Wait(wait) => {
+                sleep(wait.max(wait_after(failures))).await;
+                looked = live.clock();
+            }
             End::Broken => {
                 let wait = wait_after(failures);
                 let hurried = async {
@@ -313,7 +321,7 @@ async fn stay_connected(community: &Community, key: &Key) {
                 tokio::select! {
                     () = sleep(wait) => {}
                     () = hurried => {}
-                    () = live.woken() => {
+                    () = live.woken(&mut looked) => {
                         woken = Some(Instant::now());
                         failures = 0;
                     }

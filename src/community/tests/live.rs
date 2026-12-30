@@ -512,6 +512,7 @@ async fn waking_up_also_ends_a_long_wait() {
     // By now the next wait can take five seconds.
     let asked = || fake.seen("GET /v1/live");
     eventually("many tries", async || asked() >= 8).await;
+    // Often while a try is just failing.
     fake.fault(None);
     *app.community.0.live.slept.lock().unwrap() += Duration::from_secs(3600);
     let started = Instant::now();
@@ -533,4 +534,19 @@ async fn a_refused_party_code_slows_nothing_else() {
     assert_eq!(refresh(&app).await["state"], "signed_in");
     assert_eq!(fake.seen("GET /v1/me"), asked + 1);
     assert_eq!(app.live().await["connected"], true);
+}
+
+#[tokio::test]
+async fn a_sleep_is_noticed_even_if_the_connection_breaks_as_it_ends() {
+    let live = Live::default();
+    let mut looked = live.clock();
+    // Nothing yet, then a sleep, and what waited is given up before it looks.
+    let look = timeout(LOOK_EVERY / 4, live.woken(&mut looked)).await;
+    assert!(look.is_err());
+    *live.slept.lock().unwrap() += Duration::from_secs(3600);
+    let look = timeout(LOOK_EVERY / 4, live.woken(&mut looked)).await;
+    assert!(look.is_ok());
+    // Only once.
+    let look = timeout(LOOK_EVERY * 5, live.woken(&mut looked)).await;
+    assert!(look.is_err());
 }

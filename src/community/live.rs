@@ -372,7 +372,7 @@ impl Live {
         let last = self.last();
         let last = last.as_ref().filter(|last| last.key == *key);
         if let Some(party) = last.and_then(|last| last.news.party.as_ref()) {
-            known.secrets.push(party.code.clone());
+            known.codes.push(party.code.clone());
             let names = party.members.iter().map(|member| &member.name);
             let squads = party.squads.iter().flatten().map(|squad| &squad.name);
             known.members.extend(names.chain(squads).cloned());

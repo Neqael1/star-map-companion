@@ -139,7 +139,7 @@ const NOT_OFFERED: &str =
 
 /// In words that fit a report. They are shown on a paired phone too, so none of
 /// them tells where the community is.
-fn refusal(trouble: Trouble) -> Refusal {
+fn refusal(trouble: Trouble, has_picture: bool) -> Refusal {
     let Trouble::Refused {
         code,
         message,
@@ -154,6 +154,12 @@ fn refusal(trouble: Trouble) -> Refusal {
         "signed_out" => SIGNED_OUT,
         "too_slow" => {
             "The report took too long to reach your community's server. Try again, or send it without the picture."
+        }
+        "too_large" if has_picture => {
+            "The picture is too big for the way to your community's server. Send the report without the picture."
+        }
+        "too_large" => {
+            "This report is too big for the way to your community's server. Leave out the plan or the game's log, or save it as a file."
         }
         "rate_limited" if is_short => {
             "Your community's server is still busy with another report. Try again in a moment."
@@ -288,7 +294,8 @@ impl Community {
                 self.0.reports.learn(&key.address, Some(false));
             }
         }
-        answer.map_err(refusal)
+        let has_picture = !body["screenshot"].is_null();
+        answer.map_err(|trouble| refusal(trouble, has_picture))
     }
 
     /// What no report may say about the community.
@@ -299,12 +306,18 @@ impl Community {
             let attempt = state.attempt.as_ref().map(|attempt| &attempt.server);
             for server in state.server.iter().chain(attempt) {
                 known.names.push(server.name.clone());
-                known.secrets.push(server.address.host().to_owned());
+                known.hosts.push(server.address.host().to_owned());
+                known.codes.extend(server.invite.clone());
             }
             if let Some(session) = &state.session {
                 known.members.push(session.account.name.clone());
                 known.members.push(session.account.id.clone());
             }
+        }
+        {
+            let tried = self.tried();
+            known.hosts.extend(tried.hosts.iter().cloned());
+            known.names.extend(tried.names.iter().cloned());
         }
         if let Some(key) = self.current_key() {
             self.0.live.add_people(&key, &mut known);

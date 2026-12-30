@@ -701,12 +701,16 @@ async fn logged_hauls(
     let hauls = missions
         .into_iter()
         .filter_map(|mission| {
-            let template = mission.template.to_ascii_lowercase();
-            (template.contains("cargohauling") || template.contains("haulcargo"))
-                .then(|| map_logged_mission(&catalog, mission))
+            is_hauling_template(&mission.template).then(|| map_logged_mission(&catalog, mission))
         })
         .collect();
     Ok(Json(GameLogHauls { hauls, ended }))
+}
+
+/// Whether the game calls a kind of contract like those about hauling.
+fn is_hauling_template(template: &str) -> bool {
+    let template = template.to_ascii_lowercase();
+    template.contains("cargohauling") || template.contains("haulcargo")
 }
 
 async fn recent_missions(

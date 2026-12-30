@@ -62,6 +62,46 @@ const DOMAINS: [&str; 34] = [
     "br", "jp", "space", "online", "site", "cloud",
 ];
 
+/// Words that the game writes about hauling. A player can be called the same, but
+/// the game doesn't write about players there, so these alone name nobody. The
+/// names of places are known from the map.
+const GAME: &str = "
+    a above accepted agricium agricultural aluminum ammonia ammunition and aphorite
+    argon at audio b beryl bulk carbon cargo chlorine claim cobalt collect complete
+    completed component components composite construction contract copper corundum
+    covalex deliver delivery diamond direct distilled dolivine drop dropoff dung
+    exchange experienced extra failed family finish fluorine food for fresh from fuel
+    gateway gold grade hadanite haul hauler haulers hauling helium hephaestanite
+    hydrogen ice in interstellar iodine iron job jump junior lagrange laranite large
+    ling local locate maintenance master material materials medical medium member metal
+    need needed new nitrogen nyx objective of on opportunity orbit organics pickup
+    planetary plastic point pollen potassium pressurized processed pyro quantum quartz
+    rank recover recycled red region return rookie salvage scale scrap scu senior
+    service ship shipment silicon small solar souvenirs spirits stanton station steel
+    stellar stims supplies supply system the tin titanium to trainee transport tritium
+    tungsten waste wind with";
+/// Links that open something for whoever has them: an invite, a new password, or
+/// a sign-in that is under way.
+const OPENERS: [&str; 7] = [
+    "/invite/",
+    "/reset/",
+    "%2finvite%2f",
+    "%2freset%2f",
+    "/signed-in?",
+    "/v1/sign-in?",
+    "/callback?",
+];
+/// What stands before a number that is the player's money.
+const MONEY: [&str; 11] = [
+    "auec", "uec", "balance", "reward", "rewards", "paid", "pays", "earned", "earnings", "price",
+    "credits",
+];
+/// What stands before something that is nobody's business.
+const KEYS: [&str; 5] = ["token", "password", "secret", "cookie", "authorization"];
+/// The same if there is a digit in it: `code=ENOENT` and `key: "Enter"` tell what
+/// went wrong.
+const CODES: [&str; 3] = ["key", "code", "invite"];
+
 /// Who is known to this computer: players from the game's log, and members of
 /// the community. Everything is in lower case.
 #[derive(Default)]
@@ -71,7 +111,12 @@ pub struct Words {
     /// Only for text that isn't from the game's log.
     others: BTreeSet<String>,
     community: BTreeSet<String>,
-    secrets: BTreeSet<String>,
+    codes: BTreeSet<String>,
+    /// Addresses that are nothing else, wherever they are.
+    hosts: BTreeSet<String>,
+    /// Those that could be a word too, such as "localhost".
+    plain_hosts: BTreeSet<String>,
+    places: Vec<String>,
     titles: BTreeSet<String>,
 }
 
@@ -79,8 +124,11 @@ pub struct Words {
 #[derive(Default)]
 pub struct Community {
     pub names: Vec<String>,
-    /// Its address, and the code of the player's party.
-    pub secrets: Vec<String>,
+    /// Its address, with a port if that isn't the usual one, and those of every
+    /// other server that was tried.
+    pub hosts: Vec<String>,
+    /// The code of the player's party, and an invite.
+    pub codes: Vec<String>,
     pub members: Vec<String>,
     /// What members call their hauls.
     pub titles: Vec<String>,
@@ -215,13 +263,56 @@ impl Words {
         let titles = community.titles.into_iter().filter_map(known);
         self.titles
             .extend(titles.filter(|title| title.chars().count() >= 8));
-        self.secrets
-            .extend(community.secrets.into_iter().filter_map(known));
+        for host in community.hosts {
+            self.add_host(&host.to_lowercase());
+        }
+        for code in community.codes.into_iter().filter_map(known) {
+            // As it is easier to read out.
+            if code.len() == 6 && code.is_ascii() {
+                let (start, end) = code.split_at(3);
+                self.codes
+                    .extend([format!("{start}-{end}"), format!("{start} {end}")]);
+            }
+            self.codes.insert(code);
+        }
         // Short names only count where they stand alone.
         let members = community.members.iter();
         let members = members.map(|name| name.trim().to_lowercase());
         self.others
             .extend(members.filter(|name| name.chars().count() >= 2 && name != "unnamed player"));
+    }
+
+    fn add_host(&mut self, host: &str) {
+        // One such as `[::1]:8443` has more of these than the one for the port.
+        let split = host.rsplit_once(':').filter(|(_, it)| !it.contains(']'));
+        let (name, port) = split.unwrap_or((host, ""));
+        if !port.is_empty() {
+            self.hosts.insert(host.to_owned());
+        }
+        if !name.contains('.') && !name.starts_with('[') {
+            self.plain_hosts.insert(name.to_owned());
+            return;
+        }
+        // What it is a part of tells as much.
+        let labels = name.split('.').count();
+        let is_number = name.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        if labels > 2
+            && !is_number
+            && !name.starts_with('[')
+            && let Some((_, parent)) = name.split_once('.')
+        {
+            self.hosts.insert(parent.to_owned());
+        }
+        self.hosts.insert(name.to_owned());
+    }
+
+    /// Tell what the places of the game are called.
+    pub fn add_places<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
+        for name in names {
+            // Some have another place in brackets, which the game leaves out.
+            let name = name.split(" (").next().unwrap_or(name).to_lowercase();
+            self.places.push(name.replace('’', "'"));
+        }
     }
 
     /// Take the name of the account on this computer from its home folder and
@@ -232,58 +323,128 @@ impl Words {
         self.others.extend(names.filter(telling));
     }
 
-    /// Whether somebody from the game's log is anywhere in `text`.
+    /// Text that the game has written about hauling, without players. Also whether
+    /// there were any.
+    pub fn without_players(&self, text: &str) -> (String, bool) {
+        let is_open = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+        let (mut result, mut rest, mut before) = (String::new(), text, None::<char>);
+        let mut is_changed = false;
+        while let Some(c) = rest.chars().next() {
+            let names = self.names.iter().filter(|_| is_open(before));
+            let ends = names.filter_map(|name| {
+                let length = starts_with(rest, name)?;
+                let is_whole = is_open(rest[length..].chars().next());
+                let at = text.len() - rest.len();
+                let is_somebody = || {
+                    !GAME.split_whitespace().any(|word| word == name)
+                        && !self.is_in_a_place(text, at, at + length)
+                };
+                (is_whole && is_somebody()).then_some(length)
+            });
+            let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let is_start = before.is_none_or(|c| !c.is_ascii_digit());
+            let (length, with) = if let Some(length) = ends.max() {
+                (length, Some(NAME))
+            } else if is_start && self.numbers.contains(&rest[..digits]) {
+                (digits, Some(NUMBER))
+            } else {
+                (c.len_utf8(), None)
+            };
+            result.push_str(with.unwrap_or(&rest[..length]));
+            is_changed |= with.is_some();
+            before = rest[..length].chars().next_back();
+            rest = &rest[length..];
+        }
+        (result, is_changed)
+    }
+
     pub fn names_somebody(&self, text: &str) -> bool {
-        let lower = text.to_lowercase();
-        let runs = || text.split(|c: char| !c.is_ascii_digit());
-        self.names.iter().any(|name| lower.contains(&**name))
-            || (!self.numbers.is_empty() && runs().any(|run| self.numbers.contains(run)))
+        self.without_players(text).1
+    }
+
+    /// Whether this part of `text` is one of the name of a place.
+    fn is_in_a_place(&self, text: &str, start: usize, end: usize) -> bool {
+        let text = text.to_lowercase().replace('’', "'");
+        // Only where that didn't move anything.
+        text.is_ascii()
+            && self.places.iter().any(|place| {
+                let mut found = text.match_indices(&**place);
+                found.any(|(at, _)| at <= start && end <= at + place.len())
+            })
     }
 
     /// Text of a plan, without anybody who is known.
     pub fn clean(&self, text: &str) -> String {
-        let mut text = self.without_secrets(text);
+        let mut text = text.to_owned();
+        for word in &self.names {
+            text = replace(&text, word, NAME);
+        }
+        self.clean_game(&text)
+    }
+
+    /// The same for what the game has written, not a player.
+    pub fn clean_game(&self, text: &str) -> String {
+        let (text, _) = self.without_players(text);
+        let mut text = self.without_secrets(&text);
         for word in &self.community {
             text = replace(&text, word, COMMUNITY);
         }
-        for word in self.names.iter().chain(&self.others) {
+        for word in &self.others {
             text = replace(&text, word, NAME);
         }
-        let mut cleaned = String::new();
-        for run in text.split_inclusive(|c: char| !c.is_ascii_digit()) {
-            let digits = run.trim_end_matches(|c: char| !c.is_ascii_digit());
-            if self.numbers.contains(digits) {
-                cleaned.push_str(NUMBER);
-                cleaned.push_str(&run[digits.len()..]);
-            } else {
-                cleaned.push_str(run);
-            }
-        }
-        cleaned
+        text
     }
 
     /// What the player writes is theirs, so only what must never leave the
-    /// computer is taken out: the community's address, codes and invites, and
-    /// the name of the account on this computer in a path.
+    /// computer is taken out: the community's address, codes, links that open
+    /// something, and the name of the account on this computer in a path.
     pub fn clean_own(&self, text: &str) -> String {
-        let mut lines = text.split('\n').map(|line| {
+        let lines = text.split_inclusive('\n').map(|line| {
             let line = without_home(line);
-            let words = line.split(' ').map(|word| {
-                let is_invite = word.to_lowercase().contains("/invite/");
-                if is_invite { ADDRESS } else { word }
+            let words = line.split_inclusive(char::is_whitespace).map(|word| {
+                let core = word.trim_end();
+                let space = &word[core.len()..];
+                let (lead, code, tail) = peeled(core);
+                if opens_something(core) {
+                    format!("{ADDRESS}{space}")
+                } else if is_invite(code) || is_secret(code) {
+                    format!("{lead}{CODE}{tail}{space}")
+                } else {
+                    word.to_owned()
+                }
             });
-            words.collect::<Vec<_>>().join(" ")
+            words.collect::<String>()
         });
-        let first = lines.next().unwrap_or_default();
-        let text = lines.fold(first, |text, line| text + "\n" + &line);
-        self.without_secrets(&text)
+        self.without_secrets(&lines.collect::<String>())
     }
 
     fn without_secrets(&self, text: &str) -> String {
         let mut text = text.to_owned();
-        for word in &self.secrets {
-            let is_address = word.contains(['.', ':']);
-            text = replace(&text, word, if is_address { ADDRESS } else { CODE });
+        // The longest first, or a port would be left behind.
+        let mut hosts: Vec<_> = self.hosts.iter().collect();
+        hosts.sort_by_key(|host| std::cmp::Reverse(host.len()));
+        for host in hosts {
+            text = replace(&text, host, ADDRESS);
+        }
+        // Only where an address belongs, which is also how the app writes them.
+        for host in &self.plain_hosts {
+            for (start, end) in [
+                ("://", ""),
+                ("server at ", ""),
+                ("one for ", ", or cancel"),
+                ("", " tried to send the companion"),
+                ("", " doesn't answer like"),
+            ] {
+                let word = format!("{start}{host}{end}");
+                let with = format!("{start}{ADDRESS}{end}");
+                text = replace_if(&text, &word, &with, |before, after| {
+                    let is_open = |c: Option<char>| c.is_none_or(|c| !is_handle(c));
+                    (!start.is_empty() || is_open(before)) && (!end.is_empty() || is_open(after))
+                });
+            }
+        }
+        for code in &self.codes {
+            text = replace(&text, code, CODE);
         }
         text
     }
@@ -295,14 +456,16 @@ impl Words {
             for title in &self.titles {
                 line = replace(&line, title, TITLE);
             }
-            let words: Vec<&str> = line.split(' ').collect();
-            let mut cleaned: Vec<String> = Vec::new();
+            let words: Vec<&str> = line.split_inclusive(char::is_whitespace).collect();
+            let mut cleaned = String::new();
             for (at, word) in words.iter().enumerate() {
-                let before = at.checked_sub(1).map_or("", |at| words[at]);
-                let next = words.get(at + 1).copied().unwrap_or_default();
-                cleaned.push(clean_word(before, word, next));
+                let before = at.checked_sub(1).map_or("", |at| words[at].trim_end());
+                let next = words.get(at + 1).map_or("", |word| word.trim_end());
+                let core = word.trim_end();
+                cleaned += &clean_pieces(before, core, next);
+                cleaned += &word[core.len()..];
             }
-            self.clean(&cleaned.join(" "))
+            self.clean(&cleaned)
         });
         lines.collect::<Vec<_>>().join("\n")
     }
@@ -330,15 +493,25 @@ fn starts_with(text: &str, word: &str) -> Option<usize> {
 /// so it has to stand alone.
 fn replace(text: &str, word: &str, with: &str) -> String {
     let is_short = word.chars().count() < 5;
+    let is_open = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    replace_if(text, word, with, |before, after| {
+        !is_short || (is_open(before) && is_open(after))
+    })
+}
+
+/// Replace `word` where `fits` says so of what is before and after it.
+fn replace_if(
+    text: &str,
+    word: &str,
+    with: &str,
+    fits: impl Fn(Option<char>, Option<char>) -> bool,
+) -> String {
     let mut result = String::new();
     let mut rest = text;
     let mut before = None::<char>;
     while let Some(c) = rest.chars().next() {
-        let found = starts_with(rest, word).filter(|length| {
-            let after = rest[*length..].chars().next();
-            let is_open = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
-            !is_short || (is_open(before) && is_open(after))
-        });
+        let found =
+            starts_with(rest, word).filter(|length| fits(before, rest[*length..].chars().next()));
         let length = found.unwrap_or(c.len_utf8());
         result.push_str(if found.is_some() {
             with
@@ -504,41 +677,131 @@ fn is_code(word: &str) -> bool {
         && (letters >= 32 || (letters > 0 && digits > 0) || upper == word.len())
 }
 
-fn clean_word(before: &str, word: &str, next: &str) -> String {
+fn opens_something(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    OPENERS.iter().any(|it| lower.contains(it))
+}
+
+/// A code as the server makes them for invites and new passwords.
+fn is_invite(word: &str) -> bool {
+    let known = |b: u8| b.is_ascii_digit() || b.is_ascii_uppercase() && !b"ILOU".contains(&b);
+    word.len() == 12
+        && word.bytes().all(known)
+        && word.bytes().any(|b| b.is_ascii_digit())
+        && word.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+/// 32 random bytes, as in keys and in what a sign-in goes by.
+fn is_secret(word: &str) -> bool {
+    word.len() >= 40
+        && word.chars().all(is_handle)
+        && word.bytes().any(|b| b.is_ascii_digit())
+        && word.bytes().any(|b| b.is_ascii_uppercase())
+        && word.bytes().any(|b| b.is_ascii_lowercase())
+}
+
+/// A party's code as it is easier to read out: `ABC-234`.
+fn is_party(word: &str) -> bool {
+    let half = |half: &str| half.len() == 3 && half.bytes().all(|b| b.is_ascii_alphanumeric());
+    word.split_once('-')
+        .is_some_and(|(start, end)| half(start) && half(end))
+        && word.bytes().any(|b| b.is_ascii_digit())
+        && word.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// A word without what is around it, and that.
+fn peeled(word: &str) -> (&str, &str, &str) {
     let is_edge = |c: char| "\"'`()<>{}[],;!?".contains(c);
     let core = word.trim_matches(is_edge).trim_end_matches(['.', ':']);
-    let Some(start) = word.find(core).filter(|_| !core.is_empty()) else {
+    let start = word.find(core).unwrap_or_default();
+    (&word[..start], core, &word[start + core.len()..])
+}
+
+/// The number of an amount such as `4,500` or `4.5M`, and what is written right
+/// behind it.
+fn amount(word: &str) -> Option<(&str, &str)> {
+    let lower = word.to_ascii_lowercase();
+    let unit = ["auec", "uec"].iter().find(|unit| lower.ends_with(**unit));
+    let (number, unit) = word.split_at(word.len() - unit.map_or(0, |unit| unit.len()));
+    let digits = number.trim_end_matches(['k', 'K', 'm', 'M', 'b', 'B']);
+    let is_number = number.len() - digits.len() <= 1
+        && digits.bytes().any(|b| b.is_ascii_digit())
+        && digits
+            .chars()
+            .all(|c| c.is_ascii_digit() || ",.'+-".contains(c));
+    is_number.then_some((number, unit))
+}
+
+/// Clean a word that may have others in it, such as `host=1.2.3.4`.
+fn clean_pieces(before: &str, word: &str, next: &str) -> String {
+    const BETWEEN: [char; 7] = ['=', '&', '"', '\'', ';', '{', '}'];
+    if word.contains("://") || word.starts_with("/api/") || !word.contains(BETWEEN) {
+        return clean_word(before, word, next);
+    }
+    let mut cleaned = String::new();
+    let (mut name, mut between) = (before, String::new());
+    let mut rest = word;
+    while !rest.is_empty() {
+        let end = rest.find(BETWEEN).unwrap_or(rest.len());
+        let piece = &rest[..end];
+        if piece.chars().any(char::is_alphanumeric) {
+            let key = peeled(name).1.to_ascii_lowercase();
+            let (lead, core, tail) = peeled(piece);
+            let has_digit = core.bytes().any(|b| b.is_ascii_digit());
+            let is_given = between.contains(['=', ':'])
+                && (KEYS.iter().any(|it| key.contains(it))
+                    || has_digit && CODES.iter().any(|it| key.contains(it)));
+            // Such as the 500 that a server has answered with.
+            let is_status = core.len() < 4 && core.bytes().all(|b| b.is_ascii_digit());
+            if is_given && !is_status {
+                cleaned += &format!("{lead}{CODE}{tail}");
+            } else {
+                cleaned += &clean_word(name, piece, if end == rest.len() { next } else { "" });
+            }
+            name = piece;
+            between.clear();
+            // As in `"key":"value"`, where this is left over from the piece.
+            between.push_str(tail);
+        } else {
+            cleaned += piece;
+            between += piece;
+        }
+        let Some(c) = rest[end..].chars().next() else {
+            break;
+        };
+        cleaned.push(c);
+        between.push(c);
+        rest = &rest[end + c.len_utf8()..];
+    }
+    cleaned
+}
+
+fn clean_word(before: &str, word: &str, next: &str) -> String {
+    let (lead, core, tail) = peeled(word);
+    if core.is_empty() {
         return word.to_owned();
-    };
-    let (lead, tail) = (&word[..start], &word[start + core.len()..]);
-    let plain = before.trim_matches(is_edge).trim_end_matches(':');
-    let before = plain.to_ascii_lowercase();
+    }
+    let before = peeled(before).1.to_ascii_lowercase();
+    let next = peeled(next).1.to_ascii_lowercase();
     let digits = core.bytes().filter(u8::is_ascii_digit).count();
+    let money = amount(core).filter(|(_, unit)| {
+        digits >= 7 || !unit.is_empty() || MONEY.contains(&&*before) || next.ends_with("uec")
+    });
+    let is_named = matches!(&*before, "code" | "invite" | "key" | "token" | "party");
     let cleaned = if let Some((_, rest)) = core.split_once("://") {
         let path = rest.find('/').and_then(|at| own_path(&rest[at..]));
         path.unwrap_or_else(|| ADDRESS.into())
     } else if core.starts_with("/api/") {
         own_path(core).unwrap_or_else(|| PATH.into())
-    } else if is_address(core)
+    } else if opens_something(core)
+        || is_address(core)
         || (core.contains('@') && !core.starts_with('@') && !core.contains(".js"))
-        || core.to_ascii_lowercase().contains("/invite/")
     {
         ADDRESS.into()
-    } else if is_code(core)
-        || (matches!(&*before, "code" | "invite" | "key" | "token") && digits > 0)
-    {
+    } else if let Some((_, unit)) = money {
+        format!("{NUMBER}{unit}")
+    } else if is_code(core) || is_party(core) || (is_named && digits > 0) || before == "bearer" {
         CODE.into()
-    } else if digits > 0
-        && core
-            .chars()
-            .all(|c| c.is_ascii_digit() || ",.'+-".contains(c))
-        && (digits >= 7
-            || next
-                .to_ascii_lowercase()
-                .trim_matches(is_edge)
-                .contains("uec"))
-    {
-        NUMBER.into()
     } else {
         core.to_owned()
     };
@@ -598,7 +861,8 @@ mod tests {
         assert_eq!(words.numbers, numbers.into_iter().collect());
 
         assert!(words.names_somebody("Meet TEST_PILOT there"));
-        assert!(words.names_somebody("xBankPilotx"));
+        assert!(words.names_somebody("x_BankPilot_x"));
+        assert!(!words.names_somebody("xBankPilotx"), "another name");
         assert!(words.names_somebody("id [7654321]"));
         assert!(!words.names_somebody("x: 97654321.5"), "another number");
         assert!(!words.names_somebody("Deliver to Ruin Station"));
@@ -609,7 +873,8 @@ mod tests {
         let mut words = words("Player[Test_Pilot] PlayerId[200000000001] Player[Ice]");
         words.add_community(Community {
             names: vec!["Test Org".into()],
-            secrets: vec!["org.testing:8443".into(), "K7M2".into()],
+            hosts: vec!["org.testing:8443".into()],
+            codes: vec!["K7M2".into()],
             members: vec!["Mira Öz".into(), "Unnamed player".into(), "Bo".into()],
             titles: vec!["Mira's big one".into(), "Haul".into()],
         });
@@ -732,6 +997,128 @@ mod tests {
             "Test_Pilot here 👋\nIt is C:\\Users\\[name]\\Games, see [address]\nor [address]"
         );
         assert_eq!(words.clean_own("/home/jane is it"), "/home/[name] is it");
+    }
+
+    #[test]
+    fn links_and_codes_leave_what_the_player_writes() {
+        let words = known();
+        let code = "0123456789AB";
+        let secret = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        for (text, cleaned) in [
+            (
+                format!("See https://any.host/reset/{code} now"),
+                "See [address] now",
+            ),
+            (
+                format!("See any.host/Reset/{code}, now"),
+                "See [address] now",
+            ),
+            (
+                format!("(https://any.host:8443/invite/{code})"),
+                "[address]",
+            ),
+            (
+                format!("http://127.0.0.1:4173/signed-in?code={secret}&state={secret}"),
+                "[address]",
+            ),
+            (
+                format!("https://any.host/v1/sign-in?port=4173&state={secret}&challenge=x"),
+                "[address]",
+            ),
+            (
+                "https://any.host/v1/discord/callback?code=abc&state=d".into(),
+                "[address]",
+            ),
+            (
+                format!("the code {code} and\t{secret}."),
+                "the code [code] and\t[code].",
+            ),
+            ("party k7m2 it was".into(), "party [code] it was"),
+        ] {
+            assert_eq!(words.clean_own(&text), cleaned, "{text}");
+            let error = words.clean_error(&text);
+            assert!(!error.contains(code) && !error.contains(secret), "{error}");
+        }
+        for text in [
+            "I reset the plan and/or restarted",
+            "Contract 11111111-2222-4333-8444-555555555555 at HUR-L2",
+            "ABSOLUTELYNOTHING HAPPENS 200000000001 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert_eq!(words.clean_own(text), text);
+        }
+    }
+
+    #[test]
+    fn a_host_that_is_a_plain_word_is_only_one_where_a_host_belongs() {
+        let mut words = Words::default();
+        words.add_community(Community {
+            hosts: vec![
+                "haul:8443".into(),
+                "localhost:5150".into(),
+                "a.io".into(),
+                "[fd00::7]:8443".into(),
+            ],
+            ..Community::default()
+        });
+        for (text, cleaned) in [
+            ("Haul to Everus, a haul/run", "Haul to Everus, a haul/run"),
+            ("https://haul:8443/x", "https://[address]/x"),
+            (
+                "it is haul:8443 or https://Haul",
+                "it is [address] or https://[address]",
+            ),
+            (
+                "The community server at haul has a problem",
+                "The community server at [address] has a problem",
+            ),
+            ("localhost:5150 on localhost", "[address] on localhost"),
+            (
+                "http://[FD00::7]:8443/x or [fd00::7]",
+                "http://[address]/x or [address]",
+            ),
+            ("The server at [address]", "The server at [address]"),
+            ("a.io but not mia.ion", "[address] but not mia.ion"),
+        ] {
+            assert_eq!(words.clean_own(text), cleaned);
+        }
+    }
+
+    #[test]
+    fn more_forms_of_secrets_and_amounts_leave_an_error() {
+        let words = known();
+        for (text, cleaned) in [
+            ("remoteAddr=1.2.3.4:5 failed", "remoteAddr=[address] failed"),
+            ("host=stars.wolves.gaming:8443", "host=[address]"),
+            ("token=abc, key=\"x1 y", "token=[code], key=\"[code] y"),
+            ("{\"password\":\"hunter\"}", "{\"password\":\"[code]\"}"),
+            ("aUEC 4500 left", "aUEC [number] left"),
+            (
+                "got 4500aUEC and 4.5M aUEC",
+                "got [number]aUEC and [number] aUEC",
+            ),
+            ("4,500.50 aUEC, 12k uec", "[number] aUEC, [number] uec"),
+            ("balance 123456 now", "balance [number] now"),
+            (
+                "balance: 123456, reward=99",
+                "balance: [number], reward=[number]",
+            ),
+            ("no party ABC-234 or abc-234", "no party [code] or [code]"),
+            ("no party K7M-2QX here", "no party [code] here"),
+            (
+                "Authorization: Bearer abc failed",
+                "Authorization: Bearer [code] failed",
+            ),
+            // What helps to find a mistake stays.
+            ("code=ENOENT key: \"Enter\"", "code=ENOENT key: \"Enter\""),
+            ("x=12 y=3.5 at step=4", "x=12 y=3.5 at step=4"),
+            (
+                "Deliver 12 of 128 SCU to HUR-L2",
+                "Deliver 12 of 128 SCU to HUR-L2",
+            ),
+            ("HTTP 500 for a[0]=b", "HTTP 500 for a[0]=b"),
+        ] {
+            assert_eq!(words.clean_error(text), cleaned, "{text}");
+        }
     }
 
     #[test]

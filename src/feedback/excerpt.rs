@@ -7,7 +7,10 @@
 //!
 //! The importer has to read the same mission from these lines as from the whole
 //! log, or they would be of no use to whoever looks for the mistake.
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+};
 
 use super::{text::is_harmless, words::Words};
 use crate::game_log::{completed_objective, field, line_time, named_zone};
@@ -50,6 +53,23 @@ pub const LINES: usize = 400;
 /// All lines together, as they are written in a report.
 pub const BYTES: usize = 200_000;
 const LINE_BYTES: usize = 4_000;
+const STATES: [&str; 5] = ["INPROGRESS", "COMPLETED", "WITHDRAWN", "FAILED", "PENDING"];
+const OUTCOMES: [&str; 5] = ["Complete", "Fail", "Failed", "Abandon", "Abandoned"];
+const FLAGS: [&str; 13] = [
+    "ShowInLog",
+    "RespectInheritedVisibility",
+    "SilentUpdates",
+    "Hidden",
+    "DisplayMarkerDistance",
+    "ShowProgress",
+    "AutoAddNewPlayers",
+    "HiddenInUI",
+    "OverallPhase",
+    "IgnoredForInheritedVisibility",
+    "MarkerHidden",
+    "ParentAnd",
+    "AutoComplete",
+];
 
 struct Line {
     /// Where it was in the log.
@@ -73,42 +93,75 @@ struct Writer<'a> {
     /// What the zones of its markers are called here. The game's own numbers for
     /// them would tell on which of its servers the player was.
     zones: HashMap<String, usize>,
+    /// Whether something was left out because it named a player.
+    named: Cell<bool>,
+}
+
+/// What the game calls a contract, a mission or an objective: `8-4-4-4-12`.
+fn is_guid(text: &str) -> bool {
+    let lengths = text.split('-').map(str::len);
+    lengths.eq([8, 4, 4, 4, 12]) && text.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+}
+
+/// Such as `pickup_<guid>_0`.
+fn is_objective(text: &str) -> bool {
+    let (kind, id) = text.split_once('_').unwrap_or(("", text));
+    let id = id.split_once('_').map_or(id, |(id, number)| {
+        let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+        if is_number { id } else { "" }
+    });
+    matches!(kind, "" | "pickup" | "dropoff" | "phase") && is_guid(id)
+}
+
+fn is_state(text: &str) -> bool {
+    text.strip_prefix("MISSION_OBJECTIVE_STATE_")
+        .is_some_and(|state| STATES.contains(&state))
+}
+
+/// Three coordinates.
+fn is_position(text: &str) -> bool {
+    let mut names = ["x", "y", "z"].iter();
+    let is_coordinate = |part: &str| {
+        let (name, value) = part.split_once(':').unwrap_or_default();
+        names.next() == Some(&name.trim()) && value.trim().parse::<f64>().is_ok_and(f64::is_finite)
+    };
+    text.len() < 200 && text.split(',').map(is_coordinate).filter(|it| *it).count() == 3
 }
 
 impl Writer<'_> {
-    /// A field that is a single word. `None` if somebody is named in it, and `…`
-    /// for what isn't one.
-    fn token(&self, text: Option<String>) -> Option<String> {
+    /// A field that is a single word. `None` if it names somebody, and `…` for what
+    /// isn't one. What `is_known` recognizes can only be the game's own.
+    fn token(&self, text: Option<String>, is_known: impl Fn(&str) -> bool) -> Option<String> {
         let text = text.unwrap_or_default();
+        if text.is_empty() || (is_token(&text) && is_known(&text)) {
+            return Some(text);
+        }
         if self.words.names_somebody(&text) {
+            self.named.set(true);
             return None;
         }
-        Some(match &*text {
-            "" => text,
-            it if is_token(it) => text,
-            _ => "…".into(),
-        })
+        Some(if is_token(&text) { text } else { "…".into() })
     }
 
     fn marker(&mut self, line: &str) -> Option<String> {
         let id = self.contract;
-        let contract = self.token(field(line, "contract"))?;
-        let definition = self.token(field(line, "contractDefinitionId"))?;
-        let objective = self.token(field(line, "objectiveId"))?;
-        let maker = self.token(field(line, "generator name"))?;
-        // The importer would take this for another field.
-        let maker = if maker.contains("ontract") {
-            "…".into()
-        } else {
+        let contract = self.token(field(line, "contract"), crate::is_hauling_template)?;
+        // Nothing depends on it, so it doesn't have to cost the line.
+        let definition = field(line, "contractDefinitionId").unwrap_or_default();
+        let is_known = is_guid(&definition)
+            || is_token(&definition) && !self.words.names_somebody(&definition);
+        let definition = if is_known { definition } else { "…".into() };
+        let objective = self.token(field(line, "objectiveId"), is_objective)?;
+        let maker = field(line, "generator name").unwrap_or_default();
+        // The importer doesn't need it, and would take this for another field.
+        let is_fine = is_token(&maker) && !maker.contains("ontract");
+        let maker = if is_fine && !self.words.names_somebody(&maker) {
             maker
+        } else {
+            "…".into()
         };
-        let is_place = |c: char| c.is_ascii_digit() || "xyz:,+-.eE ".contains(c);
-        let position =
-            field(line, "position").filter(|it| it.len() < 200 && it.chars().all(is_place));
+        let position = field(line, "position").filter(|it| is_position(it));
         let position = position.unwrap_or_else(|| "…".into());
-        if self.words.names_somebody(&position) {
-            return None;
-        }
         let next = self.zones.len() + 1;
         let zone = field(line, "zoneHostId").map(|zone| *self.zones.entry(zone).or_insert(next));
         let zone = zone.map_or(String::new(), |zone| format!("zoneHostId [{zone}], "));
@@ -131,11 +184,16 @@ impl Writer<'_> {
             .next()?
             .trim_end_matches([':', ' ']);
         let is_plain = text.len() < LINE_BYTES && text.chars().all(is_harmless);
-        (is_plain && !self.words.names_somebody(text)).then(|| text.to_owned())
+        if !is_plain {
+            return None;
+        }
+        let (text, is_named) = self.words.without_players(text);
+        self.named.set(self.named.get() || is_named);
+        Some(text)
     }
 
     fn objective_of_news(&self, line: &str) -> Option<String> {
-        self.token(field(line, "ObjectiveId"))
+        self.token(field(line, "ObjectiveId"), is_objective)
     }
 
     fn notification(&self, line: &str) -> Option<String> {
@@ -156,16 +214,17 @@ impl Writer<'_> {
             rest.split_whitespace().next().map(str::to_owned)
         };
         let id = self.contract;
-        let objective = self.token(value(" objective_id "))?;
-        let state = self.token(value(" state "))?;
+        let objective = self.token(value(" objective_id "), is_objective)?;
+        let state = self.token(value(" state "), is_state)?;
         let flags = value(" flags=").unwrap_or_default();
-        let known = |b: u8| b.is_ascii_alphabetic() || b == b'|';
-        let flags = if flags.is_empty() || !flags.bytes().all(known) || flags.len() > 500 {
+        let flags: Vec<_> = flags
+            .split('|')
+            .filter(|flag| FLAGS.contains(flag))
+            .collect();
+        let flags = if flags.is_empty() {
             String::new()
-        } else if self.words.names_somebody(&flags) {
-            return None;
         } else {
-            format!(" - flags={flags}")
+            format!(" - flags={}|", flags.join("|"))
         };
         Some(format!(
             "<{kind}> Received {kind} push message for: mission_id {id} - objective_id {objective} - state {state}{flags}"
@@ -174,7 +233,7 @@ impl Writer<'_> {
 
     fn ending(&self, line: &str) -> Option<String> {
         let id = self.contract;
-        let outcome = self.token(field(line, "CompletionType"))?;
+        let outcome = self.token(field(line, "CompletionType"), |it| OUTCOMES.contains(&it))?;
         let reason = field(line, "Reason").unwrap_or_default();
         let reason = REASONS.iter().find(|it| **it == reason).unwrap_or(&"…");
         Some(format!(
@@ -235,18 +294,27 @@ fn is_stop(objective: &str) -> bool {
     objective.starts_with("pickup_") || objective.starts_with("dropoff_")
 }
 
+/// What a report has of the log.
+#[derive(Default)]
+pub struct Excerpt {
+    pub lines: Vec<String>,
+    /// There were more than a report can have.
+    pub is_cut: bool,
+    /// Something was left out because it named a player.
+    pub is_named: bool,
+}
+
 /// The lines about `contract` in `log`, without anything about a player.
-///
-/// Also whether there were more than a report can have.
-pub fn excerpt(log: &str, contract: &str, words: &Words) -> (Vec<String>, bool) {
-    if !is_token(contract) || words.names_somebody(contract) {
-        return (Vec::new(), false);
+pub fn excerpt(log: &str, contract: &str, words: &Words) -> Excerpt {
+    if !is_guid(contract) && (!is_token(contract) || words.names_somebody(contract)) {
+        return Excerpt::default();
     }
     let mut writer = Writer {
         contract,
         words,
         is_hauling: is_about_hauling(log, contract),
         zones: HashMap::new(),
+        named: Cell::new(false),
     };
     let mut lines: Vec<Line> = Vec::new();
     let mut stops = HashSet::new();
@@ -333,15 +401,32 @@ pub fn excerpt(log: &str, contract: &str, words: &Words) -> (Vec<String>, bool) 
         lines[kept].needed = true;
     }
     lines.extend(zone_names(log, &writer));
-    within_limits(lines)
+    let (lines, is_cut) = within_limits(lines);
+    Excerpt {
+        lines,
+        is_cut,
+        is_named: writer.named.get(),
+    }
+}
+
+/// Such as `pyro3`, `P3_L1` or `jumppoint_pyro_stanton`.
+fn is_orbit(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let is_system = |name: &str| matches!(name, "pyro" | "stanton" | "nyx");
+    let body = lower.trim_end_matches(|c: char| c.is_ascii_digit());
+    let jump = lower.strip_prefix("jumppoint_");
+    is_system(body)
+        || matches!(lower.as_bytes(), [b'p', planet, b'_', b'l', point]
+            if planet.is_ascii_digit() && point.is_ascii_digit())
+        || jump
+            .and_then(|it| it.split_once('_'))
+            .is_some_and(|(from, to)| is_system(from) && is_system(to))
 }
 
 /// Whether this is what the game calls a place.
 fn is_place(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let is_lagrange = matches!(lower.as_bytes(), [b'p', planet, b'_', b'l', point]
-        if planet.is_ascii_digit() && point.is_ascii_digit());
-    is_token(name) && (is_lagrange || PLACES.iter().any(|it| lower.starts_with(it)))
+    is_token(name) && (is_orbit(name) || PLACES.iter().any(|it| lower.starts_with(it)))
 }
 
 /// The game mentions the names of zones anywhere, among names of other things.
@@ -357,9 +442,15 @@ fn zone_names(log: &str, writer: &Writer) -> Vec<Line> {
             named.insert(*zone, (at, line, name));
         }
     }
-    let known = named
-        .into_iter()
-        .filter(|(_, (_, _, name))| is_place(name) && !writer.words.names_somebody(name));
+    let known = named.into_iter().filter(|(_, (_, _, name))| {
+        if !is_place(name) {
+            return false;
+        }
+        // The names of systems and what orbits there are known for certain.
+        let is_named = !is_orbit(name) && writer.words.names_somebody(name);
+        writer.named.set(writer.named.get() || is_named);
+        !is_named
+    });
     let lines = known.map(|(zone, (at, line, name))| Line {
         at,
         text: dated(line, &format!("zone host id = {zone} name = {name}")),
@@ -402,7 +493,7 @@ mod tests {
 
     fn marker(id: &str, objective: &str, zone: u64, x: f64) -> String {
         format!(
-            "{} [Notice] {MARKER} Creating objective marker: missionId [{id}], generator name [Some_Hauling], contract [HaulCargo_AToB_Pyro], contractDefinitionId[d-{id}], objectiveId [{objective}], markerEntityId [700000000123], zoneHostId [{zone}], position [x: {x}, y: 2.500000, z: -3.000000] [Team_MissionFeatures][Missions]",
+            "{} [Notice] {MARKER} Creating objective marker: missionId [{id}], generator name [Some_Hauling], contract [HaulCargo_AToB_Pyro], contractDefinitionId[{id}], objectiveId [{objective}], markerEntityId [700000000123], zoneHostId [{zone}], position [x: {x}, y: 2.500000, z: -3.000000] [Team_MissionFeatures][Missions]",
             time(1)
         )
     }
@@ -510,7 +601,7 @@ mod tests {
 
     fn of(lines: &[String]) -> Vec<String> {
         let log = lines.join("\n");
-        excerpt(&log, ID, &words(&log)).0
+        excerpt(&log, ID, &words(&log)).lines
     }
 
     #[test]
@@ -518,7 +609,7 @@ mod tests {
         let lines = of(&log());
         let expected = [
             r#"<2026-01-02T03:00:02.678Z> [Notice] <SHUDEvent_OnNotification> Added notification "Contract Accepted: Junior | <EM3>DIRECT</EM3> Small Haul | A > B: " to queue. MissionId: [11111111-2222-4333-8444-555555555555], ObjectiveId: []"#,
-            "<2026-01-02T03:00:01.678Z> [Notice] <CLocalMissionPhaseMarker::CreateMarker> Creating objective marker: missionId [11111111-2222-4333-8444-555555555555], generator name [Some_Hauling], contract [HaulCargo_AToB_Pyro], contractDefinitionId[d-11111111-2222-4333-8444-555555555555], objectiveId [pickup_11111111-2222-4333-8444-555555555555_0], zoneHostId [1], position [x: 1.25, y: 2.500000, z: -3.000000]",
+            "<2026-01-02T03:00:01.678Z> [Notice] <CLocalMissionPhaseMarker::CreateMarker> Creating objective marker: missionId [11111111-2222-4333-8444-555555555555], generator name [Some_Hauling], contract [HaulCargo_AToB_Pyro], contractDefinitionId[11111111-2222-4333-8444-555555555555], objectiveId [pickup_11111111-2222-4333-8444-555555555555_0], zoneHostId [1], position [x: 1.25, y: 2.500000, z: -3.000000]",
         ];
         assert_eq!(lines[..2], expected);
         assert_eq!(lines.len(), 11, "{lines:#?}");
@@ -592,11 +683,17 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_names_a_known_player_is_left_out() {
+    fn a_known_player_is_in_no_line() {
         let mut lines = log();
         let before = of(&lines).len();
+        // What the game writes stays without the name.
         lines.push(news(ID, "New Objective: Meet TEST_PILOT at B", ""));
         lines.push(news(ID, "New Objective: Call 7654321 about cargo", ""));
+        let kept = of(&lines);
+        assert_eq!(kept.len(), before + 2);
+        let kept = kept.join("\n");
+        assert!(kept.contains("Meet [name] at B") && kept.contains("Call [number] about"));
+        // An ID that names somebody is no use.
         lines.push(marker(ID, "pickup_Test_Pilot", 1, 1.0));
         lines.push(update(
             "ObjectiveUpserted",
@@ -604,7 +701,64 @@ mod tests {
             "pickup_200000000002",
             "COMPLETED",
         ));
-        assert_eq!(of(&lines).len(), before);
+        assert_eq!(of(&lines).join("\n"), kept);
+        let log = lines.join("\n");
+        assert!(excerpt(&log, ID, &words(&log)).is_named);
+    }
+
+    /// Players can have names that the game's own words have in them.
+    #[test]
+    fn a_player_called_like_a_word_of_the_game_costs_no_lines() {
+        let whole = log();
+        let expected = of(&whole);
+        for name in [
+            "Red",
+            "Haul",
+            "Cargo",
+            "Drop",
+            "Hauling",
+            "Pickup",
+            "Dropoff",
+            "Stanton",
+            "Pyro",
+            "Small",
+            "Deliver",
+            "Direct",
+            "Complete",
+            "HaulCargo",
+            "Mission",
+            "AToB",
+            "Tin",
+            "Junior",
+            "ShowProgress",
+            "INPROGRESS",
+            "pyro",
+            "jumppoint",
+            "2222",
+        ] {
+            let mut lines = whole.clone();
+            lines.push(format!("{} Player[{name}] PlayerId[2222]", time(8)));
+            assert_eq!(of(&lines), expected, "{name}");
+        }
+        // But one that is a name for certain is found.
+        for name in ["Red_Haul", "Zed", "Ann-Lee"] {
+            let mut lines = whole.clone();
+            lines.push(format!("{} Player[{name}]", time(8)));
+            for (text, kept) in [
+                (format!("New Objective: Haul for {name}'s crew"), 1),
+                (format!("Contract Accepted: {name} | Haul"), 1),
+                (format!("Contract Accepted: Haul_{name}_1"), 1),
+            ] {
+                lines.push(news(ID, &text, ""));
+                let short = of(&lines);
+                assert_eq!(short.len(), expected.len() + kept);
+                assert!(!short.join("\n").contains(name), "{text}");
+                lines.pop();
+            }
+            lines.push(marker(ID, &format!("pickup_{name}_1"), 1, 1.0));
+            lines.push(marker(ID, "x", 1, 1.0).replace("Some_Hauling", &format!("{name}_X")));
+            assert!(!of(&lines).join("\n").contains(name));
+        }
     }
 
     #[test]
@@ -712,12 +866,12 @@ mod tests {
         }
         assert!(
             excerpt(&log().join("\n"), "", &Words::default())
-                .0
+                .lines
                 .is_empty()
         );
         assert!(
             excerpt(&log().join("\n"), "a b", &Words::default())
-                .0
+                .lines
                 .is_empty()
         );
     }
@@ -729,11 +883,44 @@ mod tests {
         let Some(folder) = std::env::var_os("STAR_MAP_TEST_LOGS") else {
             return;
         };
+        let catalog = crate::Catalog::load().unwrap();
+        // These have names that the game's own words have in them too.
+        let invented = [
+            "Red",
+            "Haul",
+            "Cargo",
+            "Drop",
+            "Hauling",
+            "Pickup",
+            "Dropoff",
+            "Deliver",
+            "Small",
+            "Stanton",
+            "Pyro",
+            "Station",
+            "Direct",
+            "Covalex",
+            "RedWind",
+            "Mission",
+            "Complete",
+            "Harbor",
+            "Beach",
+            "Rank",
+            "Hidden",
+            "AToB",
+            "HaulCargo",
+            "Solar",
+            "Notice",
+        ];
+        let invented = invented.map(|name| format!("Player[{name}]")).join("\n");
         let (mut logs, mut contracts, mut hauls) = (0, 0, 0);
         for file in std::fs::read_dir(folder).unwrap() {
             let log = std::fs::read(file.unwrap().path()).unwrap();
             let log = String::from_utf8_lossy(&log);
-            let words = words(&log);
+            let mut words = self::words(&log);
+            words.add_places(catalog.locations.iter().map(|place| &*place.name));
+            let mut both = self::words(&format!("{log}\n{invented}"));
+            both.add_places(catalog.locations.iter().map(|place| &*place.name));
             logs += 1;
             for id in parse_lines_with(log.lines(), true)
                 .into_iter()
@@ -743,19 +930,26 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>()
             {
                 contracts += 1;
-                hauls += u32::from(is_about_hauling(&log, &id));
-                let (lines, is_cut) = excerpt(&log, &id, &words);
-                assert!(!is_cut);
-                let short = lines.join("\n");
+                let is_haul = is_about_hauling(&log, &id);
+                hauls += u32::from(is_haul);
+                let report = excerpt(&log, &id, &words);
+                assert!(!report.is_cut);
+                assert!(!report.is_named, "contract {contracts} in log {logs}");
+                let short = report.lines.join("\n");
                 assert!(!words.names_somebody(&short), "log {logs}");
+                let others = excerpt(&log, &id, &both);
+                assert_eq!(others.lines.len(), report.lines.len());
+                assert!(!others.is_named, "contract {contracts} in log {logs}");
+                let others = others.lines.join("\n");
                 for ended in [false, true] {
                     let of = |log: &str| {
                         let missions = parse_lines_with(log.lines(), ended);
                         missions.into_iter().find(|mission| mission.id == id)
                     };
                     // Of others, only what kind of news there was is told.
-                    let is_same = of(&log) == of(&short) || !is_about_hauling(&log, &id);
-                    assert!(is_same, "contract {contracts} in log {logs}");
+                    let whole = of(&log);
+                    let is_same = whole == of(&short) && whole == of(&others);
+                    assert!(is_same || !is_haul, "contract {contracts} in log {logs}");
                 }
                 if let Some(out) = std::env::var_os("STAR_MAP_TEST_OUT") {
                     let name = format!("{logs}-{contracts}.txt");

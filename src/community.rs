@@ -12,6 +12,7 @@ pub mod reports;
 mod share;
 
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -149,6 +150,20 @@ impl Address {
     }
 }
 
+/// The host of what the player gives for a link, with a port that isn't the usual
+/// one, also if it can't be used for another reason.
+fn host_in(link: &str) -> Option<String> {
+    if let Ok((address, _)) = Address::parse(link) {
+        return Some(address.host().to_owned());
+    }
+    let rest = link.split_once("://").map_or(link, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#', '\\']).next()?;
+    let host = host.rsplit('@').next()?.trim().to_lowercase();
+    let known = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | ':');
+    let is_host = host.contains('.') && host.len() <= 260 && host.chars().all(known);
+    is_host.then_some(host)
+}
+
 fn is_invite(code: &str) -> bool {
     code.len() == 12 && code.bytes().all(|b| b.is_ascii_alphanumeric())
 }
@@ -272,6 +287,39 @@ struct Inner {
     share: share::Share,
     hauls: hauls::Hauls,
     reports: reports::Reports,
+    tried: Mutex<Tried>,
+}
+
+/// Every server that the player has tried since the start, as an error can still
+/// say something about one when that is long over.
+#[derive(Default)]
+struct Tried {
+    hosts: VecDeque<String>,
+    names: VecDeque<String>,
+}
+
+impl Tried {
+    /// More than anybody tries. Only the latest are remembered.
+    const MOST: usize = 100;
+
+    fn add(list: &mut VecDeque<String>, text: String) {
+        list.retain(|it| *it != text);
+        if list.len() >= Self::MOST {
+            list.pop_front();
+        }
+        list.push_back(text);
+    }
+
+    fn add_link(&mut self, link: &str) {
+        if let Some(host) = host_in(link) {
+            Self::add(&mut self.hosts, host);
+        }
+    }
+
+    fn add_server(&mut self, server: &Server) {
+        Self::add(&mut self.hosts, server.address.host().to_owned());
+        Self::add(&mut self.names, server.name.clone());
+    }
 }
 
 #[derive(Serialize)]
@@ -369,6 +417,15 @@ fn unexpected(address: &Address) -> Trouble {
         "{} doesn't answer like a community server. Check the address.",
         address.host()
     ))
+}
+
+/// Said by a proxy in front of the server, in its own way.
+fn too_large() -> Trouble {
+    Trouble::Refused {
+        code: "too_large".into(),
+        message: "This is too big for the way to the community's server.".into(),
+        wait: None,
+    }
 }
 
 /// Text from the server, without anything that could garble the page.
@@ -533,6 +590,10 @@ impl Community {
             });
         }
         let share = share::Share::new(settings.as_deref());
+        let mut tried = Tried::default();
+        if let Some(server) = &state.server {
+            tried.add_server(server);
+        }
         Self(Arc::new(Inner {
             port,
             settings,
@@ -546,6 +607,7 @@ impl Community {
             share,
             hauls: hauls::Hauls::default(),
             reports: reports::Reports::default(),
+            tried: Mutex::new(tried),
         }))
     }
 
@@ -628,6 +690,10 @@ impl Community {
         self.0.wake.notify_one();
         self.0.live.wake();
         self.0.hauls.wake();
+    }
+
+    fn tried(&self) -> MutexGuard<'_, Tried> {
+        self.0.tried.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -755,7 +821,11 @@ impl Community {
             let answer = if answer.is_empty() && status.is_success() {
                 Value::Null
             } else {
-                serde_json::from_slice(&answer).map_err(|_| unexpected(address))?
+                let answer = serde_json::from_slice(&answer);
+                if answer.is_err() && status != StatusCode::PAYLOAD_TOO_LARGE {
+                    return Err(unexpected(address));
+                }
+                answer.unwrap_or_default()
             };
             // Whatever it says, the key must not reach the page.
             if key.is_some_and(|key| answer.to_string().contains(&*key.token)) {
@@ -764,7 +834,13 @@ impl Community {
             if status.is_success() {
                 Ok(answer)
             } else {
-                Err(refusal(status, &answer, wait).unwrap_or_else(|| unexpected(address)))
+                Err(refusal(status, &answer, wait).unwrap_or_else(|| {
+                    if status == StatusCode::PAYLOAD_TOO_LARGE {
+                        too_large()
+                    } else {
+                        unexpected(address)
+                    }
+                }))
             }
         };
         timeout(patience, asking)
@@ -1008,6 +1084,9 @@ impl Community {
     /// return the page to open in the browser.
     async fn sign_in(&self, link: Option<&str>) -> Result<String, String> {
         let link = link.map(str::trim).filter(|link| !link.is_empty());
+        if let Some(link) = link {
+            self.tried().add_link(link);
+        }
         let given = link.map(Address::parse).transpose()?;
         let (address, invite, turn) = {
             let mut state = self.state();
@@ -1056,6 +1135,7 @@ impl Community {
         if state.turn != turn {
             return Err(STOPPED.into());
         }
+        self.tried().add_server(&server);
         state.server = Some(server.clone());
         state.returned = None;
         state.attempt = Some(Attempt {
@@ -1114,6 +1194,7 @@ impl Community {
         let (address, invite) = if is_invite(link) {
             (None, Some(link.to_owned()))
         } else {
+            self.tried().add_link(link);
             let (address, invite) = Address::parse(link)?;
             (Some(address), invite)
         };

@@ -529,3 +529,86 @@ async fn a_report_always_fits_and_says_what_was_left_out() {
         excerpt::LINES
     );
 }
+
+#[tokio::test]
+async fn a_paired_device_gets_the_log_only_of_what_it_is_shown() {
+    let open = |id: &str, template: &str| {
+        log()
+            .replace(CONTRACT, id)
+            .replace("HaulCargo_AToB", template)
+    };
+    let ended = |id: &str| {
+        format!(
+            "<2026-01-02T03:05:05.678Z> [Notice] <EndMission> Ending mission for player. MissionId[{id}] Player[X_1] PlayerId[200000000001] CompletionType[Complete] Reason[Mission Ended]"
+        )
+    };
+    let id = |last: u8| format!("11111111-2222-4333-8444-55555555555{last}");
+    let (hauling, bounty, over, planned) = (id(1), id(2), id(3), id(4));
+    let text = [
+        open(&hauling, "HaulCargo_AToB"),
+        open(&bounty, "HeadHunters_Bounty"),
+        open(&over, "HaulCargo_AToB"),
+        ended(&over),
+        open(&planned, "HaulCargo_AToB"),
+        ended(&planned),
+    ]
+    .join("\n");
+    let rig = Rig::reading(move || {
+        Some(Recent {
+            start: String::new(),
+            text: text.clone(),
+        })
+    });
+    let mission = |contract: &str| json!({"id": "m1", "title": "x", "pickups": [], "deliveries": [], "log": {"id": contract}});
+    let ask = async |router: &Router, method: &str, path: &str, body: &Value| {
+        let request = HttpRequest::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()));
+        read(router.clone().oneshot(request.unwrap()).await.unwrap()).await
+    };
+    let path = "/api/shared-plan";
+    let (_, before) = ask(&rig.desktop, "GET", path, &Value::Null).await;
+    let plan = json!({"base": before["revision"], "plan": {"missions": [mission(&planned)]}});
+    let (status, _) = ask(&rig.desktop, "PUT", path, &plan).await;
+    assert_eq!(status, StatusCode::OK);
+    for (contract, is_shown) in [
+        (&hauling, true),
+        (&planned, true),
+        (&bounty, false),
+        (&over, false),
+    ] {
+        // Asked for as it is, and through a plan that the device made up.
+        let made_up = json!({"missions": [mission(contract)]});
+        for (mission, plan) in [(&**contract, Value::Null), ("m1", made_up)] {
+            let body = json!({"kind": "mission", "what": "x", "mission": mission, "plan": plan,
+                "with": {"log": true}});
+            for (router, gets_it) in [(&rig.desktop, true), (&rig.phone, is_shown)] {
+                let (_, draft) = ask(router, "POST", DRAFT, &body).await;
+                let log = &draft["report"]["log"];
+                assert_eq!(log.is_object(), gets_it, "{contract} {mission}");
+                let read = draft["report"]["fingerprint"] == "mission/aaaa-1/delivery-1-unknown";
+                assert_eq!(read, gets_it, "{contract} {mission}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_report_says_so_if_the_log_named_players() {
+    let named = log().replace("Small Haul", "Haul for Zed_Zulu") + "\nPlayer[Zed_Zulu]";
+    let rig = Rig::reading(move || {
+        Some(Recent {
+            start: String::new(),
+            text: named.clone(),
+        })
+    });
+    let body = json!({"kind": "mission", "what": "x", "mission": CONTRACT, "with": {"log": true}});
+    let (_, answer) = rig.post(DRAFT, &body).await;
+    assert!(!answer.to_string().contains("Zed"));
+    let left_out = answer["left_out"].as_array().unwrap();
+    assert_eq!(left_out.len(), 1);
+    assert!(left_out[0].as_str().unwrap().contains("names"));
+}

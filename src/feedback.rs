@@ -39,7 +39,7 @@ use crate::{
         reports::{Offer, Refusal},
     },
     game_log::{self, Recent},
-    map_logged_mission,
+    is_hauling_template, map_logged_mission,
     shared_plan::{Plan, SharedPlan},
     update::REPOSITORY,
 };
@@ -396,6 +396,19 @@ const SYSTEM: &str = if cfg!(windows) {
 };
 
 impl Shared {
+    /// Whether a paired device is shown this contract anyway, as a mission of the
+    /// plan on this computer or as a haul to import. What the device itself says
+    /// about its plan proves nothing.
+    fn is_shown(&self, recent: &Recent, id: &str) -> bool {
+        let plan = self.plan.plan().unwrap_or_default();
+        let is_open = || {
+            let open = game_log::parse_lines_with(recent.text.lines(), false);
+            let mut open = open.iter();
+            open.any(|it| it.id == id && is_hauling_template(&it.template))
+        };
+        plan::has_contract(&plan, id) || is_open()
+    }
+
     /// Put a report together. Blocks while the game's log is read.
     fn make(
         &self,
@@ -410,6 +423,7 @@ impl Shared {
         let recent = (self.log)().unwrap_or_default();
         words.read(&recent.start);
         words.read(&recent.text);
+        words.add_places(self.catalog.locations.iter().map(|place| &*place.name));
 
         // A page that couldn't load its map has no plan to send along.
         let plan = request.plan.clone().or_else(|| self.plan.plan());
@@ -423,12 +437,14 @@ impl Shared {
             Some((mission, _)) => contract_of(mission),
             None => asked,
         };
+        let contract = contract.filter(|id| side == Side::Computer || self.is_shown(&recent, id));
         let logged = contract.and_then(|id| game_log::read_contract(&recent.text, id));
         let haul = logged.map(|logged| map_logged_mission(&self.catalog, logged));
         let excerpt = contract
             .filter(|_| request.with.log)
             .map(|id| excerpt::excerpt(&recent.text, id, &words));
-        let (lines, is_log_cut) = excerpt.unwrap_or_default();
+        let excerpt = excerpt.unwrap_or_default();
+        let lines = excerpt.lines;
         let log = (!lines.is_empty()).then(|| Excerpt {
             contract: contract.unwrap_or_default().to_owned(),
             lines,
@@ -483,8 +499,12 @@ impl Shared {
                 "The plan is very long, so a part of it is left out.",
             ),
             (
-                is_log_cut,
+                excerpt.is_cut,
                 "The game's log has very much about this contract, so a part of it is left out.",
+            ),
+            (
+                excerpt.is_named,
+                "Some lines of the game's log had names of players in them, which are left out.",
             ),
         ];
         let left_out = left_out.into_iter().filter(|(is_so, _)| *is_so);

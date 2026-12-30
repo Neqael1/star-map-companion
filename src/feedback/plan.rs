@@ -148,6 +148,12 @@ impl<'a> Cleaner<'a> {
         place.map(str::to_owned)
     }
 
+    /// Text that the game has written, not a player.
+    fn game_text(&self, value: &Value, limit: usize) -> Option<String> {
+        let text = self.words.clean_game(&short(value.as_str()?, 2 * limit));
+        Some(short(&text, limit))
+    }
+
     fn text(&self, value: &Value, limit: usize) -> Option<String> {
         let text = self.words.clean(&short(value.as_str()?, 2 * limit));
         Some(short(&text, limit))
@@ -155,7 +161,7 @@ impl<'a> Cleaner<'a> {
 
     fn commodity(&mut self, value: &Value, is_theirs: bool) -> Value {
         let Some(name) = value.as_str().filter(|_| is_theirs) else {
-            return json!(self.text(value, NAME));
+            return json!(self.game_text(value, NAME));
         };
         let next = self.cargo.len() + 1;
         let stand_in = self.cargo.entry(name.trim().to_lowercase());
@@ -207,7 +213,7 @@ impl<'a> Cleaner<'a> {
             "minimumPickups",
             "minimumDeliveries",
         ]);
-        if let Some(objective) = self.text(&log["objective"], OBJECTIVE) {
+        if let Some(objective) = self.game_text(&log["objective"], OBJECTIVE) {
             fields.put("objective", objective);
         }
         fields.id("ended");
@@ -303,7 +309,7 @@ impl<'a> Cleaner<'a> {
             known.numbers(&["completed", "total"]);
             known.id("definition");
             for (name, limit) in [("title", TITLE), ("objective", OBJECTIVE)] {
-                if let Some(text) = self.text(&telemetry[name], limit) {
+                if let Some(text) = self.game_text(&telemetry[name], limit) {
                     known.put(name, text);
                 }
             }
@@ -380,7 +386,7 @@ impl<'a> Cleaner<'a> {
                 own.contains(mission)
                     && lot.len() <= 300
                     && lot.chars().all(is_harmless)
-                    && self.words.clean(lot) == **lot
+                    && self.words.clean_game(lot) == **lot
             });
             let lots = lots.map(|(lot, bays)| {
                 let bays = list(bays, ENTRIES).map(|bay| {
@@ -461,6 +467,15 @@ pub fn find<'a>(plan: &'a Plan, id: &str) -> Option<(&'a Value, bool)> {
     let whole = || plan.get("splits").and_then(|splits| splits.get(id));
     let mission = mission.or_else(whole).filter(|it| it.is_object())?;
     Some((mission, Theirs::of(plan).has(mission)))
+}
+
+/// Whether one of the missions of a plan is made from this contract.
+pub fn has_contract(plan: &Plan, id: &str) -> bool {
+    let missions = plan.get("missions").and_then(Value::as_array);
+    let splits = plan.get("splits").and_then(Value::as_object);
+    let splits = splits.into_iter().flatten().map(|(_, mission)| mission);
+    let mut missions = missions.into_iter().flatten().chain(splits);
+    missions.any(|mission| contract_of(mission) == Some(id))
 }
 
 /// The game's ID of the contract that a mission is made from.

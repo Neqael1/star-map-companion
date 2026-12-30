@@ -456,3 +456,145 @@ async fn a_paired_device_learns_nothing_about_the_community() {
     }
     assert_eq!(ask(&phone, "POST", SEND, body).await.0, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn an_address_stays_out_of_reports_from_when_it_is_first_tried() {
+    let app = App::new("reports-tried");
+    let try_it = async |link: &str| {
+        let body = json!({"link": link});
+        app.refused("POST", "/api/community/sign-in", body).await
+    };
+    // None of them is a community, and one isn't even a link that works.
+    let (error, ..) = tokio::join!(
+        try_it("https://stars.wolves.test/invite/ABCDEFGHJKMN"),
+        try_it("wolves.family:8443"),
+        try_it("https://den.wolfpack.gaming"),
+        try_it("http://pack.wolves.party/"),
+    );
+    let mut request = wish();
+    request["what"] = json!(
+        "I tried stars.wolves.test, HTTPS://Wolves.Family:8443/x, wolves.family, den.wolfpack.gaming and pack.wolves.party"
+    );
+    request["errors"] = json!([{"at": 1, "text": error},
+        {"at": 2, "text": "The community server at wolves.family:8443 has a problem"}]);
+    request["plan"] = json!({"missions": [{"id": "m1", "title": "For wolves.family",
+        "pickups": [], "deliveries": []}]});
+    request["with"] = json!({"errors": true, "plan": true});
+    let check = async || {
+        let draft = app.act("POST", DRAFT, request.clone()).await;
+        let id = draft["report"]["id"].as_str().unwrap();
+        let path = format!("/api/feedback/{id}/public");
+        let public = app.act("GET", &path, Value::Null).await;
+        for text in [draft.to_string(), public.to_string()] {
+            let text = text.to_lowercase();
+            for word in ["wolves", "wolfpack", "8443"] {
+                assert!(!text.contains(word), "{word} in {text}");
+            }
+        }
+    };
+    check().await;
+    app.act("DELETE", "/api/community", Value::Null).await;
+    check().await;
+    // Another community changes nothing about that.
+    let fake = Fake::start().await;
+    app.sign_in(&fake).await;
+    check().await;
+}
+
+#[tokio::test]
+async fn a_picture_that_is_too_big_for_a_proxy_says_so() {
+    let (fake, app) = signed_in("reports-proxy").await;
+    let draft = app.draft().await;
+    let page = || {
+        let page = "<html><h1>413 Request Entity Too Large</h1><hr>nginx</html>";
+        (StatusCode::PAYLOAD_TOO_LARGE, page).into_response()
+    };
+    fake.script().reports.refusals = vec![page(), page()];
+    let picture = json!({"type": "image/jpeg", "data": PICTURE});
+    let body = json!({"id": draft["report"]["id"], "screenshot": picture});
+    let (status, answer) = app.send("POST", SEND, body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(answer["code"], "too_large");
+    let text = answer["error"].as_str().unwrap();
+    assert!(text.contains("without the picture"), "{text}");
+    let (_, answer) = app.try_send(&draft).await;
+    assert_eq!(answer["code"], "too_large");
+    let text = answer["error"].as_str().unwrap();
+    assert!(!text.contains("picture"), "there is none: {text}");
+    assert_eq!(app.status().await["state"], "signed_in");
+    assert_eq!(app.try_send(&draft).await.1, json!({"sent": true}));
+}
+
+/// Answers a report as nginx does with its usual limit: as soon as it knows how
+/// long the request is, while the rest is still on its way.
+async fn behind_a_proxy(fake: &Fake) -> Fake {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional, sink};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let server = fake.address.trim_start_matches("http://").to_owned();
+    tokio::spawn(async move {
+        while let Ok((mut app, _)) = listener.accept().await {
+            let server = server.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.windows(4).any(|it| it == b"\r\n\r\n") {
+                    head.push(app.read_u8().await?);
+                }
+                if head.starts_with(b"POST /v1/feedback") {
+                    let page = "<html><h1>413 Request Entity Too Large</h1></html>";
+                    let length = page.len();
+                    let answer = format!(
+                        "HTTP/1.1 413 Request Entity Too Large\r\nContent-Type: text/html\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{page}"
+                    );
+                    app.write_all(answer.as_bytes()).await?;
+                    app.shutdown().await?;
+                    return copy(&mut app, &mut sink()).await.map(drop);
+                }
+                let mut server = tokio::net::TcpStream::connect(server).await?;
+                server.write_all(&head).await?;
+                copy_bidirectional(&mut app, &mut server).await.map(drop)
+            });
+        }
+    });
+    Fake {
+        address,
+        script: fake.script.clone(),
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_may_refuse_a_picture_before_it_has_arrived() {
+    let fake = Fake::start().await;
+    fake.script().reports.takes = Some(true);
+    let front = behind_a_proxy(&fake).await;
+    let app = App::new("reports-front");
+    app.sign_in(&front).await;
+    let draft = app.draft().await;
+    let data = format!("/9j/{}", "A".repeat(1_200_000));
+    let picture = json!({"type": "image/jpeg", "data": data});
+    let body = json!({"id": draft["report"]["id"], "screenshot": picture});
+    let (_, answer) = app.send("POST", SEND, body).await;
+    assert_eq!(answer["code"], "too_large", "{answer}");
+    let text = answer["error"].as_str().unwrap();
+    assert!(text.contains("without the picture"), "{text}");
+}
+
+#[tokio::test]
+async fn a_community_that_was_left_is_named_in_no_report() {
+    let (_fake, app) = signed_in("reports-left").await;
+    let name = app.status().await["server"]["name"].clone();
+    let name = name.as_str().unwrap();
+    app.act(
+        "POST",
+        "/api/community/sign-out",
+        json!({"everywhere": false}),
+    )
+    .await;
+    app.act("DELETE", "/api/community", Value::Null).await;
+    let mut request = wish();
+    request["with"] = json!({"errors": true});
+    request["errors"] = json!([{"at": 1, "text": format!("Signed out of {name}")}]);
+    let draft = app.act("POST", DRAFT, request).await;
+    let text = &draft["report"]["errors"][0]["text"];
+    assert_eq!(text, "Signed out of [community]");
+}

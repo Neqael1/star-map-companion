@@ -1,0 +1,489 @@
+//! The live connection to the community server: who is online, and the player's
+//! party. While somebody is signed in, one task holds a stream open that the
+//! server writes every change to. The page only ever reads what came last, so
+//! neither it nor signing out has to wait for the stream.
+//!
+//! Nothing about the game is sent. That the companion is connected at all is
+//! what tells the others that the player is online.
+use std::{
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use axum::{
+    Extension, Json, Router,
+    extract::Path,
+    http::{Method, StatusCode},
+    routing::{delete, get, post, put},
+};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::{
+    sync::{Notify, watch},
+    time::{Instant, sleep, timeout},
+};
+
+use super::{
+    ANSWER_LIMIT, Community, Key, NAME_LIMIT, RECHECK, REFRESH_EVERY, Trouble, asked_to_wait,
+    finish, is_id, known, plain, refusal, refused, request, unexpected,
+};
+use crate::{ApiError, https};
+
+/// While there is no connection: at least this long until the next try. The
+/// longest wait doubles each time, and how long it really is comes down to
+/// chance, or all players would be back in the same moment after a restart.
+pub const FIRST_WAIT: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1_000 });
+pub const LONGEST_WAIT: Duration = Duration::from_secs(5 * 60);
+/// The server says something every 25 seconds. If not, the connection is dead.
+pub const SILENCE: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 60_000 });
+/// A connection that held for so long starts the waits from the beginning.
+pub const HEALTHY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 60_000 });
+/// How long the last news is worth showing without a connection. The server
+/// waits as long before it tells others that we are gone.
+pub const KEPT: Duration = Duration::from_secs(30);
+/// After each line, so that a server that never stops can't keep us busy.
+const PACE: Duration = Duration::from_millis(10);
+pub const LINE_LIMIT: usize = 256 * 1024;
+/// Far more than the server lets into a party.
+pub const PARTY_LIMIT: usize = 200;
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PartyMember {
+    id: String,
+    name: String,
+    online: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Party {
+    code: String,
+    leader: String,
+    members: Vec<PartyMember>,
+}
+
+impl Party {
+    fn checked(mut self) -> Option<Self> {
+        let code = is_id(&self.code) && self.code.len() <= 16;
+        let ids = self.members.iter().all(|member| is_id(&member.id));
+        for member in &mut self.members {
+            member.name = plain(&member.name, 64);
+            if member.name.is_empty() {
+                member.name = "Unnamed player".into();
+            }
+        }
+        let fits = self.members.len() <= PARTY_LIMIT;
+        (code && ids && fits && is_id(&self.leader)).then_some(self)
+    }
+}
+
+/// What the page is told.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct News {
+    /// Not something the server says.
+    #[serde(skip_deserializing)]
+    connected: bool,
+    online: Vec<String>,
+    visible: bool,
+    party: Option<Party>,
+}
+
+impl News {
+    fn read(line: Value) -> Option<Self> {
+        let mut news: Self = serde_json::from_value(line).ok()?;
+        news.connected = true;
+        news.party = match news.party {
+            Some(party) => Some(party.checked()?),
+            None => None,
+        };
+        news.online.iter().all(|id| is_id(id)).then_some(news)
+    }
+}
+
+pub struct Last {
+    /// Whom the news was for, so that nobody else is ever shown it.
+    key: Key,
+    news: News,
+    pub lost: Option<Instant>,
+}
+
+pub struct Live {
+    /// Told when the sign-in is another one, or gone.
+    wake: Notify,
+    /// Told when the player would like to see something now.
+    hurry: watch::Sender<()>,
+    last: Mutex<Option<Last>>,
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        Self {
+            wake: Notify::new(),
+            hurry: watch::Sender::new(()),
+            last: Mutex::default(),
+        }
+    }
+}
+
+impl Live {
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Don't wait long for the next try, because somebody is looking.
+    pub fn hurry(&self) {
+        self.hurry.send_replace(());
+    }
+
+    pub fn last(&self) -> MutexGuard<'_, Option<Last>> {
+        self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn forget(&self) {
+        *self.last() = None;
+    }
+
+    fn lose(&self) {
+        if let Some(last) = &mut *self.last() {
+            last.lost.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Something the player did has worked, so the page needn't wait for the
+    /// stream to say so too.
+    fn correct(&self, key: &Key, change: impl FnOnce(&mut News)) {
+        if let Some(last) = self.last().as_mut().filter(|last| last.key == *key) {
+            change(&mut last.news);
+        }
+    }
+}
+
+/// How a connection ended.
+enum End {
+    /// It broke or never came about.
+    Broken,
+    /// There is no use in trying before this has passed.
+    Wait(Duration),
+    /// The server has no live connection. It may after an update.
+    Missing,
+    SignedOut,
+}
+
+/// Lines as they arrive, none of them too long.
+struct Lines {
+    body: Incoming,
+    read: Vec<u8>,
+}
+
+impl Lines {
+    /// `None` when there will be no more.
+    async fn next(&mut self) -> Option<Vec<u8>> {
+        let mut searched = 0;
+        loop {
+            let fresh = &self.read[searched..];
+            if let Some(end) = fresh.iter().position(|byte| *byte == b'\n') {
+                let rest = self.read.split_off(searched + end + 1);
+                return Some(std::mem::replace(&mut self.read, rest));
+            }
+            searched = self.read.len();
+            if searched > LINE_LIMIT {
+                return None;
+            }
+            let frame = self.body.frame().await?.ok()?;
+            if let Some(piece) = frame.data_ref() {
+                self.read.extend_from_slice(piece);
+            }
+        }
+    }
+}
+
+/// Between one connection and the next.
+pub fn wait_after(failures: u32) -> Duration {
+    let longest = FIRST_WAIT
+        .saturating_mul(2u32.saturating_pow(failures))
+        .min(LONGEST_WAIT);
+    let mut chance = [0; 4];
+    // Without it everybody waits the longest time, which is still sound.
+    let share = match getrandom::fill(&mut chance) {
+        Ok(()) => f64::from(u32::from_ne_bytes(chance)) / f64::from(u32::MAX),
+        Err(_) => 1.0,
+    };
+    FIRST_WAIT + (longest - FIRST_WAIT).mul_f64(share)
+}
+
+/// Hold the live connection for whoever is signed in, for as long as the
+/// companion runs. The stream is dropped as soon as they sign out.
+pub async fn follow(community: Community) {
+    let live = &community.0.live;
+    loop {
+        let Some(key) = community.current_key() else {
+            live.forget();
+            live.wake.notified().await;
+            continue;
+        };
+        let other_sign_in = async {
+            while community.current_key().as_ref() == Some(&key) {
+                live.wake.notified().await;
+            }
+        };
+        tokio::select! {
+            () = stay_connected(&community, &key) => {}
+            () = other_sign_in => {}
+        }
+    }
+}
+
+/// Connect again and again, until the server says that this sign-in is over.
+async fn stay_connected(community: &Community, key: &Key) {
+    let live = &community.0.live;
+    let mut failures = 0;
+    loop {
+        let started = Instant::now();
+        let end = connect(community, key).await;
+        live.lose();
+        failures = if started.elapsed() >= HEALTHY {
+            1
+        } else {
+            failures + 1
+        };
+        let mut hurried = live.hurry.subscribe();
+        match end {
+            End::SignedOut => return,
+            End::Missing => {
+                live.forget();
+                sleep(RECHECK).await;
+            }
+            End::Wait(wait) => sleep(wait.max(wait_after(failures))).await,
+            End::Broken => {
+                let wait = wait_after(failures);
+                let hurried = async {
+                    sleep(REFRESH_EVERY).await;
+                    let _ = hurried.changed().await;
+                };
+                tokio::select! {
+                    () = sleep(wait) => {}
+                    () = hurried => {}
+                }
+            }
+        }
+    }
+}
+
+/// Record that the server refused this sign-in. On a task of its own: the end
+/// of the sign-in stops whoever follows it, but the key must still be deleted.
+async fn note(community: &Community, key: &Key, trouble: Trouble) {
+    let (community, key) = (community.clone(), key.clone());
+    let noting = async move { community.note(&key, Some(&trouble)).await };
+    let _ = tokio::spawn(noting).await;
+}
+
+/// Open the stream and pass on what it says until it ends.
+async fn connect(community: &Community, key: &Key) -> End {
+    let patience = community.0.patience;
+    let path = "/v1/live";
+    let Some((url, request)) = request(&key.address, Method::GET, path, Some(key), None) else {
+        return End::Broken;
+    };
+    let Ok(Ok(response)) = timeout(patience, https::send(&url, request)).await else {
+        return End::Broken;
+    };
+    let status = response.status();
+    if status != StatusCode::OK {
+        let wait = asked_to_wait(response.headers());
+        let mut answer = Vec::new();
+        let reading = https::read_body(response, ANSWER_LIMIT, |piece| {
+            answer.extend_from_slice(piece);
+            Ok::<_, ()>(())
+        });
+        if !matches!(timeout(patience, reading).await, Ok(Ok(_))) {
+            return End::Broken;
+        }
+        let answer = serde_json::from_slice(&answer).unwrap_or(Value::Null);
+        let Some(trouble) = refusal(status, &answer, wait).filter(|_| !status.is_server_error())
+        else {
+            return End::Broken;
+        };
+        return match trouble.code() {
+            "signed_out" => {
+                note(community, key, trouble).await;
+                End::SignedOut
+            }
+            "update_required" | "server_outdated" => {
+                note(community, key, trouble).await;
+                End::Wait(RECHECK)
+            }
+            // Said by the server itself, and not by a proxy that misses it.
+            "not_found" => End::Missing,
+            _ => wait.map_or(End::Broken, End::Wait),
+        };
+    }
+    let mut lines = Lines {
+        body: response.into_body(),
+        read: Vec::new(),
+    };
+    while let Ok(Some(line)) = timeout(SILENCE, lines.next()).await {
+        let Ok(line) = serde_json::from_slice::<Value>(&line) else {
+            break;
+        };
+        match line["type"].as_str() {
+            Some("state") => {
+                let Some(news) = News::read(line) else { break };
+                // As in every other answer, the key must not reach the page.
+                if json!(news).to_string().contains(&*key.token) {
+                    break;
+                }
+                *community.0.live.last() = Some(Last {
+                    key: key.clone(),
+                    news,
+                    lost: None,
+                });
+            }
+            // A sign of life, or something that later versions understand.
+            Some(_) => {}
+            None => break,
+        }
+        sleep(PACE).await;
+    }
+    End::Broken
+}
+
+impl Community {
+    fn current_key(&self) -> Option<Key> {
+        self.state().session.as_ref()?.key.clone()
+    }
+
+    /// The last news for whoever is signed in now. `None` if there is nothing
+    /// to show, as with a server that has no live connection.
+    fn news(&self) -> Option<News> {
+        let key = {
+            let state = self.state();
+            let session = state.session.as_ref().filter(|_| state.attempt.is_none());
+            session?.key.clone()?
+        };
+        let last = self.0.live.last();
+        let last = last.as_ref().filter(|last| last.key == key)?;
+        let mut news = last.news.clone();
+        news.connected = last.lost.is_none();
+        if last.lost.is_some_and(|lost| lost.elapsed() >= KEPT) {
+            news.online.clear();
+            news.party = None;
+        }
+        Some(news)
+    }
+}
+
+pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
+    Router::new()
+        .route("/api/community/live", get(read_news))
+        .route("/api/community/live/visible", put(set_visible))
+        .route("/api/community/party", post(make_party).delete(leave_party))
+        .route("/api/community/party/join", post(join_party))
+        .route(
+            "/api/community/party/members/{id}",
+            delete(remove_from_party),
+        )
+        .route("/api/community/party/leader", put(make_leader))
+}
+
+type NewsAnswer = Result<Json<Option<News>>, ApiError>;
+
+async fn read_news(Extension(community): Extension<Community>) -> Json<Option<News>> {
+    Json(community.news())
+}
+
+#[derive(Deserialize, Serialize)]
+struct VisibleRequest {
+    visible: bool,
+}
+
+async fn set_visible(
+    Extension(community): Extension<Community>,
+    Json(request): Json<VisibleRequest>,
+) -> NewsAnswer {
+    let work = community.clone();
+    finish(async move {
+        let key = work.key().await?;
+        let path = "/v1/live/visible";
+        work.act(Method::PUT, path, Some(&json!(request))).await?;
+        let live = &work.0.live;
+        live.correct(&key, |news| news.visible = request.visible);
+        Ok(())
+    })
+    .await?;
+    Ok(Json(community.news()))
+}
+
+/// Pass on something about the party. The server answers with the party as it
+/// is then, or with nothing after leaving it.
+async fn change_party(
+    community: Community,
+    method: Method,
+    path: String,
+    body: Option<Value>,
+) -> NewsAnswer {
+    let work = community.clone();
+    finish(async move {
+        let key = work.key().await?;
+        let answer = work.act(method, &path, body.as_ref()).await?;
+        let party = match answer {
+            Value::Null => None,
+            answer => {
+                let party = serde_json::from_value::<Party>(answer).ok();
+                let party = party.and_then(Party::checked);
+                Some(party.ok_or_else(|| unexpected(&key.address).into_message())?)
+            }
+        };
+        work.0.live.correct(&key, |news| news.party = party);
+        Ok(())
+    })
+    .await?;
+    Ok(Json(community.news()))
+}
+
+async fn make_party(Extension(community): Extension<Community>) -> NewsAnswer {
+    change_party(community, Method::POST, "/v1/party".into(), None).await
+}
+
+async fn leave_party(Extension(community): Extension<Community>) -> NewsAnswer {
+    change_party(community, Method::DELETE, "/v1/party".into(), None).await
+}
+
+#[derive(Deserialize, Serialize)]
+struct JoinRequest {
+    code: String,
+}
+
+async fn join_party(
+    Extension(community): Extension<Community>,
+    Json(request): Json<JoinRequest>,
+) -> NewsAnswer {
+    if request.code.len() > NAME_LIMIT {
+        return Err(refused("That is too long for a party's code.".into()));
+    }
+    let body = Some(json!(request));
+    change_party(community, Method::POST, "/v1/party/join".into(), body).await
+}
+
+async fn remove_from_party(
+    Extension(community): Extension<Community>,
+    Path(id): Path<String>,
+) -> NewsAnswer {
+    known(&id)?;
+    let path = format!("/v1/party/members/{id}");
+    change_party(community, Method::DELETE, path, None).await
+}
+
+#[derive(Deserialize, Serialize)]
+struct LeaderRequest {
+    id: String,
+}
+
+async fn make_leader(
+    Extension(community): Extension<Community>,
+    Json(request): Json<LeaderRequest>,
+) -> NewsAnswer {
+    known(&request.id)?;
+    let body = Some(json!(request));
+    change_party(community, Method::PUT, "/v1/party/leader".into(), body).await
+}

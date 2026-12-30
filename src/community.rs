@@ -5,6 +5,8 @@
 //! The key goes to the address that issued it and nowhere else: never to the
 //! page, a paired phone, a log or an error. It is kept in the system keyring.
 //! Everything else in the companion works without any of this.
+mod live;
+
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -254,6 +256,7 @@ struct Inner {
     asked: AsyncMutex<Option<Instant>>,
     /// Told when the background check has something new to wait for.
     wake: Notify,
+    live: live::Live,
 }
 
 #[derive(Serialize)]
@@ -296,6 +299,46 @@ impl Trouble {
             Self::Refused { code, .. } => code,
         }
     }
+}
+
+/// A request to the server at `address`. The key must be one for this address.
+fn request(
+    address: &Address,
+    method: Method,
+    path: &str,
+    key: Option<&Key>,
+    body: Option<&Value>,
+) -> Option<(Uri, Request<Full<Bytes>>)> {
+    if key.is_some_and(|key| key.address != *address) {
+        return None;
+    }
+    let url: Uri = format!("{}{path}", address.0).parse().ok()?;
+    let mut request = Request::builder()
+        .method(method)
+        .header(header::ACCEPT, "application/json")
+        .header("x-star-map-api", API)
+        .header("x-star-map-app", env!("CARGO_PKG_VERSION"));
+    if let Some(key) = key {
+        let mut value = HeaderValue::from_str(&format!("Bearer {}", key.token)).ok()?;
+        value.set_sensitive(true);
+        request = request.header(header::AUTHORIZATION, value);
+    }
+    if body.is_some() {
+        request = request.header(header::CONTENT_TYPE, "application/json");
+    }
+    let body = body.map(Value::to_string).unwrap_or_default();
+    Some((url, request.body(Full::new(Bytes::from(body))).ok()?))
+}
+
+/// For how long the server asked to be left alone.
+fn asked_to_wait(headers: &HeaderMap) -> Option<Duration> {
+    let seconds = headers
+        .get(header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok();
+    seconds.map(|seconds| Duration::from_secs(seconds).min(RECHECK))
 }
 
 fn unexpected(address: &Address) -> Trouble {
@@ -475,12 +518,14 @@ impl Community {
             kept: AsyncMutex::new(kept),
             asked: AsyncMutex::new(None),
             wake: Notify::new(),
+            live: live::Live::default(),
         }))
     }
 
     /// Pick up an earlier sign-in, and keep an eye on it for as long as the
     /// companion runs. Without one this only waits.
     pub fn start(&self) {
+        tokio::spawn(live::follow(self.clone()));
         let community = self.clone();
         tokio::spawn(async move {
             community.restore().await;
@@ -537,10 +582,17 @@ impl Community {
             .route("/api/community/log", get(read_log))
             .route("/api/community/blocked", get(list_blocked))
             .route("/api/community/blocked/{id}", delete(unblock))
+            .merge(live::routes())
             .layer(middleware::from_fn(refuse_other_sites))
             // Another site sends the browser here, so this one checks for itself.
             .route("/signed-in", get(signed_in))
             .layer(Extension(self.clone()))
+    }
+
+    /// Tell the tasks in the background that the sign-in is another one now.
+    fn wake(&self) {
+        self.0.wake.notify_one();
+        self.0.live.wake();
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -593,9 +645,6 @@ impl Community {
         key: Option<&Key>,
         body: Option<&Value>,
     ) -> Result<Value, Trouble> {
-        if key.is_some_and(|key| key.address != *address) {
-            return Err(unexpected(address));
-        }
         let unreachable = || {
             Trouble::Unreachable(format!(
                 "Could not reach the community server at {}. Check the internet connection or try again later.",
@@ -603,27 +652,8 @@ impl Community {
             ))
         };
         let asking = async {
-            let url: Uri = format!("{}{path}", address.0)
-                .parse()
-                .map_err(|_| unexpected(address))?;
-            let mut request = Request::builder()
-                .method(method)
-                .header(header::ACCEPT, "application/json")
-                .header("x-star-map-api", API)
-                .header("x-star-map-app", env!("CARGO_PKG_VERSION"));
-            if let Some(key) = key {
-                let mut value = HeaderValue::from_str(&format!("Bearer {}", key.token))
-                    .map_err(|_| unexpected(address))?;
-                value.set_sensitive(true);
-                request = request.header(header::AUTHORIZATION, value);
-            }
-            if body.is_some() {
-                request = request.header(header::CONTENT_TYPE, "application/json");
-            }
-            let body = body.map(Value::to_string).unwrap_or_default();
-            let request = request
-                .body(Full::new(Bytes::from(body)))
-                .map_err(|_| unexpected(address))?;
+            let (url, request) =
+                request(address, method, path, key, body).ok_or_else(|| unexpected(address))?;
             let response = https::send(&url, request)
                 .await
                 .map_err(|_| unreachable())?;
@@ -640,11 +670,7 @@ impl Community {
                     address.host()
                 )));
             }
-            let wait = response
-                .headers()
-                .get(header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok()?.parse().ok())
-                .map(|seconds| Duration::from_secs(seconds).min(RECHECK));
+            let wait = asked_to_wait(response.headers());
             let mut answer = Vec::new();
             https::read_body(response, ANSWER_LIMIT, |piece| {
                 answer.extend_from_slice(piece);
@@ -723,6 +749,7 @@ impl Community {
         };
         match found {
             Some(key) => {
+                self.0.live.wake();
                 let mut kept = self.0.kept.lock().await;
                 if *kept == Kept::Unknown {
                     *kept = Kept::Key(key);
@@ -737,6 +764,7 @@ impl Community {
         // A sign-in on its way is left to finish, and brings the account.
         if self.state().attempt.is_none() {
             self.refresh_unless_asked_within(REFRESH_EVERY).await;
+            self.0.live.hurry();
         }
     }
 
@@ -831,7 +859,7 @@ impl Community {
             }
             state.message = message.cloned();
             if was_good && standing != Some(Standing::Good) {
-                self.0.wake.notify_one();
+                self.wake();
             }
         }
         if standing.is_none() {
@@ -1088,7 +1116,7 @@ impl Community {
             if state.turn == turn {
                 state.attempt = None;
             }
-            self.0.wake.notify_one();
+            self.wake();
         }
     }
 
@@ -1179,7 +1207,7 @@ impl Community {
             state.message = None;
             (session, state.turn)
         };
-        self.0.wake.notify_one();
+        self.wake();
         let kept = self.keep().await;
         let told = match &session.key {
             Some(key) => {
@@ -1245,7 +1273,7 @@ impl Community {
             state.message = None;
             state.turn += 1;
         }
-        self.0.wake.notify_one();
+        self.wake();
         // The key is worthless now, so it doesn't matter if it stays behind.
         let _ = self.keep().await;
         Ok(())
@@ -1720,6 +1748,8 @@ async fn read_log(
 
 #[cfg(test)]
 mod tests {
+    mod live;
+
     use super::*;
     use crate::{
         Catalog, MobileShare, PhoneSharing, SharedPlan, TelemetryService, update::Updater,
@@ -1798,6 +1828,7 @@ mod tests {
         /// The bodies of requests made with a key, by `METHOD /path`.
         sent: Vec<(String, Value)>,
         hold: Option<Arc<Notify>>,
+        live: live::Script,
     }
 
     #[derive(Clone)]
@@ -1940,6 +1971,9 @@ mod tests {
                 return json_answer(401, json!({"error": "signed_out", "message": "x"}));
             }
             script.sent.push((line.clone(), body.clone()));
+            if let Some(answer) = script.live.answer(&line, &token) {
+                return answer;
+            }
             match line.as_str() {
                 "GET /v1/me" => json_answer(200, account),
                 "PUT /v1/accounts/a1/role" => {
@@ -2512,7 +2546,7 @@ mod tests {
         assert_eq!(app.keyring.uses.load(Ordering::SeqCst), 0);
     }
 
-    const ROUTES: [(&str, &str); 24] = [
+    const ROUTES: [(&str, &str); 31] = [
         ("GET", "/api/community"),
         ("DELETE", "/api/community"),
         ("POST", "/api/community/sign-in"),
@@ -2536,6 +2570,13 @@ mod tests {
         ("PUT", "/api/community/ranks/r1"),
         ("DELETE", "/api/community/ranks/r1"),
         ("GET", "/api/community/log?before=41"),
+        ("GET", "/api/community/live"),
+        ("PUT", "/api/community/live/visible"),
+        ("POST", "/api/community/party"),
+        ("DELETE", "/api/community/party"),
+        ("POST", "/api/community/party/join"),
+        ("DELETE", "/api/community/party/members/a2"),
+        ("PUT", "/api/community/party/leader"),
         ("GET", "/signed-in"),
     ];
 
@@ -2556,7 +2597,8 @@ mod tests {
                     request = request.header(*name, *value);
                 }
                 let body = r#"{"link":null,"everywhere":true,"uses":1,"days":1,
-                    "rank":"member","role":"member","name":"x","permissions":[],"order":[]}"#;
+                    "rank":"member","role":"member","name":"x","permissions":[],"order":[],
+                    "visible":true,"code":"x","id":"a2"}"#;
                 request.body(Body::from(body)).unwrap()
             };
             for headers in [

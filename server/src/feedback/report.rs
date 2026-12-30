@@ -14,7 +14,7 @@ use crate::{
     github::Content,
     problem::Problem,
     secrets,
-    text::{clean, clean_lines, is_harmless},
+    text::{clean, clean_lines, ends_line, is_harmless},
 };
 
 const FORMAT: u32 = 1;
@@ -314,6 +314,7 @@ fn clean_json(json: &str) -> Option<String> {
                 // Half a pair is no character.
                 let decoded = decoded
                     .and_then(char::from_u32)
+                    .map(|it| if ends_line(it) { '\n' } else { it })
                     .filter(|it| is_harmless(*it));
                 match decoded {
                     Some(it @ ('"' | '\\')) => kept.extend(['\\', it]),
@@ -322,6 +323,11 @@ fn clean_json(json: &str) -> Option<String> {
                     Some(it) => kept.push(it),
                     None => {}
                 }
+                continue;
+            }
+            // As themselves these are only possible within text.
+            _ if ends_line(character) && !matches!(character, '\n' | '\r') => {
+                kept.push_str("\\n");
                 continue;
             }
             _ => {}
@@ -513,6 +519,9 @@ mod tests {
             (r#""\ud83d\ude80\udb40\udc41""#, r#""🚀""#),
             (r#""a\ud83db\ude80c\ud83d\u0041""#, r#""abcA""#),
             (r#""\\u0000""#, r#""\\u0000""#),
+            // Whatever some program takes for the end of a line is one.
+            ("\"a\u{2028}b\u{2029}c\u{85}d\"", r#""a\nb\nc\nd""#),
+            (r#""a\u2028b\u2029c\u0085d\r""#, r#""a\nb\nc\nd\r""#),
         ] {
             assert_eq!(clean(json), kept);
             serde_json::from_str::<Value>(kept).unwrap();

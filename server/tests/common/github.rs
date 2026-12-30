@@ -353,6 +353,9 @@ async fn delete(
 ) -> Response {
     let change = body(&bytes);
     answer(&memory, &headers, Act::Delete, |memory| {
+        if !memory.files.contains_key(&path) {
+            return Err(refusal(404, "Not Found"));
+        }
         fits(memory, &path, &change)?;
         memory.files.remove(&path);
         Ok(Json(json!({ "content": null })).into_response())

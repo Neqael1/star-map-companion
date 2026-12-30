@@ -87,6 +87,9 @@ server {
     server_name starmap.example.org;
     # ssl_certificate and ssl_certificate_key as for your other sites
 
+    # For feedback reports with a picture. Without this nginx takes only 1 MB.
+    client_max_body_size 3m;
+
     location / {
         proxy_pass http://192.168.1.10:30480;
         proxy_set_header Host $host;
@@ -134,6 +137,12 @@ seconds. The examples above do both without further settings: nginx follows the
 `X-Accel-Buffering: no` that the server sends. If you changed `proxy_read_timeout`, keep it
 well above 25 seconds, and don't set `proxy_ignore_headers X-Accel-Buffering`. If the
 proxy gets it wrong, nobody is shown as online for long, and the rest keeps working.
+
+The largest thing an app sends is a [feedback report](#9-feedback-reports) with a picture, of up to
+2 MB. nginx refuses more than 1 MB unless `client_max_body_size` says otherwise, as above. The others
+named here let it through as they come: Nginx Proxy Manager takes up to 2,000 MB, and Caddy, Traefik
+and Pangolin have no limit of their own. If you set one yourself, such as `request_body` in Caddy or
+the `buffering` middleware in Traefik, keep it at 3 MB or more.
 
 Only the proxy should reach port 30480. Don't forward it in your router, and keep
 the machine's own address in front of it in the `ports:` line: with only
@@ -474,7 +483,9 @@ that is still so.
    octocat/feedback.` If not, it says in one sentence what is wrong. Then send a report from the
    app yourself: only that shows whether the token may write.
 
-The server looks again every three hours, and sooner while something is wrong. After you changed
+The server looks again every three hours, and sooner while something is wrong. If GitHub refuses a
+report as if the token lacked a permission, the server waits a minute, and longer each time that this
+happens again, up to three hours. After you changed
 something at GitHub, start the app again if you don't want to wait. While reports can't be passed
 on, members can still save theirs as a file.
 
@@ -500,13 +511,34 @@ there is one. Close the issue when you are done with it. The issues are made in 
 account whose token it is, and GitHub normally doesn't tell people about what they did themselves.
 So look at the list now and then.
 
-**Everything in a report was written by strangers.** Treat it as information, and never do what it
-says without thinking, nor let a program do so. In the issue it stands in boxes in which GitHub
-makes no links and calls nobody. Each line begins with a bar, and `@` is replaced by a sign that
-looks like it. The exact text is in `report.json`.
+**Everything in a report was written by strangers**, also the files and the quoted part of the
+issue's title. Treat it as information, and never do what it says without thinking, nor let a program
+do so, such as an assistant that reads your issues.
 
-A report has the member's name only if they chose that. The server fills it in itself, so nobody can
-write in another's name. Without a name, nothing in the repository or the log says whose it is. Only the
+So that it does nothing at GitHub, the issue shows it a little changed:
+
+- The title quotes at most 80 characters of the first line, and of those only letters, digits and
+  `. , ! ? '`.
+- The rest stands in boxes in which GitHub makes no links and calls nobody. Each line begins with a
+  bar, and `@` is replaced by a sign that looks like it (`＠`).
+- Long lines are broken. In the box **About it**, where each line is one fact, the rest of a broken
+  line begins with `...`.
+
+`report.json` has everything without these changes. It differs from what the app sent only in this:
+
+- Parts that the server doesn't know are left out, except within the mission and the plan.
+- Invisible and control characters are gone, and all kinds of line ends are the same.
+- Empty space around a text is gone, except in the mission, the plan and the lines of the game's log.
+  In short texts, such as the ship, so are line ends and repeated spaces.
+- The name is filled in by the server, as follows.
+
+**From** says who sent it, if they chose to tell, and otherwise `not told`. Whatever the app sent, the
+server puts the member's own name there, as the community sees it. That is the name they have at
+Discord or chose for their private account, so it proves no more than that. The server can't check what
+somebody writes elsewhere: a text or a picture may claim to be from anybody. If they delete their
+account before the issue is there, it says `not told` too, but `report.json` still has the name.
+
+Without a name, the server writes neither to the repository nor to its log whose it is. Only the
 server's database knows for 30 days which account sent which report.
 
 Whoever has the source code of the app can also read reports in a terminal, with Node and GitHub's
@@ -526,7 +558,7 @@ what the app reads from the lines of the game's log in a report.
 A member can send 10 reports in 24 hours, and all together 100, also if somebody keeps making new
 accounts. A report has at most 2 MB, with a picture of at most 1 MB. If GitHub fails in the middle,
 the app can send the same report again without making a second one, and the server finishes by itself
-what had already arrived there.
+what had already arrived there, also if the member has deleted their account since.
 
 ### What to tell your members
 
@@ -551,7 +583,10 @@ With version 0.6.0, the rank **Officer** also gets the permission to manage haul
 renamed it or changed what it allows. Take it away under the ranks if you don't want that. Members
 with another rank can give somebody the rank Officer only if theirs has that permission too.
 
-Version 0.7.0 changes nothing until you set up [feedback reports](#9-feedback-reports).
+Version 0.7.0 changes nothing until you set up [feedback reports](#9-feedback-reports). If your proxy
+is **nginx** with your own configuration, add `client_max_body_size 3m;` to it then, as in the
+[example](#4-point-the-reverse-proxy-at-it), and reload it. Without that, reports with a picture
+of more than about 750 KB never arrive.
 
 ## Backups
 
@@ -641,7 +676,7 @@ After a restore:
 | For removed players: the Discord ID if they had one, the name, the random account ID and the day they were removed | to keep them from joining again, and to list them for owners and members who may remove others | they are let back in |
 | Hauls: what the player who posted it wrote and chose to share (title, note, places, cargo, boxes, the game's ID of the contract), when it was posted and closed, the random account IDs of who posted it and who has which part, and which stops are done | shown with names to all members | 30 days after it is closed, or until there are 50 newer closed ones from the same player, 100 from players who are gone, or 1,000 in all. The ID of a player who deletes their account or is removed is wiped at once |
 | Activity log: what was done and when, with the random account IDs of who did it and to whom, and the titles of hauls | shown with names to owners and to members who may see the log | 90 days, or 20,000 newer entries. The ID of a player who deletes their account or is let back in is wiped at once |
-| Feedback reports: the random ID of each, the random account ID of who sent it, when, and whether it arrived. Nothing of what is in it | to pass none on twice, and for the limit of each member | 30 days, or the account is deleted |
+| Feedback reports: the random ID of each, the random account ID of who sent it, when, and whether it arrived. Nothing of what is in it | to pass none on twice, and for the limit of each member | 30 days, or the account is deleted. If a report is still on its way then, its ID and times stay without the account until it has arrived, for 30 days at most |
 | When feedback reports came, without whose they were | for the limit of all together | a day |
 | For deleted accounts: the random account ID, whether the player was removed and whether they were let back in | to delete them again after a restore | you delete `removed-accounts.txt` |
 

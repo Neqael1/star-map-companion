@@ -260,6 +260,7 @@ impl Repository {
         self.change_file(Method::PUT, path, &change).await
     }
 
+    /// Take a file away, unless it is already gone.
     pub async fn delete(&self, path: &str, file: &File) -> Result<(), Trouble> {
         let change = Change {
             message: "Remove a file that a feedback report no longer has",
@@ -288,6 +289,9 @@ impl Repository {
                 tries += 1;
                 sleep(CONFLICT_PAUSE).await;
                 continue;
+            }
+            if method == Method::DELETE && answer.status == StatusCode::NOT_FOUND {
+                return Ok(());
             }
             return self.accept(answer, Needs::Contents).map(drop);
         }

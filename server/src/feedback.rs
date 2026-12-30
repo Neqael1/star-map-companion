@@ -101,6 +101,9 @@ struct State {
     paused_until: u64,
     check: Next,
     finish: Next,
+    /// When GitHub may be asked again after refusing something, as if a
+    /// permission were missing. This starts anew when a report arrives.
+    refusal: Next,
     /// What was last said in the server's output, so that it is said once.
     told: Option<String>,
 }
@@ -155,6 +158,7 @@ impl Feedback {
                 paused_until: 0,
                 check: Next::NOW,
                 finish: Next::NOW,
+                refusal: Next::NOW,
                 told: None,
             }),
             senders: Arc::default(),
@@ -221,11 +225,17 @@ impl Feedback {
                     state.check = state.check.after_failure(now);
                     problem
                 }
-                // Looking at the repository again would find nothing wrong.
+                // Looking at the repository again would find nothing wrong, so
+                // only trying shows whether this has passed. Once may be a whim of
+                // GitHub's, and is no reason to tell apps that nothing works.
                 Trouble::Forbidden(problem) => {
-                    state.ready = false;
-                    state.paused_until = now + CHECK_EVERY;
-                    state.check.at = state.paused_until;
+                    let is_first = state.refusal.at == 0;
+                    state.refusal = state.refusal.after_failure(now);
+                    state.paused_until = state.refusal.at;
+                    if !is_first {
+                        state.ready = false;
+                        state.check.at = state.paused_until;
+                    }
                     problem
                 }
                 Trouble::Busy(seconds) => {
@@ -273,17 +283,24 @@ impl Feedback {
         }
     }
 
-    /// Do what is due: look at the repository, and see to stuck reports.
-    pub async fn look_after(&self, app: &App) {
+    fn is_due(&self, next: fn(&State) -> &Next, now: u64) -> bool {
+        let state = lock(&self.state);
+        now >= state.paused_until && now >= next(&state).at
+    }
+
+    /// Look at the repository if that is due.
+    pub async fn look_at_repository(&self, app: &App) {
         let now = app.now();
-        let is_due = |next: fn(&State) -> &Next| {
-            let state = lock(&self.state);
-            now >= state.paused_until && now >= next(&state).at
-        };
-        if is_due(|state| &state.check) {
+        if self.is_due(|state| &state.check, now) {
             self.check(now).await;
         }
-        if self.is_ready() && is_due(|state| &state.finish) {
+    }
+
+    /// Do what is due: look at the repository, and see to stuck reports.
+    pub async fn look_after(&self, app: &App) {
+        self.look_at_repository(app).await;
+        let now = app.now();
+        if self.is_ready() && self.is_due(|state| &state.finish, now) {
             let finished = self.finish_stuck(app).await;
             let mut state = lock(&self.state);
             state.finish = match finished {
@@ -303,7 +320,8 @@ impl Feedback {
         };
         for Entry { id, account, .. } in stuck().await? {
             // Whoever sent it is trying again at this moment.
-            let Some(_sender) = self.hold(&account) else {
+            let sender = account.map(|account| self.hold(&account).ok_or(()));
+            let Ok(_sender) = sender.transpose() else {
                 continue;
             };
             let deadline = tokio::time::Instant::now() + self.patience;
@@ -343,7 +361,11 @@ impl Feedback {
             None
         };
         let picture = files.iter().find(|file| report::is_picture(&file.name));
-        if let Some(kept) = kept {
+        if let Some(mut kept) = kept {
+            if entry.account.is_none() {
+                // Whoever deletes their account isn't named once more.
+                kept.from = None;
+            }
             let picture = picture.map(|file| &*file.name);
             self.open_issue(app, entry, &kept, picture, true).await?;
             return Ok(());
@@ -388,7 +410,7 @@ impl Feedback {
         let id = report.id.clone();
         let begun = store.run(move |database| database.begin_report(&by, &id, now));
         let (entry, name) = begun.await?;
-        // Nobody can write in another's name.
+        // Whatever name was sent, it is that of the account.
         report.from = report.from.map(|_| name);
         let was_there = self.put_files(&entry, &report, picture.as_ref()).await?;
         let picture = picture.map(|picture| picture.name);
@@ -463,6 +485,8 @@ impl Feedback {
             self.repository
                 .open_issue(&issue.title, &issue.body, issue.label)
                 .await?;
+            // The last step of all, so the token may do everything.
+            lock(&self.state).refusal = Next::NOW;
         }
         note(app, entry, |database, id, _| database.end_report(id, true)).await?;
         Ok(!is_there)

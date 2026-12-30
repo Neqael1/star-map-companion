@@ -36,7 +36,7 @@ use crate::{
     ApiError, Catalog, LoggedHaul,
     community::{
         Community, refuse_other_sites,
-        reports::{Refusal, Taker},
+        reports::{Offer, Refusal},
     },
     game_log::{self, Recent},
     map_logged_mission,
@@ -129,8 +129,10 @@ struct Report {
 /// A report as it was shown to the player.
 struct Draft {
     report: Report,
-    /// For which account it may be sent, if a community takes it.
+    /// For which account it may be sent, if a community takes it or might.
     account: Option<String>,
+    /// Whether the community was known to take it.
+    is_offered: bool,
     /// Held while it is sent. True once the server has it.
     sent: AsyncMutex<bool>,
 }
@@ -503,7 +505,11 @@ async fn make_draft(
         )
     };
     let shared = desk.feedback.0.clone();
-    let taker = shared.community.takes_reports().await;
+    let (state, taker) = match shared.community.takes_reports().await {
+        Offer::None => ("none", None),
+        Offer::Unknown(taker) => ("unknown", Some(taker)),
+        Offer::Takes(taker) => ("takes", Some(taker)),
+    };
     let turn = MAKING.acquire().await.ok();
     let player = taker.as_ref().filter(|_| request.with.from);
     let player = player.map(|taker| taker.player.clone());
@@ -516,18 +522,19 @@ async fn make_draft(
         .await
         .map_err(|_| failed())??;
     // A paired device has never been told which community it is.
-    let name = |taker: &Taker| match side {
-        Side::Computer => taker.name.clone(),
-        Side::Paired => "your community".into(),
-    };
+    let name = taker.as_ref().map(|taker| match side {
+        Side::Computer => &*taker.name,
+        Side::Paired => "your community",
+    });
     let answer = json!({
         "report": report,
-        "ways": {"community": taker.as_ref().map(name), "public": true},
+        "ways": {"community": name, "state": state, "public": true},
         "left_out": left_out,
     });
     desk.keep(Draft {
         report,
         account: taker.map(|taker| taker.account),
+        is_offered: state == "takes",
         sent: AsyncMutex::new(false),
     });
     Ok(Json(answer))
@@ -617,16 +624,14 @@ async fn send_draft(
     let community = desk.feedback.0.community.clone();
     let work = async move {
         let Some(account) = &draft.account else {
-            return Err(Refusal::new(
-                "not_offered",
-                "Your community doesn't take reports. Save this one as a file, or report it in public.",
-            ));
+            return Err(Refusal::not_offered());
         };
         // Someone who clicks twice waits for the first one, and sends it once.
         let mut sent = draft.sent.lock().await;
         if !*sent {
             let body = json!({"report": draft.report, "screenshot": request.screenshot});
-            community.send_report(account, &body).await?;
+            let is_offered = draft.is_offered;
+            community.send_report(account, is_offered, &body).await?;
             *sent = true;
         }
         Ok(())

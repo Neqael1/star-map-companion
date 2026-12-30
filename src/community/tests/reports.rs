@@ -54,10 +54,39 @@ impl App {
     }
 
     /// Whatever is known of the server is old by now.
-    async fn forget_status(&self) {
-        let mut asked = self.community.0.reports.0.lock().await;
-        asked.as_mut().unwrap().fresh = Instant::now();
+    fn forget_status(&self) {
+        self.community.0.reports.asked().fresh = None;
     }
+
+    /// The ways to send a report that is made now.
+    async fn ways(&self) -> Value {
+        self.draft().await["ways"].take()
+    }
+
+    /// Make reports until their state is this, as a slow computer may need more
+    /// than one for an answer.
+    async fn draft_that(&self, state: &str) -> Value {
+        for _ in 0..200 {
+            let draft = self.draft().await;
+            if draft["ways"]["state"] == state {
+                return draft;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never {state}");
+    }
+}
+
+fn takes() -> Value {
+    json!({"community": "Test Org", "state": "takes", "public": true})
+}
+
+fn unknown() -> Value {
+    json!({"community": "Test Org", "state": "unknown", "public": true})
+}
+
+fn none() -> Value {
+    json!({"community": null, "state": "none", "public": true})
 }
 
 #[tokio::test]
@@ -66,10 +95,7 @@ async fn a_report_is_sent_once_and_exactly_as_it_was_shown() {
     let mut request = wish();
     request["with"] = json!({"from": true});
     let draft = app.act("POST", DRAFT, request).await;
-    assert_eq!(
-        draft["ways"],
-        json!({"community": "Test Org", "public": true})
-    );
+    assert_eq!(draft["ways"], takes());
     assert_eq!(draft["report"]["from"], "Mira");
     assert_eq!(fake.seen("feedback"), 0, "nothing is sent by itself");
 
@@ -97,50 +123,175 @@ async fn a_report_is_sent_once_and_exactly_as_it_was_shown() {
 async fn a_community_is_only_offered_if_its_server_takes_reports() {
     let fake = Fake::start().await;
     let app = App::new("reports-offer");
-    assert_eq!(app.draft().await["ways"]["community"], Value::Null);
+    assert_eq!(app.ways().await, none(), "in no community");
     app.sign_in(&fake).await;
     let asked = fake.seen("GET /v1/status");
     for takes in [None, Some(false)] {
         fake.script().reports.takes = takes;
-        *app.community.0.reports.0.lock().await = None;
+        app.forget_status();
         let draft = app.draft().await;
-        assert_eq!(draft["ways"], json!({"community": null, "public": true}));
+        assert_eq!(draft["ways"], none());
         let (status, answer) = app.try_send(&draft).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(answer["code"], "not_offered");
     }
     fake.script().reports.takes = Some(true);
-    assert_eq!(app.draft().await["ways"]["community"], Value::Null, "known");
-    app.forget_status().await;
-    assert_eq!(app.draft().await["ways"]["community"], "Test Org");
+    assert_eq!(app.ways().await, none(), "known");
+    app.forget_status();
+    assert_eq!(app.ways().await, takes());
     app.draft().await;
     assert_eq!(fake.seen("GET /v1/status"), asked + 3, "not all the time");
     assert_eq!(fake.seen("feedback"), 0);
 
-    // One that is away for a moment still takes them later, but not for ever.
+    // One that is away for a moment still takes them later, but who knows for
+    // how long.
     fake.fault(Some(Fault::Status(500, "")));
-    app.forget_status().await;
-    assert_eq!(app.draft().await["ways"]["community"], "Test Org");
-    app.forget_status().await;
-    app.community.0.reports.0.lock().await.as_mut().unwrap().yes = Some(Instant::now());
-    assert_eq!(app.draft().await["ways"]["community"], Value::Null);
+    app.forget_status();
+    assert_eq!(app.ways().await, takes());
+    app.forget_status();
+    app.community.0.reports.asked().lasts = Some(Instant::now());
+    assert_eq!(app.ways().await, unknown());
+
+    fake.fault(None);
+    app.draft_that("takes").await;
+    let out = json!({"everywhere": false});
+    app.act("POST", "/api/community/sign-out", out).await;
+    assert_eq!(app.ways().await, none(), "signed out");
 }
 
 #[tokio::test]
-async fn a_strange_server_can_not_hold_up_a_report() {
+async fn a_strange_answer_is_no_answer() {
     let (fake, app) = signed_in("reports-strange").await;
     for fault in [
         Fault::Silent,
         Fault::Endless,
         Fault::Huge,
         Fault::Redirect("http://127.0.0.1:9".into()),
+        Fault::Status(500, ""),
+        Fault::Status(404, r#"{"error": "not_found", "message": "x"}"#),
+        Fault::Status(200, "<html>Sign in to this network</html>"),
         Fault::Status(200, "[]"),
-        Fault::Status(200, r#"{"feedback": "yes"}"#),
+        Fault::Status(200, "{}"),
+        Fault::Status(200, r#"{"feedback": true}"#),
+        Fault::Status(200, r#"{"api": {"min": 1, "max": 1}, "feedback": "yes"}"#),
     ] {
         fake.fault(Some(fault));
-        *app.community.0.reports.0.lock().await = None;
-        assert_eq!(app.draft().await["ways"]["community"], Value::Null);
+        let asked = fake.seen("GET /v1/status");
+        assert_eq!(app.ways().await, unknown());
+        // It may still be waiting for one that says nothing.
+        let is_done = async || !app.community.0.reports.asked().is_asking;
+        super::live::eventually("asked", is_done).await;
+        assert_eq!(fake.seen("GET /v1/status"), asked + 1, "with each report");
     }
+}
+
+#[tokio::test]
+async fn a_report_does_not_wait_for_a_question_that_is_under_way() {
+    let (fake, app) = signed_in("reports-under-way").await;
+    let hold = Arc::new(Notify::new());
+    fake.script().hold = Some(hold.clone());
+    let asked = fake.seen("GET /v1/status");
+    let second = async {
+        let is_asking = async || fake.seen("GET /v1/status") > asked;
+        super::live::eventually("asking", is_asking).await;
+        // A slow computer may have given up on the first by now, but then this
+        // one doesn't get an answer either.
+        assert_eq!(app.ways().await, unknown());
+        fake.script().hold = None;
+        hold.notify_waiters();
+        hold.notify_one();
+    };
+    tokio::join!(app.draft(), second);
+    assert_eq!(app.draft_that("takes").await["ways"], takes());
+}
+
+#[tokio::test]
+async fn only_the_first_of_many_reports_waits_long() {
+    let app = App::new("reports-waits");
+    let address = |link: &str| Address::parse(link).unwrap().0;
+    let (one, other) = (
+        address("https://one.testing"),
+        address("https://other.testing"),
+    );
+    let ask = |address: &Address| app.community.may_ask(address, false);
+    let answer = |takes: Option<bool>| {
+        let mut asked = app.community.0.reports.asked();
+        asked.is_asking = false;
+        asked.learn(takes);
+    };
+    let (long, short) = (Duration::from_secs(3), Duration::from_millis(500));
+    assert_eq!(app.community.may_ask(&one, true), None, "left alone");
+    assert_eq!(ask(&one), Some(long));
+    assert_eq!(ask(&one), None, "under way");
+    for _ in 0..3 {
+        answer(None);
+        assert_eq!(ask(&one), Some(short), "at once, but not for long");
+    }
+    answer(Some(true));
+    assert_eq!(ask(&one), None, "known");
+    app.forget_status();
+    assert_eq!(ask(&one), Some(long));
+    answer(None);
+    assert_eq!(ask(&one), None, "it said yes not long ago");
+    // Nothing of this says anything about another server.
+    assert_eq!(ask(&other), Some(long));
+}
+
+#[tokio::test]
+async fn a_report_made_while_nobody_answered_is_sent_once_the_server_is_back() {
+    let (fake, app) = signed_in("reports-back").await;
+    fake.fault(Some(Fault::Status(500, "")));
+    let first = app.draft().await;
+    let second = app.draft().await;
+    assert_eq!((&first["ways"], &second["ways"]), (&unknown(), &unknown()));
+    for _ in 0..2 {
+        let (status, answer) = app.try_send(&first).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(answer["code"], "unreachable");
+    }
+    assert_eq!(fake.seen("feedback"), 0, "asked first");
+
+    fake.fault(None);
+    assert_eq!(app.try_send(&first).await.1, json!({"sent": true}));
+    assert_eq!(fake.script().reports.reports[0]["report"], first["report"]);
+    assert_eq!(app.ways().await, takes(), "that was an answer too");
+
+    fake.script().reports.takes = None;
+    let (status, answer) = app.try_send(&second).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(answer["code"], "not_offered");
+    assert_eq!(app.ways().await, none());
+    assert_eq!(fake.seen("feedback"), 1);
+}
+
+#[tokio::test]
+async fn a_player_is_signed_in_before_the_keyring_and_the_server_have_answered() {
+    let (fake, mut app) = signed_in("reports-start").await;
+    // Nothing has been read from the keyring yet.
+    app.restart();
+    assert!(app.community.current_key().is_none());
+    let draft = app.draft_that("takes").await;
+    assert_eq!(draft["ways"], takes());
+    app.restart();
+    fake.fault(Some(Fault::Status(500, "")));
+    assert_eq!(app.ways().await, unknown());
+
+    // The server doesn't answer who this is either.
+    app.community.start();
+    app.until("unreachable").await;
+    let away = app.draft().await;
+    assert_eq!(away["ways"], unknown());
+    fake.fault(None);
+    for draft in [away, app.draft_that("takes").await] {
+        assert_eq!(app.try_send(&draft).await.1, json!({"sent": true}));
+    }
+
+    // Without the key the player is signed out in the end.
+    app.keyring.broken.store(true, Ordering::SeqCst);
+    app.restart();
+    app.community.start();
+    app.until("signed_out").await;
+    assert_eq!(app.ways().await, none());
 }
 
 #[tokio::test]
@@ -197,7 +348,7 @@ async fn a_report_that_could_not_be_sent_is_still_there() {
         );
         assert_eq!(app.status().await["state"], "signed_in", "{code}");
     }
-    assert_eq!(app.draft().await["ways"]["community"], Value::Null);
+    assert_eq!(app.ways().await, none());
     assert_eq!(app.try_send(&draft).await.1, json!({"sent": true}));
     let report = &fake.script().reports.reports[0]["report"];
     assert_eq!(*report, draft["report"]);
@@ -262,7 +413,9 @@ async fn a_paired_device_learns_nothing_about_the_community() {
     request["with"] = json!({"errors": true});
     let (_, text) = ask(&phone, "POST", DRAFT, request).await;
     let draft: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(draft["ways"]["community"], "your community");
+    let yours =
+        |state: &str| json!({"community": "your community", "state": state, "public": true});
+    assert_eq!(draft["ways"], yours("takes"));
     assert_eq!(draft["report"]["app"]["device"], "phone");
     assert_eq!(
         draft["report"]["errors"],
@@ -272,7 +425,12 @@ async fn a_paired_device_learns_nothing_about_the_community() {
     let body = json!({"id": draft["report"]["id"], "screenshot": null});
     let (status, refused) = ask(&phone, "POST", SEND, body.clone()).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    for text in [&text, &refused] {
+    app.forget_status();
+    app.community.0.reports.asked().lasts = None;
+    let (_, away) = ask(&phone, "POST", DRAFT, wish()).await;
+    let answer: Value = serde_json::from_str(&away).unwrap();
+    assert_eq!(answer["ways"], yours("unknown"));
+    for text in [&text, &refused, &away] {
         assert!(!text.contains("Test Org") && !text.contains(&host) && !text.contains("Mira"));
     }
     fake.fault(None);

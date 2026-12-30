@@ -255,13 +255,19 @@ pub struct State {
     online: Vec<Id>,
     visible: bool,
     party: Option<ShownParty>,
+    /// Another number means that some haul has changed.
+    hauls: u64,
 }
 
 impl State {
-    /// Whether all that is new since `told` is where members of the party are
-    /// and in which ship. That somebody shares it no longer can't wait.
+    /// Whether all that is new since `told` is about hauls, or where members of
+    /// the party are and in which ship. That somebody shares it no longer can't
+    /// wait.
     pub fn may_wait(&self, told: &Self) -> bool {
-        let mut expected = told.clone();
+        let mut expected = Self {
+            hauls: self.hauls,
+            ..told.clone()
+        };
         if let (Some(old), Some(new)) = (&mut expected.party, &self.party) {
             for (old, new) in old.members.iter_mut().zip(&new.members) {
                 if new.status.is_some() {
@@ -284,6 +290,8 @@ pub struct Hub {
     squad_changes: SquadChanges,
     /// Numbers streams and parties.
     count: u64,
+    /// The revision of all hauls.
+    hauls: u64,
     closed: bool,
 }
 
@@ -506,7 +514,20 @@ impl Hub {
             online: online.map(|(id, _)| id.clone()).collect(),
             visible: member.visible,
             party: party.map(|party| self.show(party)),
+            hauls: self.hauls,
         })
+    }
+
+    #[cfg(test)]
+    pub fn hauls(&self) -> u64 {
+        self.hauls
+    }
+
+    /// Returns whether that is new. It never goes back.
+    pub fn tell_hauls(&mut self, revision: u64) -> bool {
+        let is_new = revision > self.hauls;
+        self.hauls = self.hauls.max(revision);
+        is_new
     }
 
     // Parties. Who isn't in one is told nothing about it, not even whether

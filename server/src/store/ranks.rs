@@ -28,17 +28,33 @@ pub enum Permission {
     RemoveMembers,
     AssignRanks,
     ViewLog,
+    ManageHauls,
 }
 
 pub type Permissions = BTreeSet<Permission>;
 
 impl Permission {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
+        Self::Invite,
+        Self::RemoveMembers,
+        Self::AssignRanks,
+        Self::ViewLog,
+        Self::ManageHauls,
+    ];
+
+    /// Those that every app and page with ranks knows, also from before they
+    /// said which ones they know.
+    pub const FIRST: [Self; 4] = [
         Self::Invite,
         Self::RemoveMembers,
         Self::AssignRanks,
         Self::ViewLog,
     ];
+
+    /// The one with this name, unless it is from a newer version.
+    pub fn named(name: &str) -> Option<Self> {
+        serde_json::from_value(name.into()).ok()
+    }
 
     fn missing(self) -> Problem {
         Problem::NotAllowed(match self {
@@ -46,6 +62,7 @@ impl Permission {
             Self::RemoveMembers => "Your rank doesn't let you remove members or let them back in.",
             Self::AssignRanks => "Your rank doesn't let you give ranks to members.",
             Self::ViewLog => "Your rank doesn't let you see the activity log.",
+            Self::ManageHauls => "Your rank doesn't let you close or change the hauls of others.",
         })
     }
 }
@@ -356,12 +373,15 @@ impl Database {
         Ok(shown)
     }
 
+    /// Permissions that aren't in `knows` stay as they are: whoever asks has
+    /// never heard of them, so they can't have meant to change them.
     pub fn change_rank(
         &mut self,
         by: &str,
         id: &str,
         name: &str,
-        permissions: Permissions,
+        permissions: &Permissions,
+        knows: &Permissions,
         now: u64,
     ) -> Result<ShownRank, Problem> {
         let change = begin(&mut self.connection)?;
@@ -371,7 +391,7 @@ impl Database {
         let rank = Rank {
             id: old.id,
             name: check_name(name, &ranks(&change)?, Some(id))?,
-            permissions,
+            permissions: &(permissions & knows) | &(&old.permissions - knows),
             position: old.position,
         };
         if rank.name != old.name || rank.permissions != old.permissions {

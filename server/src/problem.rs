@@ -15,6 +15,8 @@ pub enum Problem {
     Blocked,
     CodeInvalid,
     UsernameTaken,
+    PartTaken,
+    HaulClosed,
     WrongPassword,
     ResetInvalid,
     SignedOut,
@@ -67,6 +69,16 @@ impl Problem {
                 "username_taken",
                 "Somebody in this community already has this username. Your invite wasn't used. \
                  Start again and choose another username.",
+            ),
+            Self::PartTaken => (
+                StatusCode::CONFLICT,
+                "part_taken",
+                "Somebody else has this part of the haul now, or it was freed.",
+            ),
+            Self::HaulClosed => (
+                StatusCode::CONFLICT,
+                "haul_closed",
+                "This haul is closed, so it can't be changed any more.",
             ),
             // The same whether or not there is such a username.
             Self::WrongPassword => (

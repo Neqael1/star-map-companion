@@ -166,6 +166,10 @@ fn a_community_of_version_2_or_3_goes_on_with_everything_it_had() {
 
         let mut database = open(&folder);
         for (table, count, rows_before) in &kept {
+            if *table == "ranks" {
+                // An officer may do more since. Hauls have a test for that.
+                continue;
+            }
             assert_eq!(
                 &rows(&database.connection, table, *count),
                 rows_before,
@@ -175,9 +179,9 @@ fn a_community_of_version_2_or_3_goes_on_with_everything_it_had() {
         let version: usize = (database.connection)
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let made = backups(&folder);
-        assert!(made.last().unwrap().ends_with("-before-v4.db"), "{made:?}");
+        assert!(made.last().unwrap().ends_with("-before-v5.db"), "{made:?}");
         // Everybody is still signed in, and can be seen until they choose not to.
         assert_eq!(database.session(&token, NOW).unwrap().id, "a1");
         assert!(database.is_visible("a1").unwrap());

@@ -1,5 +1,6 @@
-//! The live connection: a stream that tells a member who is online and how
-//! their party is doing, as soon as that changes.
+//! The live connection: a stream that tells a member who is online, how their
+//! party is doing and that there is something new about hauls, as soon as that
+//! changes.
 //!
 //! All of it is in memory only and gone when the server stops. Who appears
 //! offline must not be given away, not even by a stream that says something at
@@ -50,9 +51,10 @@ const STREAMS: usize = if cfg!(test) { 40 } else { 400 };
 const PING: Duration = Duration::from_secs(25);
 /// What changes within this time is told together.
 const TOGETHER: Duration = Duration::from_millis(300);
-/// The same for ships and places alone. They change often, and each time the
-/// whole party is told everything, over a connection that may be somebody's home.
-const STATUSES_TOGETHER: Duration = Duration::from_secs(2);
+/// The same for ships, places and hauls alone. They change often, and each time
+/// whoever is concerned is told everything, over a connection that may be
+/// somebody's home.
+const MOST_TOGETHER: Duration = Duration::from_secs(2);
 /// How often to see for certain that the session hasn't ended.
 const RECHECK: Duration = Duration::from_secs(5 * 60);
 /// For a reader to take the next line. Nothing piles up meanwhile.
@@ -82,6 +84,11 @@ impl Live {
     }
 
     #[cfg(test)]
+    pub fn hauls(&self) -> u64 {
+        self.hub().hauls()
+    }
+
+    #[cfg(test)]
     pub fn changes(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
@@ -96,6 +103,14 @@ impl Live {
         };
         self.changed.send_replace(());
         result
+    }
+
+    /// Changes of hauls have reached this number. Everybody may know that. It
+    /// moves nothing else, so that nobody learns more from it.
+    pub fn tell_hauls(&self, revision: u64) {
+        if self.hub().tell_hauls(revision) {
+            self.changed.send_replace(());
+        }
     }
 
     /// Notice for as long as the server runs who has been gone for too long.
@@ -131,6 +146,8 @@ impl Live {
     /// Something in the database has changed. The caller still holds it, so no
     /// stream can open meanwhile with a session that is just ending.
     pub fn follow_changes(&self, database: &mut Database) {
+        // What can't be read now is told with the next change.
+        self.tell_hauls(database.haul_revision().unwrap_or_default());
         let new_password = database.take_new_password();
         let (accounts, sessions, has_parties) = {
             let hub = self.hub();
@@ -283,7 +300,7 @@ async fn follow(app: Arc<App>, caller: Caller, mut watching: Watching, lines: mp
 }
 
 /// Something is new since the reader was told: wait for what else is. Not for
-/// long, unless it is only about where others are.
+/// long, unless it is only about where others are or about hauls.
 async fn gather(
     live: &Live,
     account: &str,
@@ -291,7 +308,7 @@ async fn gather(
     changed: &mut watch::Receiver<()>,
     news: &Notify,
 ) {
-    let latest = Instant::now() + STATUSES_TOGETHER;
+    let latest = Instant::now() + MOST_TOGETHER;
     let may_wait = || {
         let state = live.hub().view(account);
         state.is_some_and(|state| state.may_wait(told))

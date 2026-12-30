@@ -129,7 +129,7 @@ fn officers_look_after_hauls_from_the_update_on() {
 
         let mut database = open(&folder);
         let made = backups(&folder);
-        assert_eq!(made, ["community-2026-12-27-120000-before-v5.db"]);
+        assert_eq!(made, ["community-2026-12-27-120000-before-v6.db"]);
         let ranks = database.ranks("a0").unwrap();
         let permissions = |id: &str| {
             let rank = ranks.iter().find(|rank| rank.id == id)?;

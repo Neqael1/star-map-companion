@@ -4,8 +4,11 @@
 mod caller;
 mod config;
 mod discord;
+mod feedback;
+mod github;
 mod guessable;
 mod guesses;
+mod https;
 mod limits;
 mod live;
 mod passwords;
@@ -21,6 +24,9 @@ mod web;
 #[cfg(test)]
 #[path = "../tests/common/discord.rs"]
 mod fake_discord;
+#[cfg(test)]
+#[path = "../tests/common/github.rs"]
+mod fake_github;
 #[cfg(test)]
 #[path = "../tests/common/folder.rs"]
 mod folder;
@@ -123,6 +129,7 @@ async fn run_until_stopped(config: Config) -> Result<(), String> {
     let data = config.data.clone();
     let app = Arc::new(App::new(config, database));
     let upkeep = tokio::spawn(upkeep(app.clone(), data));
+    let reports = tokio::spawn(feedback::keep(app.clone()));
     let live = app.store().live().clone();
     let keeper = tokio::spawn(live.clone().keep());
     let stop = async move {
@@ -133,6 +140,7 @@ async fn run_until_stopped(config: Config) -> Result<(), String> {
     serve::serve(listener, web::router(app), serve::CONNECTIONS, stop).await;
     upkeep.abort();
     keeper.abort();
+    reports.abort();
     println!("The server has stopped.");
     Ok(())
 }

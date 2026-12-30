@@ -19,6 +19,18 @@ pub fn clean(text: &str, limit: usize) -> String {
     cut.trim_end().to_owned()
 }
 
+/// Text of more than one line, as it is but for what could hide or reorder it.
+pub fn clean_lines(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    text.chars().filter(|it| is_harmless(*it)).collect()
+}
+
+/// Whether it may stay in text of more than one line.
+pub fn is_harmless(character: char) -> bool {
+    let is_layout = matches!(character, '\n' | '\t');
+    is_layout || !character.is_control() && !is_invisible(character)
+}
+
 /// How cleaned text looks, to compare it with other text: without a difference
 /// in case, and without what `clean` leaves although it may show nothing.
 pub fn look(text: &str) -> String {
@@ -87,6 +99,12 @@ mod tests {
         assert_eq!(clean("\u{200b}\u{feff}\u{7f}", 32), "");
         assert_eq!(clean("👩\u{200d}🚀", 32), "👩\u{200d}🚀");
         assert_eq!(clean("ab cd", 3), "ab");
+    }
+
+    #[test]
+    fn longer_text_keeps_its_layout() {
+        let text = "\u{1b}[31ma\r\n\n  b\tc\rd\u{202e}\u{0}";
+        assert_eq!(clean_lines(text), "[31ma\n\n  b\tc\nd");
     }
 
     #[test]

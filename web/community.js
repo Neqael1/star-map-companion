@@ -68,7 +68,8 @@ export function describe(status) {
   return view;
 }
 
-export function bindCommunity({ hidden }) {
+/** For `locate`, `showPlace` and `onMap`, see createCommunityLive. */
+export function bindCommunity({ hidden, locate, showPlace, onMap }) {
   const $ = (id) => document.getElementById(id);
   const open = $("open-community");
   open.hidden = hidden;
@@ -246,7 +247,17 @@ export function bindCommunity({ hidden }) {
   }
 
   const panel = createCommunityPanel({ root: $("community-panels"), call, recheck: () => check(true), settled: keepFocus });
-  const live = createCommunityLive({ root: $("community-live"), opener: open, call, changed: () => status && render(), settled: keepFocus });
+  const live = createCommunityLive({
+    root: $("community-live"), opener: open, call, changed: () => status && render(), settled: keepFocus, locate, onMap,
+    showPlace(id) {
+      dialog.close();
+      showPlace(id);
+    },
+    connectGame() {
+      dialog.close();
+      $("open-telemetry").click();
+    },
+  });
 
   open.addEventListener("click", () => {
     dialog.showModal();

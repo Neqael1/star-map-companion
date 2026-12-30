@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use super::{
     Account, Database, Role,
     activity::{self, Event},
-    begin, owners, role, role_name,
+    begin, owners,
+    private::PREFIX,
+    role, role_name,
 };
 use crate::{problem::Problem, secrets, text};
 
@@ -56,10 +58,17 @@ pub enum Act {
     Rank,
     MakeOwner,
     StepDown,
+    ResetPassword,
 }
 
 impl Act {
-    const ALL: [Self; 4] = [Self::Remove, Self::Rank, Self::MakeOwner, Self::StepDown];
+    const ALL: [Self; 5] = [
+        Self::Remove,
+        Self::Rank,
+        Self::MakeOwner,
+        Self::StepDown,
+        Self::ResetPassword,
+    ];
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -88,7 +97,7 @@ pub struct ShownRank {
 
 /// What `account` reads, from accounts and their ranks.
 pub const ACCOUNTS: &str = "SELECT accounts.id, accounts.name, role, ranks.id, ranks.name,
-     permissions, position, joined_at, last_seen_at
+     permissions, position, joined_at, last_seen_at, discord_id
      FROM accounts JOIN ranks ON ranks.id = accounts.rank";
 
 pub fn account(row: &Row) -> rusqlite::Result<Account> {
@@ -98,7 +107,9 @@ pub fn account(row: &Row) -> rusqlite::Result<Account> {
         id: row.get(3)?,
         name: row.get(4)?,
     };
+    let key: String = row.get(9)?;
     Ok(Account {
+        private: key.starts_with(PREFIX),
         id: row.get(0)?,
         name: row.get(1)?,
         role,
@@ -161,7 +172,7 @@ impl Account {
         match act {
             Act::Remove => self.need(Permission::RemoveMembers),
             Act::Rank => self.need(Permission::AssignRanks),
-            Act::MakeOwner | Act::StepDown => self.need_owner(),
+            Act::MakeOwner | Act::StepDown | Act::ResetPassword => self.need_owner(),
         }
     }
 
@@ -185,6 +196,12 @@ impl Account {
             Act::StepDown if !own => "Owners can only step down themselves.",
             Act::StepDown if owners < 2 => {
                 "You are the only owner. Make somebody else an owner first."
+            }
+            Act::ResetPassword if other.role == Role::Owner => {
+                "Only whoever runs the server can reset the password of an owner."
+            }
+            Act::ResetPassword if !other.private => {
+                "They sign in with Discord, so they have no password here."
             }
             _ => return Ok(()),
         };

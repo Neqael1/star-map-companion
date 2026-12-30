@@ -1,6 +1,6 @@
 [package]
 name = "star-map-server"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -15,6 +15,7 @@ publish = false
 test-discord = []
 
 [dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }
 axum = { version = "0.8", default-features = false, features = ["json", "query"] }
 getrandom = "0.4.3"
 http-body-util = "0.1"
@@ -33,6 +34,12 @@ webpki-roots = "1"
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "tokio"] }
 tokio = { version = "1", features = ["io-util", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
+
+# Without this, the tests take minutes to hash their passwords.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 lto = true

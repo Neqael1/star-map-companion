@@ -60,6 +60,7 @@ pub enum Event<'a> {
     RanksOrdered,
     OwnerMade,
     OwnerSteppedDown,
+    PasswordResetMade,
 }
 
 #[derive(Serialize)]

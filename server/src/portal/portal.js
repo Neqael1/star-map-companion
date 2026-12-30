@@ -1,6 +1,7 @@
 // The web portal: joining with an invite link, and looking after a community from any browser.
 // The session is a cookie this script can't read; the server decides what it allows.
 import { createCommunityPanel, may } from "./community-panel.js";
+import { bindForm, isSignInUrl, talkTo } from "./private-account.js";
 
 const CHECK_EVERY = 60_000;
 const ENDED = "Your sign-in has ended. Sign in again.";
@@ -34,16 +35,6 @@ export function pastedInvite(text, host) {
   return { problem: "That isn't a complete invite link. Copy the whole link and paste it again." };
 }
 
-/** Only the server's answer of a secure page, or one on this computer for testing, is gone to. */
-export function isSignInUrl(value) {
-  try {
-    const { protocol, hostname } = new URL(value);
-    return protocol === "https:" || protocol === "http:" && ["127.0.0.1", "localhost"].includes(hostname);
-  } catch {
-    return false;
-  }
-}
-
 /** Inviting comes first for whoever may. */
 export const portalSections = (account) => [may(account, "invite") && "invites", "members", "ranks", may(account, "view_log") && "activity", "account"].filter(Boolean);
 
@@ -60,28 +51,17 @@ export const shareData = (community, link) => ({ title: "Star Map Companion", te
 function start() {
   const $ = (id) => document.getElementById(id);
   const community = document.querySelector('meta[name="community"]').content;
+  // Whether the server also has accounts with only a username and a password.
+  const accounts = document.querySelector('meta[name="private-accounts"]').content === "on";
+  const api = talkTo(community);
   const invite = inviteFromPath(location.pathname);
-  const views = ["loading", "down", "sign-in", "welcome", "app"];
+  const views = ["loading", "down", "sign-in", "create", "welcome", "app"];
   let view = null;
   let account = null;
   let checks = 0; // Only the newest answer about who we are counts.
   let notice = "";
-
-  async function api(path, method = "GET", body) {
-    let response;
-    try {
-      response = await fetch("/v1" + path, {
-        method, cache: "no-store",
-        headers: { "x-star-map-api": "1", ...body && { "Content-Type": "application/json" } },
-        ...body && { body: JSON.stringify(body) },
-      });
-    } catch {
-      throw Object.assign(new Error("Can't reach " + community + ". Check your connection and try again."), { status: 0 });
-    }
-    const result = response.status === 204 ? {} : await response.json().catch(() => null);
-    if (response.ok && result) return result;
-    throw Object.assign(new Error(result?.message ?? community + " can't be reached right now."), { status: response.status });
-  }
+  let joining = null; // The invite a private account is being made with.
+  let another = false; // Somebody signed in wants to use the link with another account.
 
   /** As `api`, for what only somebody signed in may ask. */
   async function call(path, method, body) {
@@ -94,7 +74,7 @@ function start() {
   }
 
   const share = navigator.share ? (link) => navigator.share(shareData(community, link)) : null;
-  const panel = createCommunityPanel({ root: $("community-panels"), call, recheck: check, share, featureNew: true, subheading: "h3" });
+  const panel = createCommunityPanel({ root: $("community-panels"), call, recheck: check, share, featureNew: true, subheading: "h3", resetPasswords: accounts });
 
   const say = (id, text) => {
     // Unchanged text stays put, so a screen reader doesn't repeat it.
@@ -127,14 +107,19 @@ function start() {
 
   function signInPage() {
     const invited = Boolean(invite);
+    const choosing = !account || another;
     $("sign-title").textContent = invited ? "You're invited to " + community : community;
-    say("sign-about", invited ? community + " is a private community of Star Citizen players. Joining takes a Discord account." : "A private community of Star Citizen players.");
+    say("sign-about", invited ? community + " is a private community of Star Citizen players. " + (accounts ? "Join with Discord, or with only a username and a password." : "Joining takes a Discord account.") : "A private community of Star Citizen players.");
     $("signed-already").hidden = !account;
     say("signed-already-text", account ? "You're already signed in as " + account.name + "." : "");
-    $("sign-in").hidden = Boolean(account);
+    $("sign-again").hidden = $("sign-again-note").hidden = another;
+    $("sign-in").hidden = !choosing;
     $("sign-in").textContent = invited ? "Join with Discord" : "Sign in with Discord";
     $("paste-form").hidden = invited || Boolean(account);
-    $("privacy").hidden = Boolean(account);
+    $("private-join").hidden = !accounts || !invited || !choosing;
+    $("private-or").hidden = !accounts || invited || !choosing;
+    if (!accounts || !choosing || !invited) $("private-form").hidden = !accounts || !choosing;
+    $("privacy").hidden = !choosing;
     $("have-app").hidden = !invited;
     $("sign-notice").hidden = !notice;
     say("sign-notice", notice);
@@ -155,6 +140,10 @@ function start() {
       say("account-name", account.name);
       say("account-role", roleName(account));
       say("account-role-label", account.role === "owner" ? "Role" : "Rank");
+      const own = account.sign_in === "private";
+      $("password-part").hidden = !accounts || !own;
+      $("password-form").elements.username.value = own ? account.name : "";
+      say("delete-question", "Delete your account in " + community + "? This removes the account, your " + (own ? "username and password" : "Discord name and ID") + ", and your sign-ins on all devices. Copies can stay in the server's backups for up to 14 days. You'd need a new invite to join again.");
     }
     $("account").hidden = section !== "account";
     panel.show({ account, identity: account?.id ?? null, section: section && section !== "account" ? section : null, visible: true });
@@ -230,6 +219,26 @@ function start() {
     }
   }
 
+  /** Where the server says after a sign-in with a password. It is always this page again. */
+  function arrive({ url }) {
+    if (!["/", "/?joined=1"].includes(url)) throw new Error("The server's answer isn't one this page knows.");
+    location.assign(url);
+  }
+
+  function createWith(code) {
+    joining = code;
+    go("create");
+  }
+
+  /** The invite that was pasted. Otherwise says what is wrong with it. */
+  function readPasted() {
+    const pasted = pastedInvite($("paste").value, location.host);
+    say("paste-problem", pasted.problem ?? "");
+    $("paste").setAttribute("aria-invalid", String(Boolean(pasted.problem)));
+    if (pasted.problem) $("paste").focus();
+    return pasted.invite ?? null;
+  }
+
   async function copy(text, source, status) {
     try {
       await navigator.clipboard.writeText(text);
@@ -253,15 +262,45 @@ function start() {
   }
 
   $("sign-in").addEventListener("click", () => void signIn(invite));
-  $("sign-again").addEventListener("click", () => void signIn(invite));
+  $("sign-again").addEventListener("click", () => {
+    if (!accounts) return void signIn(invite);
+    another = true;
+    signInPage();
+    $("sign-in").focus();
+  });
   $("paste-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    const pasted = pastedInvite($("paste").value, location.host);
-    say("paste-problem", pasted.problem ?? "");
-    $("paste").setAttribute("aria-invalid", String(Boolean(pasted.problem)));
-    if (pasted.problem) $("paste").focus();
-    else void signIn(pasted.invite);
+    const pasted = readPasted();
+    if (pasted) void signIn(pasted);
   });
+  $("paste-create").addEventListener("click", () => {
+    const pasted = readPasted();
+    if (pasted) createWith(pasted);
+  });
+  $("create").addEventListener("click", () => createWith(invite));
+  $("create-back").addEventListener("click", () => {
+    creating.clear();
+    signInPage();
+  });
+  $("private-open").addEventListener("click", () => {
+    const form = $("private-form");
+    form.hidden = !form.hidden;
+    $("private-open").setAttribute("aria-expanded", String(!form.hidden));
+    if (!form.hidden) form.elements.username.focus();
+  });
+  bindForm($("private-form"), async ({ username, current }) => {
+    arrive(await api("/web/private/sign-in", "POST", { username, password: current, invite }));
+  });
+  const creating = bindForm($("create-form"), async ({ username, password }) => {
+    arrive(await api("/web/private/account", "POST", { username, password, invite: joining }));
+  });
+  const changing = bindForm($("password-form"), async ({ current, password }) => {
+    say("password-changed", "");
+    await call("/web/private/password", "POST", { current, new: password });
+    changing.clear();
+    say("password-changed", "Your password is changed. You're signed out everywhere else.");
+  });
+  $("password-form").addEventListener("input", () => say("password-changed", ""));
   $("paste").addEventListener("input", () => {
     say("paste-problem", "");
     $("paste").removeAttribute("aria-invalid");
@@ -312,6 +351,12 @@ function start() {
   document.addEventListener("visibilitychange", timed);
   window.addEventListener("online", timed);
 
+  if (accounts) {
+    $("paste-create").hidden = false;
+    say("sign-again-note", "For joining with another account, or for a link that makes you an owner.");
+    say("welcome-sign-in", "Sign in there the same way as here. No invite is needed for that.");
+    say("privacy", "With Discord, this community's server stores your Discord name and ID. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game is sent. Other members see your name, rank and when you joined, and the activity log keeps what was done for 90 days. Signing in here keeps this browser signed in for 7 days with a cookie.");
+  }
   void boot();
 }
 

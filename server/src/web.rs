@@ -1,6 +1,8 @@
 //! The routes. The app and the page for browsers talk JSON to most of them. A
 //! player's browser opens the sign-in and invite addresses.
 
+mod private;
+
 use std::{
     net::IpAddr,
     sync::{Arc, LazyLock, Once},
@@ -25,16 +27,17 @@ use tokio::time::timeout;
 use crate::{
     caller::{ATTEMPT_COOKIE, Caller, Portal, WEB_COOKIE, cookie, set_cookie},
     config::Config,
-    discord::Player,
+    guesses::Guesses,
     limits::{Crowding, Limiter, Rate, Shared, client_key},
+    passwords::Hashing,
     pending::{Attempt, FIRST_USE, Goal, Kept, PATIENCE, Pending, Ticket},
     portal,
     problem::Problem,
     secrets::{self, Hash},
     serve::Peer,
     store::{
-        Account, DAY, Database, Invite, Page, Permission, Permissions, Role, ShownRank, Store,
-        WEB_SESSION_DAYS,
+        Account, DAY, Database, Entrant, Invite, Member, Page, Permission, Permissions, Reset,
+        Role, ShownRank, Store, WEB_SESSION_DAYS,
     },
     text,
 };
@@ -56,8 +59,8 @@ const BODY_TIME: Duration = Duration::from_secs(5);
 const AT_ONCE_CLIENT: usize = 16;
 const AT_ONCE_NETWORK: usize = 48;
 
-/// A sign-in takes three requests, and one more for each wrong invite. On the web
-/// it takes two, and a wrong invite starts it again.
+/// A sign-in takes four requests at most, and one more for each wrong invite or
+/// password. On the web it takes two, and a wrong invite starts it again.
 const SIGN_IN_CLIENT: Rate = Rate {
     burst: 20.0,
     per_second: 1.0 / 3.0,
@@ -66,7 +69,7 @@ const SIGN_IN_NETWORK: Rate = Rate {
     burst: 40.0,
     per_second: 2.0 / 3.0,
 };
-/// Opening the page for the first time takes up to fifteen.
+/// Opening the page for the first time takes up to sixteen.
 const OTHER_CLIENT: Rate = Rate {
     burst: 240.0,
     per_second: 4.0,
@@ -89,6 +92,8 @@ pub struct App {
     sign_in_limit: Limiter,
     other_limit: Limiter,
     discord_limit: Shared,
+    guesses: Guesses,
+    hashing: Hashing,
     crowding: Crowding,
     told_no_client: Once,
     told_overlooked: Once,
@@ -107,6 +112,8 @@ impl App {
             sign_in_limit: Limiter::new(SIGN_IN_CLIENT, SIGN_IN_NETWORK),
             other_limit: Limiter::new(OTHER_CLIENT, OTHER_NETWORK),
             discord_limit: Shared::new(DISCORD),
+            guesses: Guesses::new(),
+            hashing: Hashing::new(),
             crowding: Crowding::new(AT_ONCE_CLIENT, AT_ONCE_NETWORK),
             told_no_client: Once::new(),
             told_overlooked: Once::new(),
@@ -131,6 +138,7 @@ impl App {
         for limit in [&self.sign_in_limit, &self.other_limit] {
             limit.tidy(Instant::now());
         }
+        self.guesses.tidy(Instant::now());
     }
 
     fn now(&self) -> u64 {
@@ -184,7 +192,8 @@ pub fn unix_time() -> u64 {
 }
 
 pub fn router(app: Arc<App>) -> Router {
-    let api = Router::new()
+    let (portal, private) = (app.config.portal, app.config.private);
+    let mut api = Router::new()
         .route("/v1/session", post(finish_sign_in).delete(sign_out))
         .route("/v1/sessions", delete(sign_out_everywhere))
         .route("/v1/me", get(me).delete(delete_me))
@@ -198,16 +207,21 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/ranks/{id}", put(change_rank).delete(delete_rank))
         .route("/v1/log", get(activity))
         .route("/v1/blocked", get(blocked))
-        .route("/v1/blocked/{id}", delete(unblock))
-        .route_layer(middleware::from_fn(check_version));
-    let pages = if app.config.portal {
-        let sign_in = Router::new()
-            .route("/v1/web/sign-in", post(start_web_sign_in))
-            .route_layer(middleware::from_fn(check_version));
-        portal::routes(&app.config.name).merge(sign_in)
-    } else {
-        Router::new().route("/invite/{code}", get(invite_page))
-    };
+        .route("/v1/blocked/{id}", delete(unblock));
+    if portal || private {
+        api = api.route("/v1/web/sign-in", post(start_web_sign_in));
+    }
+    if private {
+        api = api.merge(private::routes(portal)).route(
+            "/v1/accounts/{id}/password-reset",
+            post(private::make_reset),
+        );
+    }
+    let api = api.route_layer(middleware::from_fn(check_version));
+    let mut pages = portal::routes(&app.config.name, portal, private);
+    if !portal {
+        pages = pages.route("/invite/{code}", get(invite_page));
+    }
     Router::new()
         .route("/healthz", get(health))
         .route("/v1/status", get(status))
@@ -237,11 +251,11 @@ async fn guard(
     let path = request.uri().path();
     let for_browser = matches!(path, "/v1/sign-in" | "/v1/discord/callback")
         || path.starts_with("/invite/")
+        || path.starts_with("/reset/")
         || path == "/" && app.config.portal;
-    let signing_in = matches!(
-        path,
-        "/v1/sign-in" | "/v1/web/sign-in" | "/v1/discord/callback"
-    ) || path == "/v1/session" && request.method() == Method::POST;
+    let signing_in = matches!(path, "/v1/sign-in" | "/v1/discord/callback")
+        || path.starts_with("/v1/web/")
+        || path == "/v1/session" && request.method() == Method::POST;
     let client = app.config.proxies.client(peer, request.headers());
     if app.config.proxies.is_overlooked(peer, request.headers()) {
         // The one address that is ever logged, and it is never a player's.
@@ -391,26 +405,75 @@ struct Start {
     challenge: String,
 }
 
+const INCOMPLETE: Problem =
+    Problem::BadRequest("This sign-in address is incomplete. Start again in Star Map Companion.");
+
+impl Start {
+    fn goal(self) -> Result<Goal, Problem> {
+        let complete = self.port >= 1024
+            && secrets::is_well_formed(&self.state)
+            && secrets::is_well_formed(&self.challenge);
+        let Self {
+            port,
+            state,
+            challenge,
+        } = self;
+        let goal = Goal::App {
+            port,
+            state,
+            challenge,
+        };
+        complete.then_some(goal).ok_or(INCOMPLETE)
+    }
+}
+
+/// Where a sign-in that one of our pages asks for ends: in the app if it began
+/// there, else in this browser.
+fn goal(
+    app: &App,
+    caller: Caller,
+    invite: Option<String>,
+    start: Option<Start>,
+) -> Result<Goal, Problem> {
+    if let Some(start) = start.filter(|_| app.config.private) {
+        return start.goal();
+    }
+    if !app.config.portal {
+        return Err(Problem::NotFound);
+    }
+    let invite = invite.filter(|invite| !invite.trim().is_empty());
+    let too_long = |invite: &String| invite.chars().count() > INVITE_LIMIT;
+    if invite.as_ref().is_some_and(too_long) {
+        return Err(Problem::BadRequest("This invite link is too long."));
+    }
+    // Discord sends the browser back without this cookie, as it comes from
+    // another site then. So the session to replace is noted now.
+    let replaces = web_session(caller);
+    Ok(Goal::Web { invite, replaces })
+}
+
+fn web_session(caller: Caller) -> Option<Hash> {
+    match caller {
+        Caller::Web(session) => Some(session),
+        Caller::App(_) | Caller::Nobody => None,
+    }
+}
+
 async fn start_sign_in(
     State(app): State<Arc<App>>,
     Extension(client): Extension<Client>,
     start: Result<Query<Start>, QueryRejection>,
 ) -> Response {
-    let start = start.ok().map(|Query(start)| start).filter(|start| {
-        start.port >= 1024
-            && secrets::is_well_formed(&start.state)
-            && secrets::is_well_formed(&start.challenge)
-    });
-    let Some(start) = start else {
-        return problem_page(Problem::BadRequest(
-            "This sign-in address is incomplete. Start again in Star Map Companion.",
-        ));
+    let start = start.map_err(|_| INCOMPLETE);
+    let goal = match start.and_then(|Query(start)| start.goal()) {
+        Ok(goal) => goal,
+        Err(problem) => return problem_page(problem),
     };
-    let goal = Goal::App {
-        port: start.port,
-        state: start.state,
-        challenge: start.challenge,
-    };
+    if app.config.private {
+        // The page sends the rest of its address back once the player has
+        // chosen how to sign in.
+        return portal::sign_in_page(&app.config.name);
+    }
     match begin(&app, client, goal) {
         Some((cookie, url)) => (cookie, Redirect::to(&url)).into_response(),
         None => problem_page(Problem::Unavailable),
@@ -457,6 +520,7 @@ fn web_cookie(value: &str, seconds: u64) -> SetCookie {
 #[derive(Deserialize)]
 struct WebStart {
     invite: Option<String>,
+    app: Option<Start>,
 }
 
 /// Only for our own page, so that no other can sign somebody in here.
@@ -466,20 +530,9 @@ async fn start_web_sign_in(
     Portal(caller): Portal,
     request: Request,
 ) -> Result<Response, Problem> {
-    let WebStart { invite } = body(request).await?;
-    let invite = invite.filter(|invite| !invite.trim().is_empty());
-    let too_long = |invite: &String| invite.chars().count() > INVITE_LIMIT;
-    if invite.as_ref().is_some_and(too_long) {
-        return Err(Problem::BadRequest("This invite link is too long."));
-    }
-    // Discord sends the browser back without this cookie, as it comes from
-    // another site then. So the session to replace is noted now.
-    let replaces = match caller {
-        Caller::Web(session) => Some(session),
-        Caller::App(_) | Caller::Nobody => None,
-    };
+    let WebStart { invite, app: start } = body(request).await?;
     // Whether the invite works is only told to who has signed in at Discord.
-    let goal = Goal::Web { invite, replaces };
+    let goal = goal(&app, caller, invite, start)?;
     let (cookie, url) = begin(&app, client, goal).ok_or(Problem::Unavailable)?;
     Ok((cookie, Json(json!({ "url": url }))).into_response())
 }
@@ -513,7 +566,7 @@ async fn back_from_discord(
         };
         return problem_page_with(Problem::CodeInvalid, way_back);
     };
-    let player = match (code, error) {
+    let who = match (code, error) {
         // Only counted here, so that nobody can use this up for others without
         // going through a whole sign-in each time.
         (Some(_), None) if app.discord_limit.check(Instant::now()).is_err() => {
@@ -527,7 +580,7 @@ async fn back_from_discord(
             let identified =
                 tokio::spawn(async move { discord.identify(&code, &attempt.verifier).await });
             match identified.await {
-                Ok(Ok(player)) => Ok(player),
+                Ok(Ok(player)) => Ok(Entrant::Discord(player)),
                 Ok(Err(problem)) => {
                     eprintln!("A sign-in failed. {problem}");
                     Err("failed")
@@ -543,26 +596,26 @@ async fn back_from_discord(
             port,
             state,
             challenge,
-        } => back_to_app(&app, port, &state, challenge, player).into_response(),
-        Goal::Web { invite, replaces } => back_to_page(&app, invite, replaces, player).await,
+        } => Redirect::to(&app_address(&app, port, &state, challenge, who)).into_response(),
+        Goal::Web { invite, replaces } => back_to_page(&app, invite, replaces, who).await,
     };
     (attempt_cookie("", 0), answer).into_response()
 }
 
-/// Send the browser on to the app, with a one-time code or what went wrong.
-fn back_to_app(
+/// Where the browser goes on to the app, with a one-time code or what went wrong.
+fn app_address(
     app: &App,
     port: u16,
     state: &str,
     challenge: String,
-    player: Result<Player, &str>,
-) -> Redirect {
-    let code = player.and_then(|player| {
+    who: Result<Entrant, &str>,
+) -> String {
+    let code = who.and_then(|who| {
         let (code, now) = (secrets::secret(), app.now());
         let ticket = Kept {
             made: now,
             lasts: FIRST_USE,
-            item: Ticket { player, challenge },
+            item: Ticket { who, challenge },
         };
         let kept = app.tickets.keep(&code, now, ticket);
         kept.then_some(code).ok_or("failed")
@@ -578,9 +631,7 @@ fn back_to_app(
     let issuer = serde_urlencoded::to_string(issuer).expect("text always fits in a form");
     // Always this computer, whatever the request said. The state was checked to
     // need no escaping.
-    Redirect::to(&format!(
-        "http://127.0.0.1:{port}/signed-in?{outcome}&state={state}&{issuer}"
-    ))
+    format!("http://127.0.0.1:{port}/signed-in?{outcome}&state={state}&{issuer}")
 }
 
 /// Sign the browser in here, and send it to our page. What went wrong is told
@@ -589,14 +640,14 @@ async fn back_to_page(
     app: &App,
     invite: Option<String>,
     replaces: Option<Hash>,
-    player: Result<Player, &str>,
+    who: Result<Entrant, &str>,
 ) -> Response {
     let now = app.now();
-    let signed_in = match player {
+    let signed_in = match who {
         Err(problem) => Err(problem),
-        Ok(player) => app
+        Ok(who) => app
             .store
-            .run(move |database| database.sign_in_on_web(&player, invite.as_deref(), replaces, now))
+            .run(move |database| database.sign_in_on_web(who, invite.as_deref(), replaces, now))
             .await
             .map_err(|problem| match problem {
                 Problem::InviteRequired => "invite_required",
@@ -607,12 +658,17 @@ async fn back_to_page(
     };
     match signed_in {
         Ok((secret, joined)) => {
-            let to = if joined { "/?joined=1" } else { "/" };
-            let seconds = WEB_SESSION_DAYS * DAY / 1000;
-            (web_cookie(&secret, seconds), Redirect::to(to)).into_response()
+            let (cookie, to) = arrived(&secret, joined);
+            (cookie, Redirect::to(to)).into_response()
         }
         Err(problem) => Redirect::to(&format!("/?problem={problem}")).into_response(),
     }
+}
+
+/// The cookie for a browser that is signed in now, and where it goes on.
+fn arrived(secret: &str, joined: bool) -> (SetCookie, &'static str) {
+    let to = if joined { "/?joined=1" } else { "/" };
+    (web_cookie(secret, WEB_SESSION_DAYS * DAY / 1000), to)
 }
 
 #[derive(Deserialize)]
@@ -654,12 +710,12 @@ async fn finish_sign_in(
     if secrets::challenge(&finish.verifier) != ticket.item.challenge {
         return Err(Problem::CodeInvalid);
     }
-    let player = ticket.item.player.clone();
+    let who = ticket.item.who.clone();
     let device = text::clean(&finish.device, DEVICE_LIMIT);
     let invite = finish.invite.filter(|invite| !invite.trim().is_empty());
     let signed_in = app
         .store
-        .run(move |database| database.sign_in(&player, invite.as_deref(), &device, now))
+        .run(move |database| database.sign_in(who, invite.as_deref(), &device, now))
         .await;
     let needs_invite = matches!(
         signed_in,
@@ -679,9 +735,21 @@ async fn finish_sign_in(
 
 // For signed-in players
 
-async fn me(State(app): State<Arc<App>>, caller: Caller) -> Result<Json<Account>, Problem> {
-    app.signed_in(caller, |_, account, _| Ok(Json(account)))
-        .await
+#[derive(Serialize)]
+struct Me {
+    #[serde(flatten)]
+    account: Account,
+    sign_in: &'static str,
+}
+
+async fn me(State(app): State<Arc<App>>, caller: Caller) -> Result<Json<Me>, Problem> {
+    let account = app.signed_in(caller, |_, account, _| Ok(account)).await?;
+    let sign_in = if account.private {
+        "private"
+    } else {
+        "discord"
+    };
+    Ok(Json(Me { account, sign_in }))
 }
 
 /// The answer when a session is over. A browser forgets its cookie, which our
@@ -748,6 +816,10 @@ pub fn invite_link(public_url: &str, invite: &Invite) -> String {
     format!("{public_url}/invite/{}", invite.code)
 }
 
+pub fn reset_link(public_url: &str, reset: &Reset) -> String {
+    format!("{public_url}/reset/{}", reset.code)
+}
+
 async fn invites(State(app): State<Arc<App>>, caller: Caller) -> Result<Json<Value>, Problem> {
     let now = app.now();
     let invites = app
@@ -804,11 +876,14 @@ async fn delete_invite(
 }
 
 async fn accounts(State(app): State<Arc<App>>, caller: Caller) -> Result<Json<Value>, Problem> {
-    let accounts = app
+    let mut accounts = app
         .signed_in(caller, |database, account, _| {
             database.accounts(&account.id)
         })
         .await?;
+    if !app.config.private {
+        accounts = accounts.into_iter().map(Member::without_password).collect();
+    }
     Ok(Json(json!({ "accounts": accounts })))
 }
 

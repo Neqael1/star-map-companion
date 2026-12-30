@@ -585,6 +585,11 @@ async fn the_files_of_the_page_are_served_and_can_be_kept() {
             "text/javascript; charset=utf-8",
             "no-cache",
         ),
+        (
+            "/private-account.js",
+            "text/javascript; charset=utf-8",
+            "no-cache",
+        ),
         ("/portal.css", "text/css; charset=utf-8", "no-cache"),
         (
             "/fonts/barlow-400.woff2",
@@ -651,6 +656,7 @@ async fn without_the_portal_nothing_of_it_is_there() {
         "/",
         "/portal.js",
         "/community-panel.js",
+        "/private-account.js",
         "/portal.css",
         "/fonts/barlow-400.woff2",
     ] {

@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#181f26">
+<meta name="community" content="{community}">
+<meta name="description" content="{description}">
+<title>{title}</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/portal.css">
+<script type="module" src="/sign-in.js"></script>
+</head>
+<body>
+<main>
+  <noscript>
+    <h1>{community}</h1>
+    <p>This page needs JavaScript. Turn it on for this address and start again in Star Map Companion.</p>
+  </noscript>
+
+  <section id="view-sign-in" class="view">
+    <h1 tabindex="-1">Sign in to {community}</h1>
+    <p>This signs in Star Map Companion on this computer.</p>
+    <p id="sign-notice" class="warning" role="alert"></p>
+    <button type="button" id="sign-in" class="button primary wide">Sign in with Discord</button>
+    <p class="or">or with a private account</p>
+    <form id="private-form" class="view" aria-label="Sign in with a private account" novalidate>
+      <label class="field">Username<input name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" aria-describedby="private-problem"></label>
+      <label class="field">Password<input name="current" type="password" autocomplete="current-password" aria-describedby="private-problem"></label>
+      <p id="private-problem" class="warning" role="alert"></p>
+      <div class="actions">
+        <button type="submit" class="button">Sign in</button>
+        <button type="button" class="button quiet" data-show>Show password</button>
+      </div>
+      <p class="note">Forgot your password? Ask an owner of the community for a link to set a new one.</p>
+    </form>
+    <div class="view divided">
+      <p>New here? You can also join without Discord, with only a username and a password. Star Map Companion then sends your invite, or asks you for it.</p>
+      <button type="button" id="create" class="button wide">Create a private account</button>
+    </div>
+    <p class="note">With Discord, this community's server stores your Discord name and ID. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game is sent. Other members see your name, rank and when you joined, and the activity log keeps what was done for 90 days.</p>
+  </section>
+
+  <section id="view-create" class="view" hidden>
+    <h1 tabindex="-1">Create a private account</h1>
+    <p>It is only a username and a password, for {community} alone. The other members see the username, and it can't be changed later.</p>
+    <p><strong>Save the password</strong>, for example in a password manager. The server doesn't know your email address, so if you forget the password, only an owner of the community can help you set a new one.</p>
+    <form id="create-form" class="view" novalidate>
+      <label class="field">Username<input name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" aria-describedby="create-username-note create-problem"></label>
+      <p id="create-username-note" class="note">3 to 24 letters, digits, or _ - .</p>
+      <label class="field">Password<input name="password" type="password" autocomplete="new-password" aria-describedby="create-password-note create-problem"></label>
+      <p id="create-password-note" class="note">At least 10 characters. A few words in a row are easy to remember and hard to guess.</p>
+      <label class="field">Password again<input name="again" type="password" autocomplete="new-password" aria-describedby="create-problem"></label>
+      <p id="create-problem" class="warning" role="alert"></p>
+      <button type="submit" class="button primary wide">Create account</button>
+      <div class="actions">
+        <button type="button" class="button quiet" data-show>Show passwords</button>
+        <button type="button" id="create-back" class="button quiet">Back</button>
+      </div>
+    </form>
+  </section>
+</main>
+</body>
+</html>

@@ -126,6 +126,16 @@ async fn ask(address: SocketAddr, request: String) -> String {
     answer
 }
 
+/// Send something as a script on the server's own page does.
+async fn post(address: SocketAddr, path: &str, body: &str) -> String {
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: a\r\nx-star-map-api: 1\r\nOrigin: {PUBLIC_URL}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    ask(address, request).await
+}
+
 async fn get(address: SocketAddr, path: &str, headers: &str) -> String {
     let request = format!("GET {path} HTTP/1.1\r\nHost: a\r\n{headers}\r\n");
     ask(address, request).await
@@ -160,7 +170,8 @@ async fn the_server_starts_answers_and_stops() {
     let run = |arguments: &[&str]| command(&folder, address, arguments).output().unwrap();
     assert!(!run(&["healthcheck"]).status.success());
 
-    let server = Server::start(&mut command(&folder, address, &[]));
+    let mut only_discord = command(&folder, address, &[]);
+    let server = Server::start(only_discord.env("PASSWORD_SIGN_IN", "off"));
     let link = server.wait_for(PUBLIC_URL);
     assert!(run(&["healthcheck"]).status.success());
     assert!(get(address, "/v1/status", "").await.contains("\"min\":1"));
@@ -204,6 +215,72 @@ async fn the_server_starts_answers_and_stops() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_password_is_set_anew_and_nothing_of_it_is_logged() {
+    let folder = Folder::new();
+    let address = free_address();
+    let run = |arguments: &[&str]| command(&folder, address, arguments).output().unwrap();
+    let server = Server::start(&mut command(&folder, address, &[]));
+    let link = server.wait_for(PUBLIC_URL);
+
+    let secret = "a".repeat(43);
+    let path = format!("/v1/sign-in?port=4173&state={secret}&challenge={secret}");
+    let page = get(address, &path, "").await;
+    assert!(page.starts_with("HTTP/1.1 200") && !page.contains(&secret));
+
+    let (first, second) = ("the very first one", "quite another one");
+    let body = format!(r#"{{"username":"Zaphod","password":"{first}","invite":"{link}"}}"#);
+    let answer = post(address, "/v1/web/private/account", &body).await;
+    assert!(answer.contains(r#"{"url":"/?joined=1"}"#), "{answer}");
+    let cookie = header(&answer, "set-cookie").split(';').next().unwrap();
+    let cookie = cookie.split_once('=').unwrap().1.to_owned();
+    let log_in = async |name: &str, password: &str| {
+        let body = format!(r#"{{"username":"{name}","password":"{password}"}}"#);
+        post(address, "/v1/web/private/sign-in", &body).await
+    };
+    let refused = log_in("Zaphod", second).await;
+    assert!(refused.contains("wrong_password"), "{refused}");
+    let refused = log_in("Trillian", second).await;
+    assert!(refused.contains("wrong_password"), "{refused}");
+
+    // Whoever runs the server can help also an owner, by ID or username.
+    let owners = text(&run(&["owners"]));
+    let id = owners.strip_suffix("  Zaphod\n").unwrap();
+    let code = |output: Output| {
+        assert!(output.status.success(), "{}", text(&output));
+        let text = text(&output);
+        let link = text.trim().lines().last().unwrap().to_owned();
+        let code = link.strip_prefix("https://starmap.example.org/reset/");
+        code.unwrap().to_owned()
+    };
+    let replaced = code(run(&["reset-password", "zaphod"]));
+    let code = code(run(&["reset-password", id]));
+    let refused = run(&["reset-password", "nobody"]);
+    assert!(!refused.status.success());
+    let told = "There is no account with this ID or username.\n";
+    assert_eq!(text(&refused), told);
+    let mut off = command(&folder, address, &["reset-password", id]);
+    let refused = off.env("PASSWORD_SIGN_IN", "off").output().unwrap();
+    assert!(!refused.status.success() && !text(&refused).contains("/reset/"));
+
+    get(address, &format!("/reset/{code}"), "").await;
+    let reset = async |code: &str| {
+        let body = format!(r#"{{"code":"{code}","password":"{second}"}}"#);
+        post(address, "/v1/web/private/reset", &body).await
+    };
+    assert!(reset(&replaced).await.contains("reset_invalid"));
+    assert!(reset(&code).await.contains(r#""username":"Zaphod""#));
+    assert!(reset(&code).await.contains("reset_invalid"));
+    assert!(log_in("Zaphod", first).await.contains("wrong_password"));
+    assert!(log_in("Zaphod", second).await.contains(r#"{"url":"/"}"#));
+
+    let log = server.stop().to_lowercase();
+    let secrets = [first, second, &replaced, &code, &cookie, id];
+    for secret in secrets.into_iter().chain(["zaphod", "trillian", "argon2"]) {
+        assert!(!log.contains(&secret.to_lowercase()), "{log}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_forgotten_proxy_is_named_once() {
     let folder = Folder::new();
     let address = free_address();
@@ -235,7 +312,9 @@ async fn a_player_stays_signed_in_across_a_restart() {
     let address = free_address();
     let start = || {
         let mut command = command(&folder, address, &[]);
-        Server::start(command.env("TEST_DISCORD_URL", &discord.url))
+        command.env("TEST_DISCORD_URL", &discord.url);
+        // Straight to Discord, without a page to choose on.
+        Server::start(command.env("PASSWORD_SIGN_IN", "off"))
     };
     let server = start();
     let link = server.wait_for(PUBLIC_URL);

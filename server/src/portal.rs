@@ -1,5 +1,6 @@
-//! The page where members sign in with any browser. Its files are part of the
-//! program; `portal/` has them.
+//! The page where members sign in with any browser, and those for signing in to
+//! the app and for setting a new password. Their files are part of the program;
+//! `portal/` has them.
 
 use axum::{
     Router,
@@ -11,41 +12,81 @@ use axum::{
 use crate::{secrets, text};
 
 const DOCUMENT: &str = include_str!("portal/index.html");
+const SIGN_IN: &str = include_str!("portal/sign-in.html");
+const RESET: &str = include_str!("portal/reset.html");
 const SCRIPT: &str = "text/javascript; charset=utf-8";
 const FONT: &str = "font/woff2";
 
-/// Address, type and content.
-const FILES: [(&str, &str, &[u8]); 7] = [
-    ("/portal.js", SCRIPT, include_bytes!("portal/portal.js")),
+/// Which pages need a file.
+#[derive(Clone, Copy)]
+enum For {
+    Portal,
+    /// Those for private accounts, which are also there without the portal.
+    Private,
+    All,
+}
+
+/// Address, type, content and use.
+const FILES: [(&str, &str, &[u8], For); 10] = [
+    (
+        "/portal.js",
+        SCRIPT,
+        include_bytes!("portal/portal.js"),
+        For::Portal,
+    ),
     (
         "/community-panel.js",
         SCRIPT,
         include_bytes!("portal/community-panel.js"),
+        For::Portal,
+    ),
+    (
+        "/private-account.js",
+        SCRIPT,
+        include_bytes!("portal/private-account.js"),
+        For::All,
+    ),
+    (
+        "/sign-in.js",
+        SCRIPT,
+        include_bytes!("portal/sign-in.js"),
+        For::Private,
+    ),
+    (
+        "/reset.js",
+        SCRIPT,
+        include_bytes!("portal/reset.js"),
+        For::Private,
     ),
     (
         "/portal.css",
         "text/css; charset=utf-8",
         include_bytes!("portal/portal.css"),
+        For::All,
     ),
     (
         "/fonts/barlow-400.woff2",
         FONT,
         include_bytes!("portal/fonts/barlow-400.woff2"),
+        For::All,
     ),
     (
         "/fonts/barlow-500.woff2",
         FONT,
         include_bytes!("portal/fonts/barlow-500.woff2"),
+        For::All,
     ),
     (
         "/fonts/barlow-600.woff2",
         FONT,
         include_bytes!("portal/fonts/barlow-600.woff2"),
+        For::All,
     ),
     (
         "/fonts/barlow-condensed-600.woff2",
         FONT,
         include_bytes!("portal/fonts/barlow-condensed-600.woff2"),
+        For::All,
     ),
 ];
 
@@ -76,24 +117,58 @@ const HEADERS: [(HeaderName, &str); 4] = [
     (HeaderName::from_static("permissions-policy"), PERMISSIONS),
 ];
 
-/// The page's addresses. The page for an invite is made without looking at the
-/// invite, so that it can't give away whether that works.
-pub fn routes<S: Clone + Send + Sync + 'static>(community: &str) -> Router<S> {
-    let home = document(
-        community,
-        community,
-        &format!("Sign in to {community}, a private community of Star Citizen players."),
-    );
-    let invite = document(
-        community,
-        &format!("You're invited to {community}"),
-        "Join this private community of Star Citizen players with your Discord account.",
-    );
+/// The addresses of the pages that are turned on, and of their files. The pages
+/// for an invite and for a new password are made without looking at the code, so
+/// that they can't give away whether it works.
+pub fn routes<S: Clone + Send + Sync + 'static>(
+    community: &str,
+    portal: bool,
+    private: bool,
+) -> Router<S> {
     let show = |document: String| get(async move || (HEADERS, Html(document)));
-    let mut routes = Router::new()
-        .route("/", show(home))
-        .route("/invite/{code}", show(invite));
-    for (path, kind, content) in FILES {
+    let mut routes = Router::new();
+    if portal {
+        let home = document(
+            DOCUMENT,
+            community,
+            community,
+            &format!("Sign in to {community}, a private community of Star Citizen players."),
+            private,
+        );
+        let invite = document(
+            DOCUMENT,
+            community,
+            &format!("You're invited to {community}"),
+            if private {
+                "Join this private community of Star Citizen players."
+            } else {
+                "Join this private community of Star Citizen players with your Discord account."
+            },
+            private,
+        );
+        routes = routes
+            .route("/", show(home))
+            .route("/invite/{code}", show(invite));
+    }
+    if private {
+        let reset = document(
+            RESET,
+            community,
+            &format!("Set a new password for {community}"),
+            &format!("For your private account in {community}."),
+            private,
+        );
+        routes = routes.route("/reset/{code}", show(reset));
+    }
+    for (path, kind, content, used) in FILES {
+        let needed = match used {
+            For::Portal => portal,
+            For::Private => private,
+            For::All => portal || private,
+        };
+        if !needed {
+            continue;
+        }
         let tag = format!("\"{}\"", secrets::fingerprint(content));
         routes = routes.route(
             path,
@@ -103,14 +178,33 @@ pub fn routes<S: Clone + Send + Sync + 'static>(community: &str) -> Router<S> {
     routes
 }
 
-fn document(community: &str, title: &str, description: &str) -> String {
+/// The page the app opens. It reads for itself what the app put in its address.
+pub fn sign_in_page(community: &str) -> Response {
+    let page = document(
+        SIGN_IN,
+        community,
+        &format!("Sign in to {community}"),
+        &format!("Sign in to {community} for Star Map Companion."),
+        true,
+    );
+    (HEADERS, Html(page)).into_response()
+}
+
+fn document(
+    template: &str,
+    community: &str,
+    title: &str,
+    description: &str,
+    private: bool,
+) -> String {
     let values = [
+        ("{private}", if private { "on" } else { "off" }),
         ("{title}", title),
         ("{description}", description),
         ("{community}", community),
     ]
     .map(|(name, value)| (name, text::escape(value)));
-    fill(DOCUMENT, &values)
+    fill(template, &values)
 }
 
 /// Put the values in the place of their names, in one pass: a name inside a

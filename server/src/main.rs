@@ -4,7 +4,9 @@
 mod caller;
 mod config;
 mod discord;
+mod guesses;
 mod limits;
+mod passwords;
 mod pending;
 mod portal;
 mod problem;
@@ -50,6 +52,8 @@ Usage: star-map-server             run the server
        star-map-server owner-invite    make a new invite link for an owner
        star-map-server owners          list the owners and their IDs
        star-map-server end-owner <id>  make an owner a plain member
+       star-map-server reset-password <id or username>
+                                       make a link to set a new password
        star-map-server restore         list the backups
        star-map-server restore <name>  go back to a backup
        star-map-server healthcheck     ask the running server if it is well
@@ -65,6 +69,7 @@ fn main() -> ExitCode {
         ["owner-invite"] => owner_invite(),
         ["owners"] => list_owners(),
         ["end-owner", id] => end_owner(id),
+        ["reset-password", account] => reset_password(account),
         ["restore"] => list_backups(),
         ["restore", name] => restore(name),
         ["healthcheck"] => healthcheck(),
@@ -206,6 +211,27 @@ fn end_owner(id: &str) -> Result<(), String> {
             _ => "Nothing was changed.",
         })?;
     println!("They are a plain member now. The other owners can remove them in the app.");
+    Ok(())
+}
+
+fn reset_password(account: &str) -> Result<(), String> {
+    let public_url = config::public_url(&environment)?;
+    if !config::private(&environment)? {
+        return Err("PASSWORD_SIGN_IN is \"off\", so nobody can sign in with a password.".into());
+    }
+    let now = unix_time();
+    let reset = Database::open(&config::data(&environment), now)?
+        .make_any_reset(account, now)
+        .map_err(|problem| match problem {
+            Problem::NotFound => "There is no account with this ID or username.",
+            Problem::NotAllowed(reason) => reason,
+            _ => "No link could be made.",
+        })?;
+    println!(
+        "Whoever opens this link can set a new password for the account, which signs it out \
+         everywhere else. It works once, for 24 hours, and replaces any earlier one:\n{}",
+        web::reset_link(&public_url, &reset)
+    );
     Ok(())
 }
 

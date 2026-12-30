@@ -133,8 +133,7 @@ impl Discord {
             self.revoke(&token).await;
         }
         let user: User = user?;
-        if !(1..=20).contains(&user.id.len()) || !user.id.bytes().all(|byte| byte.is_ascii_digit())
-        {
+        if !is_id(&user.id) {
             return Err("Discord's answer made no sense.".into());
         }
         let name = [user.global_name.as_deref(), Some(&user.username)]
@@ -220,6 +219,11 @@ impl Discord {
         let answer = Limited::new(response.into_body(), ANSWER_LIMIT);
         Ok(answer.collect().await.map_err(unreachable)?.to_bytes())
     }
+}
+
+/// Private accounts have something in the place of a Discord ID that isn't one.
+pub fn is_id(id: &str) -> bool {
+    (1..=20).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn form(fields: &[(&str, &str)]) -> String {

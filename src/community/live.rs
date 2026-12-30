@@ -36,7 +36,7 @@ use super::{
     share::{self, Whereabouts},
     unexpected,
 };
-use crate::{ApiError, https};
+use crate::{ApiError, feedback::words::Community as Private, https};
 
 /// While there is no connection: at least this long until the next try. The
 /// longest wait doubles each time, and how long it really is comes down to
@@ -364,6 +364,18 @@ impl Live {
         {
             member.status = said;
             self.changed.send_replace(());
+        }
+    }
+
+    /// Everybody whose name has come from the server, and the party's code.
+    pub fn add_people(&self, key: &Key, known: &mut Private) {
+        let last = self.last();
+        let last = last.as_ref().filter(|last| last.key == *key);
+        if let Some(party) = last.and_then(|last| last.news.party.as_ref()) {
+            known.secrets.push(party.code.clone());
+            let names = party.members.iter().map(|member| &member.name);
+            let squads = party.squads.iter().flatten().map(|squad| &squad.name);
+            known.members.extend(names.chain(squads).cloned());
         }
     }
 

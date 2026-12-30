@@ -38,7 +38,7 @@ use crate::{
     settings,
 };
 
-const REPOSITORY: &str = "Neqael1/star-map-companion";
+pub const REPOSITORY: &str = "Neqael1/star-map-companion";
 /// `--version` prints this and the version. An older companion compares the
 /// whole line before it installs a newer one, so it must never change.
 const VERSION_LINE: &str = "Star Map Companion";

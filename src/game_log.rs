@@ -8,6 +8,8 @@ use std::{
 };
 
 const MAX_LOG_BYTES: u64 = 12 * 1024 * 1024;
+/// How much of the start of a longer log is read, where the player signs in.
+const START_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LoggedMission {
@@ -65,7 +67,7 @@ pub fn read_hauling() -> Result<(Vec<LoggedMission>, Vec<EndedMission>), String>
     ))
 }
 
-fn ended_missions<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<EndedMission> {
+pub fn ended_missions<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<EndedMission> {
     lines
         .filter(|line| line.contains("<EndMission>"))
         .filter_map(|line| {
@@ -81,7 +83,7 @@ fn ended_missions<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<EndedMission>
 
 /// Read the UTC time that starts a log line, such as `<2026-12-23T09:47:02.462Z>`,
 /// as Unix milliseconds.
-fn line_time(line: &str) -> Option<i64> {
+pub fn line_time(line: &str) -> Option<i64> {
     let (time, _) = line.trim_start().strip_prefix('<')?.split_once("Z>")?;
     let (date, clock) = time.split_once('T')?;
     let (clock, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
@@ -123,6 +125,39 @@ pub fn read_recent_accepted(limit: usize) -> Result<Vec<LoggedMission>, String> 
     }
     let contents = read_log_tail()?;
     Ok(last_accepted(&contents, limit))
+}
+
+/// The log as the importer reads it, and what comes before that.
+#[derive(Default)]
+pub struct Recent {
+    /// The start of a log that is too long to be read as a whole.
+    pub start: String,
+    pub text: String,
+}
+
+/// Read the same part of the Game.log as the importer does, for a report about it.
+pub fn read_recent() -> Result<Recent, String> {
+    let tail = read_log_tail()?;
+    let mut start = Vec::new();
+    if let Ok(file) = File::open(crate::settings::game_log_path()?) {
+        let is_longer = file.metadata().is_ok_and(|it| it.len() > MAX_LOG_BYTES);
+        if is_longer {
+            let _ = file.take(START_BYTES).read_to_end(&mut start);
+        }
+    }
+    Ok(Recent {
+        start: String::from_utf8_lossy(&start).into_owned(),
+        text: String::from_utf8_lossy(&tail).into_owned(),
+    })
+}
+
+/// What the importer reads of one contract, also of one that has ended.
+pub fn read_contract(text: &str, id: &str) -> Option<LoggedMission> {
+    let find = |include_ended| {
+        let missions = parse_lines_with(text.lines(), include_ended);
+        missions.into_iter().find(|mission| mission.id == id)
+    };
+    find(false).or_else(|| find(true))
 }
 
 fn read_log_tail() -> Result<Vec<u8>, String> {
@@ -189,7 +224,7 @@ fn parse_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<LoggedMission> {
     parse_lines_with(lines, false)
 }
 
-fn parse_lines_with<'a>(
+pub fn parse_lines_with<'a>(
     lines: impl Iterator<Item = &'a str>,
     include_ended: bool,
 ) -> Vec<LoggedMission> {
@@ -347,7 +382,7 @@ fn parse_lines_with<'a>(
     missions
 }
 
-fn field(line: &str, name: &str) -> Option<String> {
+pub fn field(line: &str, name: &str) -> Option<String> {
     let (_, rest) = line.split_once(name)?;
     let rest = rest.trim_start();
     let value = rest
@@ -362,7 +397,7 @@ fn field(line: &str, name: &str) -> Option<String> {
 
 /// Read the number and name of a zone from a line that happens to mention both, as
 /// `zone host id = <number> name = <name>`.
-fn named_zone(line: &str) -> Option<(String, String)> {
+pub fn named_zone(line: &str) -> Option<(String, String)> {
     let (_, rest) = line.split_once("zone host id = ")?;
     let mut words = rest.split_whitespace();
     let id = words.next()?;
@@ -407,7 +442,7 @@ fn position(value: &str) -> Option<[f64; 3]> {
 
 /// Read the mission and objective from a completion push message, which the game writes as
 /// `mission_id <id> - objective_id <id> - state MISSION_OBJECTIVE_STATE_COMPLETED`.
-fn completed_objective(line: &str) -> Option<(String, String)> {
+pub fn completed_objective(line: &str) -> Option<(String, String)> {
     if !line.contains("<ObjectiveUpserted>") && !line.contains("<ObjectiveComplete>") {
         return None;
     }

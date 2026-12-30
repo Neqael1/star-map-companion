@@ -321,6 +321,8 @@ fn every_action_checks_for_itself_who_asks() {
         .unwrap();
     remove(&mut database, &gone.id);
 
+    // Somebody else's, with a part that somebody else has.
+    let (haul, part) = hauls::flown_by(&mut database, &owner.id);
     let none = Permissions::new();
     for (by, signed_out) in [(by, false), (&*gone.id, true), ("", true)] {
         for (number, result) in [
@@ -335,11 +337,15 @@ fn every_action_checks_for_itself_who_asks() {
             database.set_role(by, &owner.id, Role::Member, NOW),
             database.make_rank(by, "New", none.clone(), NOW).map(drop),
             database
-                .change_rank(by, DEFAULT_RANK, "New", none.clone(), NOW)
+                .change_rank(by, DEFAULT_RANK, "New", &none, &none, NOW)
                 .map(drop),
             database.order_ranks(by, &["officer".into()], NOW),
             database.delete_rank(by, "officer", NOW),
             database.activity(by, None).map(drop),
+            database
+                .close_haul(by, &haul, Outcome::Cancelled, NOW)
+                .map(drop),
+            database.free_part(by, &haul, &part, None, NOW).map(drop),
         ]
         .into_iter()
         .enumerate()
@@ -867,6 +873,8 @@ fn backups_let_nobody_in() {
     );
 }
 
+#[path = "store_hauls_tests.rs"]
+mod hauls;
 #[path = "store_private_tests.rs"]
 mod private;
 

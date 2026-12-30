@@ -273,7 +273,7 @@ async fn the_first_owner_signs_in() {
     assert_eq!(account["name"], "player0");
     assert_eq!(account["role"], "owner");
     assert_eq!(account["rank"], Value::Null);
-    assert_eq!(account["permissions"].as_array().unwrap().len(), 4);
+    assert_eq!(account["permissions"].as_array().unwrap().len(), 5);
     assert_eq!(account.as_object().unwrap().len(), 5);
     assert!(!answer.text.contains("90000"), "shows the Discord ID");
     assert_eq!(community.discord.access(), (0, 1));
@@ -1182,6 +1182,8 @@ async fn nothing_secret_is_written_down() {
     }
 }
 
+#[path = "web_hauls_tests.rs"]
+mod hauls;
 #[path = "web_live_tests.rs"]
 mod live;
 #[path = "web_party_tests.rs"]

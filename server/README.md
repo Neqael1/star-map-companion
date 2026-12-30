@@ -238,6 +238,7 @@ ranks, rename and order them, and choose what each allows:
 | Remove members | Remove members with a lower rank, at most 20 a day. See removed players, and let those back in whom no owner removed. See on which day members were last there, once that day is over. |
 | Give ranks | Give members with a lower rank another one, as long as that is also below one's own and allows nothing one's own doesn't. |
 | Read activity | See what was done, by whom and to whom. |
+| Manage hauls | Close [hauls](#hauls) that others posted, and free parts of them that others have. |
 
 The order matters: nobody can act on a member with the same rank or a higher one,
 or on themselves. A permission on the lowest rank to remove members or give ranks
@@ -255,11 +256,13 @@ When somebody may no longer invite people, because their rank changed or they
 stepped down as an owner, the invite links they made stop working.
 
 The **activity log** says who joined and with whose invite, who was removed or let
-back in, which invites and links for a new password were made, and what changed about
-ranks and owners. Entries are kept for 90 days, and only the newest 20,000. A member can
+back in, which invites and links for a new password were made, what changed about
+ranks and owners, who posted a [haul](#hauls), and who closed one of somebody else or freed
+somebody else's part. Entries are kept for 90 days, and only the newest 20,000. A member can
 cause at most 300 of them a day, which makes it hard to push out what they did.
 Owners have no such limit. Joining and leaving don't count, but only the newest
-5,000 of those are kept, so they can't push out the rest. When somebody
+5,000 of those are kept, so they can't push out the rest. The same goes for the newest 5,000
+hauls posted. When somebody
 deletes their account or is let back in after a removal, their name disappears from
 all entries. If somebody with a higher rank than the lowest deletes their account, the
 log says which rank they had.
@@ -273,7 +276,8 @@ to 10 squads and choose who leads each. Everybody can change their own squad.
 
 The members of a party can also show each other which ship they control and where they are.
 This is **off until a player turns it on** in the app, which needs version 0.10.0 or newer.
-Nothing else from the game is sent: no missions, cargo, money or in-game name.
+Nothing else from the game is sent with it: no missions, cargo, money or in-game name. Only
+[hauls](#hauls) have cargo, and only those that a player posts.
 
 The server knows who is connected, since when, who is in which party and squad, and the
 latest ship and place of those who share them. It holds this in
@@ -306,6 +310,34 @@ party. Nobody else is, whatever their rank, and nothing shows them that somethin
   minutes if the PC has lost its network, even if the player is still online with another PC.
 - Signing out, being removed and deleting the account end all of it at once. After a new
   password the player has to sign in again, and keeps the place in the party meanwhile.
+
+### Hauls
+
+A member can post a haul for others to help with, which needs app version 0.11.0 or newer.
+It is divided into parts, and every member can see it and claim parts. The first to claim a
+part has it until they give it back, and says in their app which stops are done. A haul closes
+by itself once every stop is.
+
+- Whoever posted a haul can close it and free its parts. So can members whose rank allows
+  them to **manage hauls**, which officers may from the update to version 0.6.0 on. When a part
+  is freed, its stops count as not done again.
+- Unlike the ship and place in a party, hauls **are stored** in the database and its backups:
+  the title, a note, places, cargo and boxes, the game's ID of the contract, who posted it,
+  who has which part and which stops are done. The app sends no money, ship or place of a player with
+  them, and the server would not keep it.
+- Every member sees the names of who posted a haul and who has its parts, also of those who
+  **appear offline**. When such a member posts, claims or finishes something, others can tell
+  that they are playing.
+- There can be 200 open hauls, 10 of each member, with 50 parts each. Closed ones can't be
+  changed any more and are deleted after 30 days, or earlier if there are more than 1,000. The
+  app lists the newest 50 of them.
+- Everybody can post 10 hauls in a row and then one a minute, and change something about hauls
+  60 times in a row and then once every two seconds. What members post, and free or close for others,
+  also counts towards the 300 entries a day in the activity log.
+- Apps are told after about two seconds that some haul has changed, and then ask for the list.
+- When somebody deletes their account or is removed, the parts they had of open hauls are free
+  again, the open hauls they posted are closed, and their name disappears from all others. The
+  title and note they wrote stay until the haul is deleted.
 
 ## 7. The page for browsers
 
@@ -395,6 +427,10 @@ in `-before-v3.db` or similar.
 An older version refuses a database that a newer one has changed. To go back,
 restore that backup with the older version, as described below.
 
+With version 0.6.0, the rank **Officer** also gets the permission to manage hauls, even if you
+renamed it or changed what it allows. Take it away under the ranks if you don't want that. Members
+with another rank can give somebody the rank Officer only if theirs has that permission too.
+
 ## Backups
 
 The server makes a backup every night (after midnight UTC, or later if it was
@@ -411,14 +447,14 @@ incomplete. The files in `backups` are always whole.
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.5.0 restore
+     ghcr.io/neqael1/star-map-server:0.6.0 restore
    ```
 
 3. Run the same command again with the name of the one you want at the end:
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.5.0 restore community-2026-12-27-001500.db
+     ghcr.io/neqael1/star-map-server:0.6.0 restore community-2026-12-27-001500.db
    ```
 
 4. **Start** the app.
@@ -456,6 +492,8 @@ After a restore:
 - **Passwords are those of the backup**, also of somebody who has changed theirs since.
   If that was because somebody else knew it, make them a link for a new one. Links for a
   new password don't work any more.
+- **Hauls are as they were when the backup was made**, without the names of players who are gone
+  since. Parts claimed after that are free again, and hauls posted after it are missing.
 - The activity log is that of the backup too. What was done since is missing from it,
   and so is the restore.
 
@@ -477,11 +515,13 @@ After a restore:
 | Per signed-in app: a hash of its key, what kind of device it is (such as "Windows PC") and the day it was last used | to keep it signed in | signing out, or 90 days without use |
 | Invites: the code, how many uses are left, when it ends and who made it | shown to owners and to who made it | it is used up, deleted or has ended, or whoever made it is gone or may no longer invite people |
 | For removed players: the Discord ID if they had one, the name, the random account ID and the day they were removed | to keep them from joining again, and to list them for owners and members who may remove others | they are let back in |
-| Activity log: what was done and when, with the random account IDs of who did it and to whom | shown with names to owners and to members who may see the log | 90 days, or 20,000 newer entries. The ID of a player who deletes their account or is let back in is wiped at once |
+| Hauls: what the player who posted it wrote and chose to share (title, note, places, cargo, boxes, the game's ID of the contract), when it was posted and closed, the random account IDs of who posted it and who has which part, and which stops are done | shown with names to all members | 30 days after it is closed, or 1,000 newer closed ones. The ID of a player who deletes their account or is removed is wiped at once |
+| Activity log: what was done and when, with the random account IDs of who did it and to whom, and the titles of hauls | shown with names to owners and to members who may see the log | 90 days, or 20,000 newer entries. The ID of a player who deletes their account or is let back in is wiped at once |
 | For deleted accounts: the random account ID, whether the player was removed and whether they were let back in | to delete them again after a restore | you delete `removed-accounts.txt` |
 
 All members see each other's name, rank and when they joined, and who is an owner. In the
-app they also see who is online, except for members who chose to appear offline. The
+app they also see who is online, except for members who chose to appear offline, and all
+[hauls](#hauls) with the names of who posted them and who has their parts. The
 members of one party see each other's squad, and the ship and place of those who share them.
 
 The pages for browsers set three cookies, all only for signing in: one for the way to
@@ -503,8 +543,8 @@ So keep the backups as private as the database, and if a copy does get out, have
 with a private account change their password, also wherever else they use the same.
 
 Not stored: who is online or was, parties and squads, email addresses, passwords themselves,
-IP addresses, messages, or anything from the game. The ship and place that a player shares
-with their party are only [held in memory](#who-is-online-and-parties), and only the latest. IP addresses are held in memory for the limits on requests and on
+IP addresses, messages, or anything from the game except the [hauls](#hauls) that members post. The
+ship and place that a player shares with their party are only [held in memory](#who-is-online-and-parties), and only the latest. IP addresses are held in memory for the limits on requests and on
 wrong passwords, for an hour or two at most. Access to the player's Discord account is
 given back right after reading the ID and name.
 

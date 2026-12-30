@@ -329,6 +329,17 @@ dialog::backdrop { background: #080b0ecc; }
 .community-editor { display: grid; flex: 1 1 100%; gap: 12px; padding: 12px 14px; border-radius: 8px; background: var(--raised); .button:not(.primary) { background: var(--hover); } .check { align-items: flex-start; input { margin-top: 2px; } .note { display: block; } } fieldset { display: grid; gap: 10px; } legend { margin-bottom: 8px; font-weight: 600; } }
 .community-log { display: grid; gap: 16px; h4 { margin: 0 0 4px; color: var(--muted); font-size: .93rem; font-weight: 600; } li { display: flex; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; } time { flex: none; min-width: 5.5ch; color: var(--muted); font-size: .9rem; font-variant-numeric: tabular-nums; } }
 .community-list { h4 { margin: 0; font-size: 1rem; } li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; } li > div:first-child { flex: 1 1 220px; } .community-confirm { flex: 1 1 100%; } }
+/* Hauls: a list of them, one of them, and the window for posting one */
+.community-haul-open { min-height: var(--control); margin: -8px 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; text-align: left; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 3px; overflow-wrap: anywhere; cursor: pointer; &:hover { text-decoration-color: currentColor; } }
+#community-haul { h3 { overflow-wrap: anywhere; } blockquote { margin: 8px 0 0; padding-left: 12px; border-left: 3px solid var(--edge); overflow-wrap: anywhere; } }
+.community-haul-parts, .post-parts { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.community-haul-part, .post-part { display: grid; gap: 10px; min-width: 0; padding: 12px 14px; border-radius: 8px; background: var(--raised); overflow-wrap: anywhere; h3, h4 { margin: 0; font-size: 1rem; } .button:not(.primary) { background: var(--hover); } .community-confirm { padding: 12px 0 0; border-top: 1px solid var(--line); border-radius: 0; } .legs { margin-top: 0; } }
+.community-haul-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; > div:first-child { flex: 1 1 160px; } .community-confirm { flex: 1 1 100%; } }
+.post-loads { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.post-fields { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; .field { flex: 0 1 150px; min-width: 0; } input { width: 100%; } }
+.post-part { fieldset { min-width: 0; legend { font-weight: 500; } } select { width: 100%; min-width: 0; } }
+#post-dialog { scroll-padding: 90px 0 120px; #post-mission { overflow-wrap: anywhere; } #post-summary { color: var(--muted); } #post-feedback:empty { display: none; } #post-title:focus { outline-offset: 4px; } }
+.mission-detail .community-confirm { margin-top: 8px; }
 .mobile-share-preview { display: grid; justify-items: center; gap: 16px; .field { width: 100%; } }
 .mobile-share-qr { width: min(100%, 240px); overflow: hidden; background: #fff; border-radius: 8px; canvas { height: auto; } }
 

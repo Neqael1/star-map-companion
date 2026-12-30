@@ -13,7 +13,7 @@ export const RATE_WINDOW = 10 * 60_000;
 const isAmount = (value) => Number.isSafeInteger(value) && value >= 0 && value <= MAX_AMOUNT;
 const newestFirst = (entries) => entries.sort((a, b) => b.at - a.at).slice(0, MAX_ENTRIES);
 
-/** The id a mission earns under, shared by every trip of a split contract. */
+/** The id a mission earns under, shared by every trip of a split contract and every part of a haul. */
 export function earningId(mission) {
   return String(mission.log?.id ?? mission.contract ?? mission.part?.of ?? mission.id);
 }
@@ -36,7 +36,8 @@ export function recordCompleted(earnings, mission, { at, earned } = {}) {
     amount = known ? mission.reward : isAmount(earned) ? earned : amount;
     source = known ? "entered" : amount === null ? null : "game";
   }
-  const title = String(mission.title ?? "").replace(/ \(trip \d+ of \d+\)$/, "") || existing?.title || "Mission";
+  const whole = String(mission.title ?? "").replace(/ \(trip \d+ of \d+\)$/, "");
+  const title = (mission.haul || mission.kept ? whole.replace(/ \(part \d+ of \d+\)$/, "") : whole) || existing?.title || "Mission";
   const entry = { id, title, at: existing?.at ?? at, amount, source };
   return newestFirst([entry, ...earnings.filter((other) => other.id !== id)]);
 }

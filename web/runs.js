@@ -173,6 +173,9 @@ export function splitMission(mission, lots, capacityOrShip, newId) {
     followObjective: false,
     part: { of: id, number: index + 1, count: trips.length },
     ...(contract ? { contract } : {}),
+    // A part of a community's haul stays one on every trip, so that its progress is told once all of them are done.
+    ...(mission.haul ? { haul: mission.haul } : {}),
+    ...(mission.kept ? { kept: mission.kept } : {}),
     ...(mission.reward != null ? { reward: mission.reward } : {}),
   }));
   if (tally(cargoLots(parts).lots) !== tally(mine) || cargoLots(parts).unresolved.length) {
@@ -236,6 +239,14 @@ export function joinParts(missions, splits, id) {
   joined.included = parts.some((part) => part.included !== false);
   if (parts.every((part) => part.run === parts[0].run) && parts[0].run) joined.run = parts[0].run;
   else delete joined.run;
+
+  // What became of a part of a haul since then is known on the trips.
+  if (parts[0].haul || parts[0].kept) {
+    for (const key of ["haul", "kept", "haulState"]) {
+      if (parts[0][key]) joined[key] = parts[0][key];
+      else delete joined[key];
+    }
+  }
 
   const at = missions.indexOf(parts[0]);
   const rest = missions.filter((mission) => mission.part?.of !== id);
@@ -309,15 +320,15 @@ export function runGroups(missions) {
 }
 
 /**
- * Close every trip of a split contract the game has ended, as mission-sync does for a whole
- * mission: a completed contract also marks all stops done. `ended` is [{id, outcome}].
+ * Close every trip of a split contract, and every part of a community's haul, that the game has ended, as
+ * mission-sync does for a whole mission: a completed contract also marks all stops done. `ended` is [{id, outcome}].
  * Returns {missions, changed}.
  */
 export function followContract(missions, ended) {
   const outcomes = new Map(ended.map(({ id, outcome }) => [id, String(outcome ?? "").toLowerCase() || "ended"]));
   let changed = false;
   const next = missions.map((mission) => {
-    if (!mission.part || !outcomes.has(mission.contract) || mission.log?.ended) return mission;
+    if (!(mission.part || mission.haul || mission.kept) || !outcomes.has(mission.contract) || mission.log?.ended) return mission;
     changed = true;
     const outcome = outcomes.get(mission.contract);
     const done = (stops) => outcome === "complete" ? stops.map((stop) => ({ ...stop, completed: true })) : stops;

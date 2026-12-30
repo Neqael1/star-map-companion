@@ -1,4 +1,5 @@
 // The Community window: signing in to an invite-only server, and its members, invites, ranks and activity.
+import { createCommunityHauls, withHauls } from "./community-hauls.js";
 import { createCommunityLive, withOnline } from "./community-live.js";
 import { createCommunityPanel, sectionsFor } from "./community-panel.js";
 
@@ -68,12 +69,15 @@ export function describe(status) {
   return view;
 }
 
-/** For `locate`, `showPlace` and `onMap`, see createCommunityLive. */
-export function bindCommunity({ hidden, locate, showPlace, onMap }) {
+/**
+ * For `locate`, `showPlace` and `onMap`, see createCommunityLive, and for `plan` createCommunityHauls.
+ * `haulsChanged` is told when what can be done with missions changes. Returns the hauls, or null where there are none.
+ */
+export function bindCommunity({ hidden, locate, showPlace, onMap, plan, haulsChanged }) {
   const $ = (id) => document.getElementById(id);
   const open = $("open-community");
   open.hidden = hidden;
-  if (hidden) return;
+  if (hidden) return null;
 
   const dialog = $("community-dialog");
   const field = $("community-link");
@@ -97,7 +101,9 @@ export function bindCommunity({ hidden, locate, showPlace, onMap }) {
       ...body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
     });
     const result = response.status === 204 ? {} : await response.json().catch(() => undefined);
-    if (!response.ok || result === undefined) throw new Error(result?.message ?? result?.error ?? "The companion could not reach the community.");
+    if (!response.ok || result === undefined) {
+      throw Object.assign(new Error(result?.message ?? result?.error ?? "The companion could not reach the community."), { code: result?.code });
+    }
     return result;
   }
 
@@ -123,7 +129,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap }) {
     if (signInUrl) link.href = signInUrl;
     say("community-open-link", tabOpened ? "Open the sign-in page again" : "Open the sign-in page");
     $("community-cancel").hidden = !view?.cancel;
-    const sections = withOnline(view?.sections ?? [], live.news());
+    const sections = withHauls(withOnline(view?.sections ?? [], live.news()), view?.account ? hauls.news() : null);
     const tabbed = sections.length > 0;
     if (tabbed && !sections.includes(section)) section = "account";
     $("community-tabs").hidden = !tabbed;
@@ -146,11 +152,12 @@ export function bindCommunity({ hidden, locate, showPlace, onMap }) {
     $("community-updates").hidden = !view?.updates;
     // A server without ranks shows its owner the three lists below the account.
     const signedIn = view?.account && status.state === "signed_in" ? status.account : null;
-    const lists = tabbed ? !["online", "account"].includes(section) && section : view?.owner && "all";
+    const lists = tabbed ? !["online", "hauls", "account"].includes(section) && section : view?.owner && "all";
     const identity = signedIn ? status.server.host + " " + signedIn.id : null;
     // Sharing can be switched off even while the server is out of reach.
     const own = view?.account ? status.account : null;
     live.show({ account: own, identity: own && status.server.host + " " + own.id, open: dialog.open, shown: dialog.open && tabbed && section === "online" });
+    hauls.show({ identity: own && status.server.host + " " + own.id, open: dialog.open, shown: dialog.open && tabbed && section === "hauls" });
     panel.show({
       account: signedIn,
       identity,
@@ -248,7 +255,19 @@ export function bindCommunity({ hidden, locate, showPlace, onMap }) {
     });
   }
 
-  const panel = createCommunityPanel({ root: $("community-panels"), call, recheck: () => check(true), settled: keepFocus });
+  const panel = createCommunityPanel({ root: $("community-panels"), call, recheck: () => check(true), settled: keepFocus, hasHauls: () => hauls.canPost() });
+  const hauls = createCommunityHauls({
+    root: $("community-hauls"), dialog: $("post-dialog"), call, settled: keepFocus, plan,
+    changed() {
+      if (status) render();
+      haulsChanged();
+    },
+    openWindow() {
+      section = "hauls";
+      if (dialog.open) render();
+      else openDialog();
+    },
+  });
   const live = createCommunityLive({
     root: $("community-live"), opener: open, call, changed: () => status && render(), settled: keepFocus, locate, onMap,
     showPlace(id) {
@@ -261,12 +280,16 @@ export function bindCommunity({ hidden, locate, showPlace, onMap }) {
     },
   });
 
-  open.addEventListener("click", () => {
+  function openDialog() {
     dialog.showModal();
     problem = "";
-    section = chosen ?? "online";
     render();
     void check(true);
+  }
+
+  open.addEventListener("click", () => {
+    section = chosen ?? "online";
+    openDialog();
   });
   $("close-community").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => {
@@ -274,6 +297,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap }) {
     $("community-delete-confirm").hidden = true;
     panel.close();
     live.show({ account: null, identity: null, open: false, shown: false });
+    hauls.show({ identity: null, open: false, shown: false });
   });
   $("community-tabs").addEventListener("click", (event) => {
     const next = event.target.dataset.section;
@@ -324,4 +348,5 @@ export function bindCommunity({ hidden, locate, showPlace, onMap }) {
     $("community-delete").focus();
   });
   $("community-delete-yes").addEventListener("click", () => void act(() => call("/account", "DELETE")));
+  return hauls;
 }

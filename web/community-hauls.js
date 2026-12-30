@@ -1,0 +1,911 @@
+// Hauls that members post for others to help with: a section of the Community window, and the window for posting one.
+import { describeBoxes } from "./crate-editor.js";
+import {
+  dropPart, followNews, hasCargoAboard, haulNews, haulRequest, haulsToClose, isAboard, isAsSent, joinDraft, divideDraft, draftProblem, enterLoad,
+  loadAmount, missingParts, missionsOfPart, partProgress, postKey, postReason, postTitle, putParts, restoreWhole, sameContractHauls, strayCargo,
+  suggestParts, takePart, wrongTotals,
+} from "./hauls.js";
+
+const OPEN_EVERY = 2000;
+const CLOSED_EVERY = 10_000;
+const CLOSE_AGAIN = 60_000; // A haul that couldn't be closed is tried again after this.
+const LONG_LIST = 10;
+const NEWS_AT_ONCE = 3;
+
+/** When to ask the app for news again, or null while nobody can see it. */
+export const haulDelay = ({ hidden, open }) => hidden ? null : open ? OPEN_EVERY : CLOSED_EVERY;
+
+/** Whether there is anything to show. Until the first list has come, it isn't known whether the community has hauls. */
+export const hasHauls = (news) => Boolean(news?.server) && ["ready", "loading", "unreachable"].includes(news.state) && news.revision != null;
+
+/** The window's sections, with the one for hauls after the one for who is online. */
+export function withHauls(sections, news) {
+  if (!hasHauls(news)) return sections;
+  if (!sections.length) return ["hauls", "account"];
+  const at = sections.indexOf("online") + 1;
+  return [...sections.slice(0, at), "hauls", ...sections.slice(at)];
+}
+
+const plural = (count, one, many = one + "s") => count + " " + (count === 1 ? one : many);
+const day = (time) => new Date(time).toLocaleDateString(undefined, { dateStyle: "medium" });
+
+/** How far the parts of a listed haul are, in words. */
+export function countParts({ parts, free, picked_up: loaded, delivered, closed_at: closed, outcome }) {
+  if (closed) return (outcome === "delivered" ? "Delivered " : "Cancelled ") + day(closed);
+  const claimed = Math.max(0, parts - free - loaded - delivered);
+  return plural(parts, "part") + ": " + [free && free + " free", claimed && claimed + " claimed", loaded && loaded + " on the way", delivered && delivered + " delivered"].filter(Boolean).join(", ");
+}
+
+export const scuText = (scu) => scu === null ? "Amount not known" : scu.toLocaleString("en-US") + " SCU";
+
+export function cargoText({ cargo, boxes }) {
+  const amounts = cargo.map(({ commodity, amount }) => amount === null ? commodity : amount.toLocaleString("en-US") + " SCU of " + commodity).join(", ");
+  return amounts + (boxes.length ? (amounts ? " (" : "") + describeBoxes(boxes) + (amounts ? ")" : "") : "");
+}
+
+/** What a part is doing, for its heading. */
+export function partState(part, me) {
+  const state = partProgress(part);
+  if (state === "free") return "Free";
+  const you = part.holder?.id === me;
+  if (state === "delivered") return !part.holder ? "Delivered" : you ? "You delivered it" : "Delivered by " + part.holder.name;
+  if (!part.holder) return "Claimed";
+  return state === "picked_up" ? (you ? "You are" : part.holder.name + " is") + " on the way" : "Claimed by " + (you ? "you" : part.holder.name);
+}
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function button(label, className, key, onClick, name) {
+  const node = element("button", label, className);
+  node.type = "button";
+  node.dataset.key = key;
+  if (name) node.setAttribute("aria-label", name);
+  node.addEventListener("click", onClick);
+  return node;
+}
+
+/** Changes text only if it is another one, so that a screen reader doesn't repeat it. */
+const write = (node, text) => {
+  if (node.textContent !== text) node.textContent = text;
+};
+
+const list = (names) => names.length < 2 ? names.join("") : names.slice(0, -1).join(", ") + " and " + names.at(-1);
+
+/**
+ * `call(path, method, body)` asks the app and throws what to say, with the `code` of a refusal. `changed` is told
+ * when the section or what can be done with missions comes or goes, `settled` follows a redraw that may have taken
+ * the keyboard's place away, and `openWindow` shows this section. `plan` is the player's plan:
+ *   read() and write(plan) with {missions, splits, hauls, dismissed}, mission(id), newId(), definition(mission),
+ *   postKey(id, fresh), placeName(id), which is empty for a place the map doesn't have, ship() and fits(part),
+ *   follow(change), which writes only what differs, and announce(text, undo) for what is said outside the window.
+ */
+export function createCommunityHauls({ root, dialog, call, changed, settled, openWindow, plan }) {
+  const $ = (id) => root.querySelector("#" + id);
+  let news = null;
+  let before = null; // The answer before that, see followNews.
+  let who = null;
+  let open = false; // The window, whichever section it shows.
+  let shown = false;
+  let chosen = null; // The haul that is looked at.
+  let asking = null; // The one question that is open: {key, text, answers}.
+  let working = false;
+  let latest = 0; // Only the newest answer is shown, so a slow one can't undo an action.
+  let quiet = false; // The next news has the player's own doing in it.
+  let missed = ""; // What happened while the open window showed something else.
+  let timer;
+  let whole = { open: false, closed: false };
+  const known = new Map(); // Whole hauls that were looked at or changed, by ID.
+  const triedToClose = new Map();
+  const drawn = new Map();
+
+  const path = (...parts) => "/hauls" + parts.map((part) => "/" + encodeURIComponent(part)).join("");
+  const tell = (text) => write($("community-hauls-status"), text);
+  const keyed = (key) => root.querySelector('[data-key="' + CSS.escape(key) + '"]');
+  const title = () => $("community-hauls-title");
+  const placeName = ({ id, name }) => plan.placeName(id) || name;
+
+  function learn(haul) {
+    if (!(known.get(haul.id)?.version > haul.version)) known.set(haul.id, haul);
+    return haul;
+  }
+
+  const summaryOf = (id) => [...news?.open ?? [], ...news?.closed ?? []].find((haul) => haul.id === id);
+
+  /** The newest that is known of a haul. */
+  function wholeHaul(id) {
+    const mine = news?.mine.find((haul) => haul.id === id);
+    const read = known.get(id);
+    return !mine || read?.version > mine.version ? read ?? null : mine;
+  }
+
+  /** Rebuilds a part of the page only when what it shows has changed, and keeps the keyboard's place in it. */
+  function put(id, shows, nodes) {
+    const signature = JSON.stringify(shows);
+    if (drawn.get(id) === signature) return;
+    drawn.set(id, signature);
+    const box = $(id);
+    const inside = box.contains(document.activeElement);
+    const key = inside ? document.activeElement.dataset.key : null;
+    box.replaceChildren(...nodes());
+    if (inside) (key && keyed(key) || (chosen ? $("community-haul-title") : title())).focus({ preventScroll: true });
+  }
+
+  function question({ key, text, answers }) {
+    const box = element("div", undefined, "community-confirm");
+    box.setAttribute("role", "group");
+    box.setAttribute("aria-label", text);
+    const buttons = element("div", undefined, "community-row-actions");
+    buttons.append(...answers.map(([label, work], index) => button(label, index ? "button" : "button primary", "yes" + index + ":" + key, work)),
+      button("Cancel", "button", "no:" + key, () => {
+        asking = null;
+        draw();
+        keyed(key)?.focus();
+      }));
+    box.append(element("p", text), buttons);
+    return box;
+  }
+
+  function ask(key, text, ...answers) {
+    asking = { key, text, answers };
+    tell("");
+    draw();
+    // The answer that changes nothing.
+    keyed("no:" + key)?.focus();
+  }
+
+  /* The list */
+
+  function haulRow(haul) {
+    const row = element("li");
+    const text = element("div");
+    const name = element("p");
+    name.append(button(haul.title, "community-haul-open", "haul:" + haul.id, () => choose(haul.id)));
+    const route = [haul.from, haul.to].map((places) => places.map(placeName).join(", ")).filter(Boolean).join(" → ");
+    const facts = [scuText(haul.scu), haul.poster?.id === news.me ? "Posted by you" : "Posted by " + (haul.poster?.name ?? "a former member"), haul.mine && !haul.closed_at && "You fly " + plural(haul.mine, "part")];
+    text.append(name, element("p", route), element("p", countParts(haul)), element("p", facts.filter(Boolean).join(" · "), "note"));
+    row.append(text);
+    return row;
+  }
+
+  function drawLists() {
+    for (const [kind, hauls, none] of [["open", news.open, "No open hauls. Post a mission from your Missions list to share it."], ["closed", news.closed, ""]]) {
+      const cut = !whole[kind] && hauls.length > LONG_LIST;
+      put("community-hauls-" + kind, [hauls, whole[kind], news.me], () =>
+        hauls.length ? (cut ? hauls.slice(0, LONG_LIST) : hauls).map(haulRow) : none ? [element("li", none, "note")] : []);
+      const all = $("community-hauls-" + kind + "-all");
+      all.hidden = hauls.length <= LONG_LIST;
+      write(all, whole[kind] ? "Show fewer" : "Show all " + hauls.length);
+    }
+    $("community-hauls-closed-part").hidden = !news.closed.length;
+  }
+
+  /* One haul */
+
+  function choose(id) {
+    chosen = id;
+    asking = null;
+    tell("");
+    void read(id);
+    draw();
+    $("community-haul-title").focus();
+    root.scrollIntoView?.({ block: "start" });
+  }
+
+  function back() {
+    const id = chosen;
+    chosen = asking = null;
+    tell("");
+    draw();
+    (keyed("haul:" + id) ?? title()).focus();
+  }
+
+  async function read(id) {
+    try {
+      learn(await call(path(id)));
+    } catch (error) {
+      if (chosen === id) tell(error.message);
+    }
+    draw();
+  }
+
+  function stopLine(stop, role) {
+    const row = element("li", undefined, role + (stop.done ? " done" : ""));
+    const place = element("p");
+    place.append(element("span", stop.done ? role === "pickup" ? "Picked up" : "Delivered" : role === "pickup" ? "Pick up" : "Deliver", "leg-kind"), element("strong", placeName(stop.place)));
+    row.append(place);
+    const cargo = cargoText(stop);
+    if (cargo) row.append(element("p", cargo, "note"));
+    return row;
+  }
+
+  /** What the player can do with a part: [label, key, work, name]. */
+  function choices(haul, part, index) {
+    if (haul.closed_at || news.state !== "ready") return [];
+    const name = haul.parts.length > 1 ? "part " + (index + 1) : "this haul";
+    const mine = part.holder?.id === news.me;
+    if (mine) {
+      const flown = missionsOfPart(plan.read(), haul.id, part.id);
+      const linked = flown.some((mission) => mission.haul?.claim === part.claim);
+      return [
+        !linked && [flown.length ? "Go on with it" : "Add to plan", "add:" + part.id, () => addToPlan(haul.id, part.id), (flown.length ? "Go on with " : "Add to plan: ") + name],
+        ["Give back", "back:" + part.id, () => askBack(haul, part, name), "Give back " + name],
+      ].filter(Boolean);
+    }
+    const free = partProgress(part) === "free";
+    if (free) return [["Claim", "claim:" + part.id, () => void claim(haul, part, name), "Claim " + name]];
+    if (part.holder && partProgress(part) !== "delivered" && (news.manage || haul.poster?.id === news.me)) {
+      return [["Free it", "free:" + part.id, () => askFree(haul, part, name), "Free " + name + ", claimed by " + part.holder.name]];
+    }
+    return [];
+  }
+
+  function partRow(haul, part, index) {
+    const row = element("li", undefined, "community-haul-part");
+    const head = element("div", undefined, "community-haul-head");
+    const heading = element("h4", haul.parts.length > 1 ? "Part " + (index + 1) : "The whole haul");
+    const words = element("div");
+    words.append(heading, element("p", partState(part, news.me), "note"));
+    head.append(words);
+    const keys = choices(haul, part, index);
+    if (asking && keys.some(([, key]) => key === asking.key)) head.append(question(asking));
+    else {
+      const controls = element("div", undefined, "community-controls");
+      controls.append(...keys.map(([label, key, work, name]) => button(label, "button", key, work, name)));
+      if (keys.length) head.append(controls);
+    }
+    const stops = element("ul", undefined, "legs");
+    stops.append(...part.pickups.map((stop) => stopLine(stop, "pickup")), ...part.deliveries.map((stop) => stopLine(stop, "delivery")));
+    row.append(head, stops);
+    if (keys.some(([, key]) => key.startsWith("claim:")) && plan.fits(part) === false) row.append(element("p", "This doesn't fit your " + plan.ship() + " in one trip.", "warning"));
+    return row;
+  }
+
+  const mayClose = (haul) => !haul.closed_at && news.state === "ready" && (news.manage || haul.poster?.id === news.me);
+  const canPutBack = (haul) => haul.closed_at && haul.outcome === "cancelled" && Boolean(plan.read().hauls[haul.id]?.original);
+
+  function drawHaul() {
+    const haul = wholeHaul(chosen);
+    const summary = summaryOf(chosen);
+    // What the list knows already doesn't have to wait.
+    const about = haul ?? summary;
+    write($("community-haul-title"), about?.title ?? "Haul");
+    const lines = about ? [
+      (about.poster?.id === news.me ? "Posted by you" : "Posted by " + (about.poster?.name ?? "a former member")) + " on " + day(about.posted_at),
+      about.closed_at && (about.outcome === "delivered" ? "Delivered " : "Cancelled ") + "on " + day(about.closed_at) + ". Closed hauls are deleted after 30 days.",
+    ].filter(Boolean) : ["Loading…"];
+    put("community-haul-facts", [lines, haul?.note], () => [...lines.map((line) => element("p", line, "note")), ...haul?.note ? [element("blockquote", haul.note)] : []]);
+    const flown = haul && plan.read().missions.map(({ haul: of, kept }) => of ?? kept).filter((of) => of?.id === haul.id);
+    if (asking && !haul) asking = null;
+    const question_ = asking && [asking.key, asking.text];
+    put("community-haul-parts", [haul?.parts, haul?.closed_at, haul?.poster, news.state, news.manage, news.me, flown, question_, haul?.parts.map(plan.fits), plan.ship()], () =>
+      haul ? haul.parts.map((part, index) => partRow(haul, part, index)) : [element("li", "Loading…", "note")]);
+    put("community-haul-actions", [haul && mayClose(haul), haul && canPutBack(haul), question_], () => {
+      if (!haul) return [];
+      const keys = [
+        mayClose(haul) && ["Close haul", "close", () => askClose(haul)],
+        canPutBack(haul) && ["Put the mission back in my plan", "restore", () => putBack(haul)],
+      ].filter(Boolean);
+      if (asking && keys.some(([, key]) => key === asking.key)) return [question(asking)];
+      return keys.map(([label, key, work]) => button(label, "button", key, work));
+    });
+    // A question that nothing shows any more, because the part is somebody else's by now, is closed.
+    if (asking && !keyed("no:" + asking.key)) asking = null;
+    if (summary && haul && summary.version > haul.version && !drawn.has("read:" + chosen + summary.version)) {
+      drawn.set("read:" + chosen + summary.version, "");
+      void read(chosen);
+    }
+  }
+
+  function draw() {
+    root.hidden = !shown || !hasHauls(news);
+    if (root.hidden) return;
+    write($("community-hauls-state"), news.state === "ready" ? "" : "The community can't be reached right now, so this may be out of date.");
+    $("community-hauls-state").hidden = news.state === "ready";
+    write($("community-hauls-unsent"), news.unsent ? "Your progress on " + plural(news.unsent, "part") + " hasn't been sent yet. The app keeps trying." : "");
+    $("community-hauls-unsent").hidden = !news.unsent;
+    $("community-hauls-lists").hidden = Boolean(chosen);
+    $("community-haul").hidden = !chosen;
+    if (chosen) drawHaul();
+    else drawLists();
+  }
+
+  /* Actions */
+
+  /** One at a time. `work` returns what to say, and `focus` finds the keyboard's next place. */
+  async function act(work, focus = () => null) {
+    if (working) return;
+    working = quiet = true;
+    latest += 1;
+    clearTimeout(timer);
+    root.setAttribute("aria-busy", "true");
+    tell("");
+    const whose = who;
+    let said;
+    let failed = false;
+    try {
+      said = await work();
+    } catch (error) {
+      said = error.message;
+      failed = true;
+    }
+    working = false;
+    root.removeAttribute("aria-busy");
+    if (whose === who) {
+      asking = null;
+      draw();
+      tell(said);
+      if (shown) (failed ? $("community-haul-title") : focus() ?? $("community-haul-title")).focus();
+      if (failed && chosen) void read(chosen);
+    }
+    void poll();
+  }
+
+  const newPlan = (haul, options) => {
+    learn(haul);
+    const put = putParts(plan.read(), haul, { me: news.me, server: news.server, newId: plan.newId, ...options });
+    plan.write(put.plan);
+  };
+
+  /** The places of a part that this version of the app doesn't have on its map. */
+  const unknownPlaces = (part) => [...part.pickups, ...part.deliveries].filter(({ place }) => !plan.placeName(place.id));
+
+  function addToPlan(id, part) {
+    void act(async () => {
+      const haul = await call(path(id));
+      const held = haul.parts.find((it) => it.id === part);
+      learn(haul);
+      if (held?.holder?.id !== news.me) throw new Error("This part isn't yours any more.");
+      if (unknownPlaces(held).length) throw new Error("Your app's map doesn't have every place of this part. Update the app first.");
+      const stray = strayCargo(plan.read(), haul, [part]);
+      if (stray.length) throw new Error("Your plan has the whole contract, with cargo from " + list(stray.map(plan.placeName)) + " aboard that isn't in this part. Undo that stop or finish it first.");
+      newPlan(haul, { parts: [part] });
+      return "It is in your plan.";
+    }, () => keyed("back:" + part));
+  }
+
+  function claim(haul, part, name) {
+    if (unknownPlaces(part).length) {
+      tell("Your app's map doesn't have every place of this part. Update the app to claim it.");
+      return;
+    }
+    const current = plan.read();
+    const stray = strayCargo(current, haul, [part.id]);
+    const same = sameContractHauls(current, haul);
+    const doubts = [
+      plan.fits(part) === false && "It doesn't fit your " + plan.ship() + " in one trip. You can split it into runs later.",
+      stray.length && "Your plan has the whole contract, with cargo from " + list(stray.map(plan.placeName)) + " aboard. That isn't in this part, and leaves your plan with the rest of the contract.",
+      same.length && "Your plan already has a part of the same contract from another haul, " + same[0] + ". It may be the same cargo.",
+    ].filter(Boolean);
+    const go = () => act(async () => {
+      let answer;
+      try {
+        answer = await call(path(haul.id, "parts", part.id, "claim"), "POST", {});
+      } catch (error) {
+        if (error.code === "part_taken") throw new Error("Somebody else has just claimed this part.");
+        if (error.code === "haul_closed") throw new Error("This haul has just been closed.");
+        throw error;
+      }
+      const held = learn(answer).parts.find((it) => it.id === part.id);
+      if (held?.holder?.id !== news.me || !held.claim) throw new Error("Somebody else has just claimed this part.");
+      const whole = plan.read().missions.length;
+      // The plan may have changed while the community answered.
+      const now = strayCargo(plan.read(), answer, [part.id]);
+      newPlan(answer, { parts: [part.id], force: now.every((place) => stray.includes(place)) });
+      return "You claimed " + name + ". It is in your plan." + (plan.read().missions.length <= whole ? " It takes the place of the whole contract." : "");
+    }, () => keyed("back:" + part.id));
+    if (doubts.length) ask("claim:" + part.id, doubts.join(" ") + " Claim " + name + " anyway?", ["Claim it", go]);
+    else void go();
+  }
+
+  /** Tell the community that the player doesn't fly a part any more. If they lost it already, that is just as well. */
+  async function release(id, part, claimed) {
+    try {
+      learn(await call(path(id, "parts", part, "claim"), "DELETE", claimed ? { claim: claimed } : {}));
+    } catch (error) {
+      if (!["part_taken", "haul_closed", "not_found"].includes(error.code)) throw error;
+    }
+    plan.write(dropPart(plan.read(), id, part));
+  }
+
+  const backWarning = (missions) => hasCargoAboard(missions) ? " You marked cargo of it as picked up. Whoever claims it next starts from the beginning." : "";
+
+  function askBack(haul, part, name) {
+    ask("back:" + part.id, "Give back " + name + "? Others can claim it then, and it leaves your plan." + backWarning(missionsOfPart(plan.read(), haul.id, part.id)), ["Give it back", () => act(async () => {
+      await release(haul.id, part.id, part.claim);
+      return "You gave back " + name + ".";
+    }, () => keyed("claim:" + part.id))]);
+  }
+
+  function askFree(haul, part, name) {
+    const loaded = part.pickups.some(({ done }) => done);
+    ask("free:" + part.id, "Free " + name + "? " + part.holder.name + " loses it, and others can claim it." + (loaded ? " They have cargo of it aboard." : ""), ["Free it", () => act(async () => {
+      learn(await call(path(haul.id, "parts", part.id, "claim"), "DELETE", {}));
+      return name[0].toUpperCase() + name.slice(1) + " is free again.";
+    }, () => keyed("claim:" + part.id))]);
+  }
+
+  function askClose(haul) {
+    const flying = haul.parts.filter((part) => part.holder && part.holder.id !== news.me && partProgress(part) !== "delivered").length;
+    const close = (outcome, said) => () => act(async () => {
+      learn(await call(path(haul.id, "close"), "PUT", { outcome }));
+      return said + (outcome === "cancelled" && plan.read().hauls[haul.id]?.original ? " You can put the mission back in your plan." : "");
+    }, () => keyed("restore"));
+    ask("close", "Close this haul? Nobody can claim or change it afterwards." + (flying ? " Others still fly " + plural(flying, "part") + "." : ""),
+      ["It was delivered", close("delivered", "The haul is closed as delivered.")], ["Cancel the haul", close("cancelled", "The haul is cancelled.")]);
+  }
+
+  function putBack(haul) {
+    const { plan: next, reason } = restoreWhole(plan.read(), haul.id, haul, plan.newId);
+    if (!reason) plan.write(next);
+    asking = null;
+    draw();
+    tell(reason ?? "The mission is back in your plan.");
+    $("community-haul-title").focus();
+  }
+
+  /** Undo a posting, which only works while nobody else has a part of it. */
+  async function undoPost(id) {
+    quiet = true;
+    try {
+      const now = learn(await call(path(id)));
+      const others = now.parts.filter(({ holder }) => holder && holder.id !== news?.me).map(({ holder }) => holder.name);
+      if (others.length && !now.closed_at) {
+        plan.announce(list([...new Set(others)]) + " already claimed a part, so the haul stays. You can close it in the Community window.");
+        return;
+      }
+      const closed = now.closed_at ? now : learn(await call(path(id, "close"), "PUT", { outcome: "cancelled" }));
+      const { plan: next, reason } = restoreWhole(plan.read(), id, closed, plan.newId);
+      if (!reason) plan.write(next);
+      plan.announce(reason ?? "The haul is cancelled and the mission is back.");
+    } catch (error) {
+      plan.announce(error.message);
+    }
+    void poll();
+  }
+
+  /* News */
+
+  function take(next) {
+    const could = canPost();
+    const had = hasHauls(news);
+    const last = news;
+    news = next;
+    if (next?.state === "ready") {
+      plan.follow((current) => followNews(current, next, plan.newId, before));
+      const told = quiet || working ? [] : haulNews(before, next);
+      quiet = working;
+      before = next;
+      if (told.length) {
+        const text = told.slice(0, NEWS_AT_ONCE).join(" ") + (told.length > NEWS_AT_ONCE ? " And " + plural(told.length - NEWS_AT_ONCE, "more change") + "." : "");
+        if (shown) tell(text);
+        else if (open) missed = text;
+        else plan.announce(text);
+      }
+      void closeEnded();
+    } else if (!hasHauls(next)) before = null;
+    if (!hasHauls(next)) chosen = asking = null;
+    const focused = root.contains(document.activeElement);
+    if (had !== hasHauls(next) || could !== canPost() || last?.server !== next?.server) changed();
+    draw();
+    if (focused && !root.contains(document.activeElement)) settled();
+  }
+
+  /** The game has ended contracts of the player's own hauls, so there is nothing left to fly. */
+  async function closeEnded() {
+    for (const { id, outcome } of haulsToClose(plan.read(), news)) {
+      if (Date.now() - (triedToClose.get(id) ?? -Infinity) < CLOSE_AGAIN) continue;
+      triedToClose.set(id, Date.now());
+      try {
+        learn(await call(path(id, "close"), "PUT", { outcome }));
+      } catch { /* It is tried again. */ }
+    }
+  }
+
+  async function poll() {
+    clearTimeout(timer);
+    if (document.hidden) return;
+    const request = ++latest;
+    let next = null;
+    try {
+      next = await call("/hauls");
+    } catch { /* An older app has no hauls, and without the app the rest of the page says so. */ }
+    if (request !== latest) return;
+    take(next);
+    schedule();
+  }
+
+  function schedule() {
+    clearTimeout(timer);
+    const delay = haulDelay({ hidden: document.hidden, open });
+    if (delay !== null) timer = setTimeout(poll, delay);
+  }
+
+  /** `identity` tells one sign-in from another, and is null while there is none. */
+  function show(next) {
+    if (next.identity && next.identity !== who) {
+      // A haul can be opened from the missions before the window knows who is signed in.
+      if (who !== null) chosen = null;
+      who = next.identity;
+      asking = null;
+      known.clear();
+      drawn.clear();
+      missed = "";
+      tell("");
+    }
+    if (next.open !== open) {
+      open = next.open;
+      if (!open) chosen = null;
+      missed = "";
+      void poll();
+    }
+    if (next.shown !== shown) {
+      shown = next.shown;
+      asking = null;
+      whole = { open: false, closed: false };
+      tell(shown ? missed : "");
+      missed = "";
+      draw();
+      if (shown && chosen) $("community-haul-title").focus();
+    }
+    draw();
+  }
+
+  const canPost = () => news?.state === "ready" && hasHauls(news);
+
+  const post = createPostDialog({
+    dialog, plan, call,
+    known: () => news,
+    posted(haul, { original, again }) {
+      quiet = true;
+      newPlan(haul, { original, log: original.log?.id });
+      const own = missionsOwn(haul);
+      plan.announce((again ? "This mission was already posted. It stays as it was then." : "Posted to the community.") +
+        (own ? " " + plural(own, "part") + (own === 1 ? " stays" : " stay") + " in your plan." : " It left your plan."), () => void undoPost(haul.id));
+      void poll();
+    },
+  });
+  const missionsOwn = (haul) => haul.parts.filter(({ holder }) => holder?.id === news.me).length;
+
+  $("community-haul-back").addEventListener("click", back);
+  for (const kind of ["open", "closed"]) {
+    $("community-hauls-" + kind + "-all").addEventListener("click", () => {
+      whole[kind] = !whole[kind];
+      draw();
+    });
+  }
+  document.addEventListener("visibilitychange", () => void poll());
+  void poll();
+
+  return {
+    show,
+    news: () => news,
+    canPost,
+    /** Whether a haul can be shown, such as the one that a mission is a part of. */
+    knows: (server, id) => hasHauls(news) && news.server === server && Boolean(summaryOf(id) ?? wholeHaul(id)),
+    isMine: (part) => canPost() && news.server === part.server,
+    /** Whether the community may not know yet what the player did on their parts. */
+    isBehind: () => !canPost() || news.unsent > 0,
+    post: (mission) => post.open(mission),
+    open(id) {
+      openWindow();
+      choose(id);
+    },
+    async giveBack({ id, part, claim: claimed }) {
+      quiet = true;
+      await release(id, part, claimed);
+      void poll();
+    },
+    async goOn({ id, part }) {
+      quiet = true;
+      const haul = learn(await call(path(id)));
+      if (!missingParts({ missions: [] }, haul, news.me).some((it) => it.id === part)) throw new Error("This part isn't yours any more.");
+      newPlan(haul, { parts: [part] });
+      void poll();
+    },
+  };
+}
+
+/** The window for posting a mission. `posted(haul, {original, again})` follows. */
+function createPostDialog({ dialog, plan, call, known, posted }) {
+  const $ = (id) => dialog.querySelector("#" + id);
+  let mission = null; // As it was when the window was opened.
+  let draft = null;
+  let editing = null; // {part, kind} of the open "Join" or "Divide".
+  let sending = false;
+  const say = (text) => write($("post-feedback"), text);
+  const keyed = (key) => dialog.querySelector('[data-key="' + CSS.escape(key) + '"]');
+  const stopsIn = ({ pickups, deliveries, log }) => JSON.stringify([pickups, deliveries, log?.id, log?.ended]);
+  const place = (id) => ({ id, name: ([...plan.placeName(id)].slice(0, 80).join("") || id) });
+  const nameOf = (id) => id === null ? "" : plan.placeName(id);
+
+  const loadName = (load) => [nameOf(load.pickup) || (load.aboard ? "Aboard your ship" : "Pickup not known"), nameOf(load.delivery) || "delivery not known"].join(" → ");
+  const cargoOf = (load) => {
+    const amount = loadAmount(draft, load);
+    return (amount === null ? load.commodity ?? "Cargo not known" : amount.toLocaleString("en-US") + " SCU of " + (load.commodity ?? "cargo")) + (load.boxes ? " (" + describeBoxes(load.boxes) + ")" : "");
+  };
+
+  function field(label, key, value, attributes, name) {
+    const box = element("label", label, "field");
+    const input = element("input");
+    input.dataset.key = key;
+    input.value = value;
+    if (name) input.setAttribute("aria-label", name);
+    for (const [attribute, setting] of Object.entries(attributes)) input.setAttribute(attribute, setting);
+    box.append(input);
+    return [box, input];
+  }
+  const NUMBER = { type: "text", inputmode: "numeric", autocomplete: "off", maxlength: "7" };
+  const numberIn = (text) => /^\s*\d[\d,. ]*\s*$/.test(text) ? Number(text.replace(/[,. ]/g, "")) : NaN;
+
+  function loadRow(load) {
+    const row = element("li");
+    row.append(element("p", loadName(load)));
+    if (!load.open) {
+      row.append(element("p", cargoOf(load), "note"));
+      return row;
+    }
+    const fields = element("div", undefined, "post-fields");
+    if (load.commodity === null || load.named) {
+      const [box, input] = field("Cargo", "commodity:" + load.id, load.commodity ?? "", { type: "text", autocomplete: "off", maxlength: "80", placeholder: "Not known" }, "Cargo from " + loadName(load));
+      input.addEventListener("input", () => { draft = enterLoad(draft, load.id, { amount: undefined, commodity: input.value }); });
+      fields.append(box);
+    } else row.append(element("p", load.commodity, "note"));
+    const [box, input] = field("SCU", "amount:" + load.id, load.amount ?? "", NUMBER, "SCU from " + loadName(load));
+    input.addEventListener("input", () => {
+      const amount = input.value.trim() ? numberIn(input.value) : null;
+      const good = amount === null || Number.isSafeInteger(amount) && amount >= 1 && amount <= 100_000;
+      if (good) input.removeAttribute("aria-invalid");
+      else input.setAttribute("aria-invalid", "true");
+      draft = enterLoad(draft, load.id, { amount: good ? amount : null });
+      say(good ? "" : "Enter whole SCU, from 1 to 100,000, or leave it empty.");
+      hint();
+    });
+    fields.append(box);
+    row.append(fields);
+    return row;
+  }
+
+  /** What only the numbers change, without touching the fields that are typed in. */
+  function hint() {
+    for (const load of draft.parts.flatMap(({ loads }) => loads)) {
+      const input = load.open && keyed("amount:" + load.id);
+      if (!input) continue;
+      const implied = load.amount === null ? loadAmount(draft, load) : null;
+      input.setAttribute("placeholder", implied === null ? "Not known" : String(implied));
+    }
+    const wrong = wrongTotals(draft);
+    const lines = draft.totals.flatMap((total) => {
+      const amounts = total.items.filter(({ amount }) => amount !== null).map(({ commodity, amount }) => amount.toLocaleString("en-US") + " SCU of " + (commodity ?? "cargo"));
+      const off = wrong.find(({ loads }) => loads === total.loads);
+      return amounts.length ? ["The contract has " + list(amounts) + " in all " + (total.role === "delivery" ? "for " : "at ") + nameOf(total.location) + "." + (off ? " You entered " + off.entered.toLocaleString("en-US") + "." : "")] : [];
+    });
+    write($("post-totals"), lines.join(" "));
+    $("post-totals").hidden = !lines.length;
+    $("post-totals").className = wrong.length ? "warning" : "note";
+  }
+
+  function joinBox(part) {
+    const box = element("div", undefined, "community-confirm");
+    const label = element("label", "Join with", "field");
+    const select = element("select");
+    select.dataset.key = "with";
+    draft.parts.forEach((other, index) => {
+      if (other === part) return;
+      const option = element("option", "Part " + (index + 1) + ": " + other.loads.slice(0, 2).map(loadName).join("; ") + (other.loads.length > 2 ? "…" : ""));
+      option.value = other.id;
+      select.append(option);
+    });
+    select.value = draft.parts.find((other) => other !== part).id;
+    label.append(select);
+    const answers = element("div", undefined, "community-row-actions");
+    answers.append(button("Join", "button primary", "join-yes", () => edit(joinDraft(draft, part.id, select.value), "join:" + part.id, "The parts are one now.")), cancel(part));
+    box.append(label, answers);
+    return box;
+  }
+
+  function cancel(part) {
+    return button("Cancel", "button", "edit-no", () => {
+      const key = editing.kind + ":" + part.id;
+      editing = null;
+      render();
+      say("");
+      keyed(key)?.focus();
+    });
+  }
+
+  function divideBox(part) {
+    const box = element("div", undefined, "community-confirm");
+    box.append(element("p", "What goes into a new part?"));
+    const taken = [];
+    for (const load of part.loads.filter(({ loose }) => !loose)) {
+      const amount = loadAmount(draft, load);
+      const group = element("fieldset");
+      group.append(element("legend", loadName(load) + ", " + cargoOf(load)));
+      if (load.boxes) {
+        const sizes = element("div", undefined, "post-fields");
+        const inputs = load.boxes.map(({ size, count }) => {
+          const [label, input] = field(size + " SCU boxes, of " + count, "take:" + load.id + ":" + size, "", { ...NUMBER, placeholder: "0" });
+          sizes.append(label);
+          return [size, input];
+        });
+        group.append(sizes);
+        taken.push(() => [load.id, inputs.some(([, input]) => input.value.trim()) ? Object.fromEntries(inputs.map(([size, input]) => [size, input.value.trim() ? numberIn(input.value) : 0])) : 0]);
+      } else if (amount !== null) {
+        const [label, input] = field("SCU, of " + amount.toLocaleString("en-US"), "take:" + load.id, "", { ...NUMBER, placeholder: "0" });
+        group.append(label);
+        taken.push(() => [load.id, input.value.trim() ? numberIn(input.value) : 0]);
+      } else {
+        const label = element("label", undefined, "check");
+        const check = element("input");
+        check.type = "checkbox";
+        check.dataset.key = "take:" + load.id;
+        label.append(check, element("span", "All of it"));
+        group.append(label, element("p", "To divide this, enter how much it is first.", "note"));
+        taken.push(() => [load.id, check.checked]);
+      }
+      box.append(group);
+    }
+    const answers = element("div", undefined, "community-row-actions");
+    answers.append(button("Make a new part", "button primary", "divide-yes", () => {
+      const at = draft.parts.indexOf(part);
+      const result = divideDraft(draft, part.id, Object.fromEntries(taken.map((read) => read())));
+      edit(result, result.reason ? "" : "divide:" + result.draft.parts[at + 1].id, "Part " + (at + 2) + " is new.");
+    }), cancel(part));
+    box.append(answers);
+    return box;
+  }
+
+  /** Take over a changed draft, or say why it isn't one. */
+  function edit({ draft: next, reason }, focus, said) {
+    if (reason) {
+      say(reason);
+      return;
+    }
+    draft = next;
+    editing = null;
+    render();
+    say(said);
+    (keyed(focus) ?? $("post-title")).focus();
+  }
+
+  function begin(kind, part) {
+    editing = { kind, part: part.id };
+    say("");
+    render();
+    (kind === "join" ? keyed("with") : dialog.querySelector('[data-first="yes"]') ?? keyed("edit-no")).focus();
+  }
+
+  function partRow(part, index) {
+    const row = element("li", undefined, "post-part");
+    row.append(element("h3", "Part " + (index + 1)));
+    const loads = element("ul", undefined, "post-loads");
+    loads.append(...part.loads.map(loadRow));
+    const mine = element("label", undefined, "check");
+    const check = element("input");
+    check.type = "checkbox";
+    check.checked = part.mine;
+    check.disabled = isAboard(part);
+    check.dataset.key = "mine:" + part.id;
+    check.addEventListener("change", () => {
+      draft = takePart(draft, part.id, check.checked);
+      summarize();
+    });
+    mine.append(check, element("span", isAboard(part) ? "I fly this part, its cargo is aboard my ship" : "I fly this part myself"));
+    row.append(loads, mine);
+    if (editing?.part === part.id) row.append(editing.kind === "join" ? joinBox(part) : divideBox(part));
+    else {
+      const actions = element("div", undefined, "community-row-actions");
+      if (draft.parts.length > 1) actions.append(button("Join", "button", "join:" + part.id, () => begin("join", part), "Join part " + (index + 1) + " with another one"));
+      if (part.loads.some(({ loose }) => !loose)) actions.append(button("Divide", "button", "divide:" + part.id, () => begin("divide", part), "Divide part " + (index + 1)));
+      row.append(actions);
+    }
+    return row;
+  }
+
+  function summarize() {
+    const mine = draft.parts.filter((part) => part.mine).length;
+    write($("post-summary"), plural(draft.parts.length, "part") + ", " + (mine === draft.parts.length ? "all of them yours" : mine ? mine + " of them yours" : "none of them yours, so the mission leaves your plan") + ".");
+  }
+
+  function render() {
+    $("post-parts").replaceChildren(...draft.parts.map(partRow));
+    const first = dialog.querySelector(".community-confirm")?.querySelector("input");
+    if (first) first.dataset.first = "yes";
+    summarize();
+    hint();
+  }
+
+  function start() {
+    draft = suggestParts(mission);
+    editing = null;
+    render();
+  }
+
+  async function send() {
+    if (sending) return;
+    const now = plan.mission(mission.id);
+    if (!now || postReason(now) !== "") {
+      say("This mission isn't in your plan any more, or can't be posted now.");
+      return;
+    }
+    if (stopsIn(now) !== stopsIn(mission)) {
+      mission = structuredClone(now);
+      start();
+      say("The mission has changed, so the parts were made again. Check them, then post.");
+      return;
+    }
+    if (dialog.querySelector('[aria-invalid="true"]')) {
+      say("Enter whole SCU, from 1 to 100,000, or leave it empty.");
+      dialog.querySelector('[aria-invalid="true"]').focus();
+      return;
+    }
+    if (editing) {
+      say("Finish what you began on part " + (draft.parts.findIndex(({ id }) => id === editing.part) + 1) + ", or cancel it.");
+      return;
+    }
+    const problem = draftProblem(draft);
+    if (problem) {
+      say(problem);
+      return;
+    }
+    sending = true;
+    $("post-send").disabled = true;
+    dialog.setAttribute("aria-busy", "true");
+    say("Posting…");
+    try {
+      const request = () => haulRequest(mission, draft, { key: plan.postKey(mission.id), note: $("post-note").value, definition: plan.definition(mission), place });
+      let sent = request();
+      let haul = await call("/hauls", "POST", sent);
+      if (haul.closed_at) {
+        // It was posted and closed before.
+        plan.postKey(mission.id, true);
+        sent = request();
+        haul = await call("/hauls", "POST", sent);
+      }
+      const original = plan.mission(mission.id) ?? mission;
+      dialog.close();
+      posted(haul, { original: structuredClone(original), again: !isAsSent(haul, sent) });
+    } catch (error) {
+      // The mission has a key of its own, so it is never posted twice.
+      say(error.message + (["unreachable", undefined].includes(error.code) ? " You can safely try again." : ""));
+    }
+    sending = false;
+    $("post-send").disabled = false;
+    dialog.removeAttribute("aria-busy");
+  }
+
+  $("post-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    void send();
+  });
+  $("post-again").addEventListener("click", () => {
+    start();
+    say("The parts are as suggested again.");
+  });
+  for (const id of ["post-close", "post-cancel"]) $(id).addEventListener("click", () => dialog.close());
+
+  return {
+    open(id) {
+      const found = plan.mission(id);
+      if (!found || sending) return;
+      const reason = postReason(found);
+      if (reason) plan.announce(reason);
+      if (reason !== "") return;
+      mission = structuredClone(found);
+      write($("post-mission"), postTitle(mission));
+      $("post-note").value = "";
+      say("");
+      const same = known()?.open.find(({ title }) => title === postTitle(mission));
+      write($("post-same"), same ? (same.poster?.id === known().me ? "You have" : (same.poster?.name ?? "Somebody") + " has") + " already posted a haul with this title. If it is the same contract, claim a part of that one instead." : "");
+      $("post-same").hidden = !same;
+      start();
+      dialog.showModal();
+      $("post-title").focus();
+    },
+  };
+}

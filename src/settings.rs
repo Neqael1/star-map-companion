@@ -42,10 +42,10 @@ pub struct HaulProgress {
     pub claim: Claim,
     /// Of the plan at that time.
     pub revision: u64,
-    /// Of the haul at that time. If the server has an older one, it has lost what
-    /// came later.
+    /// Of the server at that time. If it has another one, it was restored from a
+    /// backup and may have lost all of this.
     #[serde(default)]
-    pub version: u64,
+    pub epoch: String,
     #[serde(flatten)]
     pub done: Places,
     /// Where something else has been sent since, and may have got there or not.

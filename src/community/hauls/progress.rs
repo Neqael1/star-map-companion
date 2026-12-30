@@ -9,8 +9,8 @@
 //!
 //! Three things can't be told from the plan, so they are kept there as well: what
 //! was sent without an answer, as it may have got there; the last progress of a
-//! part whose mission has been removed since; and which version of the haul the
-//! server had, as it has lost something if it comes back with an older one.
+//! part whose mission has been removed since; and the server's epoch, as another
+//! one means that it was restored from a backup and may have lost all of it.
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -45,9 +45,9 @@ struct Report {
 #[derive(Default)]
 pub struct Reports {
     claims: BTreeMap<Claim, Report>,
-    /// Those that the server has been asked about since the player signed in or
-    /// started the app.
-    checked: BTreeSet<Claim>,
+    /// How often the server has been restored since the player signed in, and
+    /// until when that is reason to wait.
+    restores: Rest,
     /// For all of them, after something that has nothing to do with the claim.
     rest: Rest,
 }
@@ -61,9 +61,15 @@ impl Reports {
         }
     }
 
-    /// The server may not have what it had any more.
-    pub fn check_again(&mut self) {
-        self.checked.clear();
+    /// The server was restored, so nothing it said still has to be so. One that
+    /// claims it all the time must not keep the app busy.
+    pub fn start_over(&mut self) {
+        self.claims.clear();
+        if self.restores.failures > 0 {
+            self.restores.failed(None);
+        } else {
+            self.restores.failures = 1;
+        }
     }
 }
 
@@ -102,7 +108,7 @@ fn nothing_settled(claim: &Claim) -> HaulProgress {
     HaulProgress {
         claim: claim.clone(),
         revision: 0,
-        version: 0,
+        epoch: String::new(),
         done: Places::default(),
         sending: Places::default(),
         left: None,
@@ -203,20 +209,23 @@ impl Data {
     fn is_unsettled(&self, claim: &Claim, progress: &Progress) -> bool {
         let nothing = Places::default();
         let kept = self.settled.get(claim);
+        if kept.is_some_and(|it| it.left.is_some()) {
+            return true;
+        }
+        let kept = kept.filter(|it| self.epoch.as_ref().is_none_or(|epoch| *epoch == it.epoch));
         let (done, sending) = kept.map_or((&nothing, &nothing), |it| (&it.done, &it.sending));
         differ(&progress.pickups, &done.pickups, &sending.pickups)
             || differ(&progress.deliveries, &done.deliveries, &sending.deliveries)
     }
 
-    /// Whether the server should be asked once if it still has what it had. It
-    /// may have been restored from a backup while nobody was signed in.
+    /// Whether the server should be asked for this haul only to learn its epoch.
+    /// It may have been restored from a backup while nobody was signed in.
     fn is_unchecked(&self, claim: &Claim) -> bool {
-        let settled = self.settled.get(claim);
-        settled.is_some_and(|kept| kept.version > 0) && !self.reports.checked.contains(claim)
+        !self.is_epoch_sure && self.settled.contains_key(claim)
     }
 
-    /// The server, which has this version of the haul, knows of all this now.
-    fn settle(&mut self, claim: &Claim, progress: &Progress, revision: u64, version: u64) {
+    /// The server knows of all this now, in this epoch.
+    fn settle(&mut self, claim: &Claim, progress: &Progress, revision: u64, epoch: &str) {
         let done = |stops: &Stops| -> BTreeSet<String> {
             let done = stops.iter().filter(|(_, completed)| **completed);
             done.map(|(place, _)| place.clone()).collect()
@@ -230,7 +239,7 @@ impl Data {
         let settled = HaulProgress {
             claim: claim.clone(),
             revision,
-            version,
+            epoch: epoch.into(),
             done: Places {
                 pickups: done(&progress.pickups),
                 deliveries: done(&progress.deliveries),
@@ -333,7 +342,8 @@ impl Community {
                             return None;
                         }
                         let own = report.and_then(|it| it.rest.until);
-                        Some((own.max(reports.rest.until), claim))
+                        let all = reports.rest.until.max(reports.restores.until);
+                        Some((own.max(all), claim))
                     });
                 let (at, claim) = waiting.min()?;
                 (at, claim.clone())
@@ -364,7 +374,6 @@ impl Community {
                     failures: 0,
                     until: Some(Instant::now() + REPORT_EVERY),
                 };
-                data.reports.checked.insert(claim.clone());
                 if !still_ours {
                     data.settled.remove(claim);
                 }
@@ -434,10 +443,11 @@ impl Community {
             };
             let known = data.settled.get(claim).cloned();
             let mut known = known.unwrap_or_else(|| nothing_settled(claim));
-            if haul.version < known.version {
-                // It was restored from a backup, so it may have lost everything
-                // that was settled.
-                known = nothing_settled(claim);
+            if haul.epoch != known.epoch {
+                known = HaulProgress {
+                    left: known.left,
+                    ..nothing_settled(claim)
+                };
             }
             let (done_then, sending) = (&known.done, &known.sending);
             let pickups = wanted(
@@ -454,14 +464,14 @@ impl Community {
             );
             if pickups == done(&part.pickups) && deliveries == done(&part.deliveries) {
                 // Perhaps by the last try, whose answer got lost.
-                data.settle(claim, &progress, revision, haul.version);
+                data.settle(claim, &progress, revision, &haul.epoch);
                 return Ok(true);
             }
             if !haul.is_open() {
                 return Ok(false);
             }
             known.revision = revision;
-            known.version = haul.version;
+            known.epoch.clone_from(&haul.epoch);
             let sending = &mut known.sending;
             sending.pickups.extend(changing(&part.pickups, &pickups));
             sending
@@ -483,7 +493,7 @@ impl Community {
         if let Some(mut data) = self.hauls_for(key) {
             data.learn(&answer, me);
             data.note_plan(plan);
-            data.settle(claim, &progress, revision, answer.version);
+            data.settle(claim, &progress, revision, &answer.epoch);
         }
         Ok(true)
     }

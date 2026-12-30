@@ -16,6 +16,10 @@ pub struct Script {
     /// Without it, this is a server from before there were any.
     known: bool,
     revision: u64,
+    /// How often it was restored from a backup.
+    restores: u32,
+    /// Says so with every answer.
+    always_restored: bool,
     hauls: Vec<Value>,
     claims: u32,
     /// Answers to requests with this in them, instead of the right one.
@@ -133,6 +137,10 @@ impl Script {
         {
             return Some(json_answer(200, answer));
         }
+        if self.always_restored {
+            self.restores += 1;
+        }
+        let epoch = json!(format!("e{}", self.restores));
         let me = json!({"id": account["id"], "name": account["name"]});
         let mut path = rest.split('/').skip(1);
         let Some(id) = path.next() else {
@@ -142,7 +150,7 @@ impl Script {
                     let hauls = hauls.filter(|haul| haul["closed_at"].is_null() == open);
                     hauls.map(|haul| summary(haul, &me)).collect()
                 };
-                let list = json!({"revision": self.revision, "open": listed(true),
+                let list = json!({"epoch": epoch, "revision": self.revision, "open": listed(true),
                     "closed": listed(false)});
                 return Some(json_answer(200, list));
             }
@@ -153,6 +161,7 @@ impl Script {
                 new[key] = body[key].clone();
             }
             new["poster"] = me;
+            new["epoch"] = epoch;
             self.hauls.push(new.clone());
             self.revision += 1;
             return Some(json_answer(201, new));
@@ -223,6 +232,7 @@ impl Script {
         }
         // Another member's claim is nobody's business.
         let mut haul = self.hauls[at].clone();
+        haul["epoch"] = epoch;
         for part in haul["parts"].as_array_mut().unwrap() {
             if part["holder"]["id"] != me["id"] {
                 part["claim"] = Value::Null;
@@ -246,7 +256,7 @@ fn part(id: &str) -> Value {
 
 /// Posted by somebody else.
 fn haul(id: &str, parts: &[&str]) -> Value {
-    json!({"id": id, "version": 1, "title": format!("Haul {id}"), "note": null,
+    json!({"epoch": "e0", "id": id, "version": 1, "title": format!("Haul {id}"), "note": null,
         "contract": {"id": "contract-7", "definition": "Haul_AToB"},
         "poster": {"id": "a2", "name": "Bo"}, "posted_at": 1_000,
         "closed_at": null, "outcome": null,
@@ -290,6 +300,18 @@ impl Fake {
         claim
     }
 
+    /// Go back to these hauls, as from a backup. Nobody is told until they
+    /// connect again.
+    fn restore(&self, backup: Vec<Value>) {
+        {
+            let mut script = self.script();
+            script.hauls.hauls = backup;
+            script.hauls.revision += 1_000;
+            script.hauls.restores += 1;
+        }
+        self.news();
+    }
+
     fn wrong(&self, wrong: Option<(&'static str, Fault)>) {
         self.script().hauls.wrong = wrong;
     }
@@ -309,6 +331,15 @@ impl Fake {
         let script = self.script();
         let stops = each_stop(&script.hauls.hauls[haul]["parts"][part]);
         stops.map(|stop| stop["done"] == true).collect()
+    }
+
+    /// The same, while the live connection holds and has nothing to say.
+    async fn has_without_news(&self, haul: usize, part: usize, done: [bool; 4]) {
+        eventually("quietly", async || {
+            self.say("{\"type\":\"ping\"}\n");
+            self.done(haul, part) == done
+        })
+        .await;
     }
 
     async fn has(&self, haul: usize, part: usize, done: [bool; 4]) {
@@ -684,7 +715,7 @@ async fn nonsense_about_hauls_never_reaches_the_page() {
     let pilot = Pilot::new("hauls-wrong", &fake).await;
     let before = pilot.reads(8).await;
     let good = summary(&haul("h1", &["p1"]), &json!({"id": "a1"}));
-    let board = |open: Value| json!({"revision": 9, "open": open, "closed": []});
+    let board = |open: Value| json!({"epoch": "e0", "revision": 9, "open": open, "closed": []});
     let wrong = |key: &str, value: Value| {
         let mut wrong = good.clone();
         wrong[key] = value;
@@ -692,9 +723,11 @@ async fn nonsense_about_hauls_never_reaches_the_page() {
     };
     for wrong in [
         json!([]),
-        json!({"open": [], "closed": []}),
-        json!({"revision": 1u64 << 60, "open": [], "closed": []}),
-        json!({"revision": 9, "open": [], "closed": [good]}),
+        json!({"epoch": "e0", "open": [], "closed": []}),
+        json!({"epoch": "e0", "revision": 1u64 << 60, "open": [], "closed": []}),
+        json!({"epoch": "e0", "revision": 9, "open": [], "closed": [good]}),
+        json!({"revision": 9, "open": [], "closed": []}),
+        json!({"epoch": " \u{7}", "revision": 9, "open": [], "closed": []}),
         board(json!([good, good])),
         board(json!(vec![good.clone(); OPEN_LIMIT + 1])),
         wrong("id", json!("../me")),
@@ -728,6 +761,8 @@ async fn nonsense_about_hauls_never_reaches_the_page() {
     for wrong in [
         haul("h2", &["p1"]),
         haul("h1", &["p1", "p1"]),
+        wrong(&|haul| haul["epoch"] = Value::Null),
+        wrong(&|haul| haul["epoch"] = json!("\u{202e}")),
         wrong(&|haul| haul["parts"][0]["id"] = json!("a/b")),
         wrong(&|haul| haul["parts"] = json!(vec![part("p1"); PART_LIMIT + 1])),
         wrong(&|haul| haul["parts"][0]["pickups"] = json!(vec![stop("x"); STOP_LIMIT + 1])),
@@ -977,7 +1012,7 @@ async fn an_older_answer_does_not_undo_what_the_player_has_just_done() {
         let mut script = fake.script();
         script.hauls.revision = 8;
         let open = [summary(&script.hauls.hauls[0], &json!({"id": "a1"}))];
-        json!({"revision": 8, "open": open, "closed": []})
+        json!({"epoch": "e0", "revision": 8, "open": open, "closed": []})
     };
     // The list is on its way while the player claims a part.
     let hold = Arc::new(Notify::new());
@@ -1506,6 +1541,8 @@ async fn a_haul_as_large_as_the_server_takes_fits() {
     let pilot = Pilot::new("hauls-large", &fake).await;
     let shown = pilot.reads(7).await;
     assert_eq!(shown["open"].as_array().unwrap().len(), 200);
+    // The page has no use for the epoch.
+    large.as_object_mut().unwrap().remove("epoch");
     assert_eq!(shown["mine"], json!([large]));
 }
 
@@ -1654,22 +1691,213 @@ async fn a_server_restored_from_a_backup_gets_everything_again() {
                 .any(|it| it.done.deliveries.contains("lorville"))
         };
         eventually("saved", async || settled()).await;
-        let restore = || {
-            let mut script = fake.script();
-            script.hauls.hauls = backup;
-            script.hauls.revision += 1_000;
-        };
+        let restore = || fake.restore(backup);
         // Neither the plan changes nor does anybody look at the hauls.
         let _pilot = if restart {
             pilot.restart(|_| restore()).await
         } else {
             restore();
-            fake.news();
             fake.hang_up();
             pilot
         };
         fake.has(0, 0, [true, true, true, false]).await;
     }
+}
+
+#[tokio::test]
+async fn every_part_is_sent_again_after_each_restore() {
+    // Sending one part raises the version of its haul, and so do others.
+    for (number, (last, others, restart)) in [
+        (0, false, false),
+        (1, false, false),
+        (1, true, false),
+        (0, false, true),
+        (1, true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hauls = vec![haul("h1", &["p1", "p2", "p3"]), haul("h2", &["p1"])];
+        let fake = Fake::hauls(hauls).await;
+        let claims = [(0, 0), (0, 1), (1, 0)].map(|(haul, part)| fake.give(haul, part, Some("a1")));
+        let mut pilot = Pilot::new(&format!("restored-parts-{number}"), &fake).await;
+        let claims = [
+            pilot.claim("h1", "p1", &claims[0]),
+            pilot.claim("h1", "p2", &claims[1]),
+            pilot.claim("h2", "p1", &claims[2]),
+        ];
+        let backup = fake.script().hauls.hauls.clone();
+        let plan = |done: [&[&str]; 3]| {
+            let missions = claims.iter().zip(done);
+            json!(
+                missions
+                    .map(|(claim, done)| mission(claim, done))
+                    .collect::<Vec<_>>()
+            )
+        };
+        let mut done: [&[&str]; 3] = [&["everus"], &["everus"], &["everus"]];
+        done[last] = &[];
+        pilot.plans(plan(done)).await;
+        fake.has(0, 1 - last, [false, true, false, false]).await;
+        pilot.all_sent().await;
+        done[last] = &["everus"];
+        pilot.plans(plan(done)).await;
+        let all_there = async || {
+            for (haul, part) in [(0, 0), (0, 1), (1, 0)] {
+                fake.has(haul, part, [false, true, false, false]).await;
+            }
+        };
+        all_there().await;
+        pilot.all_sent().await;
+        eventually("saved", async || {
+            let saved = settings::haul_progress(&pilot.app.file);
+            saved.iter().filter(|it| it.done.pickups.len() == 1).count() == 3
+        })
+        .await;
+        let restore = || {
+            let mut backup = backup.clone();
+            if others {
+                backup[0]["version"] = json!(100);
+            }
+            fake.restore(backup);
+        };
+        if restart {
+            pilot = pilot.restart(|_| restore()).await;
+        } else {
+            restore();
+            fake.hang_up();
+        }
+        all_there().await;
+        // And once more.
+        restore();
+        fake.hang_up();
+        all_there().await;
+        pilot.all_sent().await;
+        assert!(!pilot.hauls().await.to_string().contains("epoch"));
+    }
+}
+
+#[tokio::test]
+async fn a_removed_mission_is_still_reported_after_a_restore() {
+    let (fake, pilot, claim) = flying("restored-left", &["everus"]).await;
+    let backup = fake.script().hauls.hauls.clone();
+    fake.has(0, 0, [false, true, false, false]).await;
+    pilot.all_sent().await;
+    fake.wrong(Some((PROGRESS, Fault::Status(503, "gone"))));
+    pilot
+        .plans(json!([mission(&claim, &["everus", "lorville"])]))
+        .await;
+    pilot.plans(json!([])).await;
+    remembers(&pilot, 1).await;
+    let mut backup = backup;
+    for stop in backup[0]["parts"][0]["pickups"].as_array_mut().unwrap() {
+        stop["done"] = json!(false);
+    }
+    fake.restore(backup);
+    fake.hang_up();
+    // The first try after that fails as well.
+    let back = settings::haul_progress;
+    eventually("tried", async || {
+        back(&pilot.app.file).iter().any(|it| it.epoch == "e1")
+    })
+    .await;
+    assert_eq!(pilot.unsent().await, 1);
+    fake.wrong(None);
+    fake.has(0, 0, [false, true, true, false]).await;
+    pilot.all_sent().await;
+}
+
+#[tokio::test]
+async fn a_restore_that_the_page_notices_first_counts_as_well() {
+    let (fake, pilot, _claim) = flying("restored-page", &["everus"]).await;
+    let backup = {
+        let mut backup = fake.script().hauls.hauls.clone();
+        for stop in backup[0]["parts"][0]["pickups"].as_array_mut().unwrap() {
+            stop["done"] = json!(false);
+        }
+        backup
+    };
+    fake.has(0, 0, [false, true, false, false]).await;
+    // Without a look at the list, which the page would then go on asking for.
+    eventually("saved", async || {
+        let saved = settings::haul_progress(&pilot.app.file);
+        saved.iter().any(|it| it.done.pickups.len() == 1)
+    })
+    .await;
+    eventually("live", async || pilot.app.live().await["hauls"] == 8).await;
+    // The live connection says nothing of it.
+    fake.restore(backup);
+    let path = format!("{HAULS}/h1");
+    let shown = pilot.app.act("GET", &path, Value::Null).await;
+    assert_eq!(shown.get("epoch"), None);
+    fake.has_without_news(0, 0, [false, true, false, false])
+        .await;
+}
+
+#[tokio::test]
+async fn a_haul_that_was_gone_is_back_after_a_restore() {
+    for done in [&[] as &[&str], &["everus"]] {
+        let name = format!("restored-gone-{}", done.len());
+        let (fake, pilot, claim) = flying(&name, &[]).await;
+        pilot.reads(8).await;
+        let backup = std::mem::take(&mut fake.script().hauls.hauls);
+        fake.script().hauls.revision += 1;
+        fake.tell();
+        pilot.plans(json!([mission(&claim, done)])).await;
+        let shown = pilot.reads(9).await;
+        assert_eq!(shown["mine"], json!([]));
+        // It is given up on.
+        pilot.all_sent().await;
+        fake.restore(backup);
+        fake.hang_up();
+        eventually("live", async || pilot.app.live().await["hauls"] == 1_009).await;
+        // The page asks just once, and is the first to, as nothing is left to be
+        // sent.
+        pilot.hauls().await;
+        if !done.is_empty() {
+            fake.has_without_news(0, 0, [false, true, false, false])
+                .await;
+        }
+        let shown = pilot.reads(1_009).await;
+        assert_eq!(ids(&shown["mine"]), ["h1"]);
+    }
+}
+
+#[tokio::test]
+async fn the_page_gets_the_older_hauls_of_a_restored_server() {
+    let mut old = haul("h1", &["p1"]);
+    old["poster"] = json!({"id": "a1", "name": "Mira"});
+    let mut new = old.clone();
+    new["version"] = json!(9);
+    new["title"] = json!("Changed later");
+    let fake = Fake::hauls(vec![new]).await;
+    let pilot = Pilot::new("restored-older", &fake).await;
+    let shown = pilot.reads(7).await;
+    assert_eq!(shown["mine"][0]["title"], "Changed later");
+    fake.restore(vec![old]);
+    fake.hang_up();
+    let shown = pilot.reads(1_007).await;
+    assert_eq!(shown["mine"][0]["title"], "Haul h1");
+    assert_eq!(shown["open"][0]["title"], "Haul h1");
+}
+
+#[tokio::test]
+async fn a_server_that_is_always_restored_does_not_keep_the_app_busy() {
+    let fake = Fake::hauls(vec![haul("h1", &["p1", "p2"])]).await;
+    let first = fake.give(0, 0, Some("a1"));
+    let second = fake.give(0, 1, Some("a1"));
+    fake.script().hauls.always_restored = true;
+    let pilot = Pilot::new("restored-always", &fake).await;
+    let missions = [("p1", first), ("p2", second)].map(|(part, claim)| {
+        let claim = pilot.claim("h1", part, &claim);
+        mission(&claim, &["everus"])
+    });
+    pilot.plans(json!(missions)).await;
+    fake.has(0, 0, [false, true, false, false]).await;
+    fake.has(0, 1, [false, true, false, false]).await;
+    sleep(Duration::from_secs(2)).await;
+    let asked = fake.seen("/v1/hauls/h1");
+    assert!(asked < 80, "{asked}");
 }
 
 #[tokio::test]

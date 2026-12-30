@@ -7,6 +7,8 @@ use std::{
     sync::Mutex,
 };
 
+use crate::shared_plan::Claim;
+
 const CHANNELS: [&str; 4] = ["LIVE", "PTU", "EPTU", "TECH-PREVIEW"];
 const NO_FOLDER: &str = "Could not find the user settings folder.";
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
@@ -23,9 +25,24 @@ struct Settings {
     shares_as: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     community: Option<Community>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    haul_progress: Vec<HaulProgress>,
     /// Kept as found, so going back a version does not lose newer settings.
     #[serde(flatten)]
     other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Which stops of a claimed part of a haul were finished in the plan when that
+/// was last settled with the community server. What differs from it since is the
+/// player's doing, and what the server says otherwise isn't.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct HaulProgress {
+    #[serde(flatten)]
+    pub claim: Claim,
+    /// Of the plan at that time.
+    pub revision: u64,
+    pub pickups: Vec<String>,
+    pub deliveries: Vec<String>,
 }
 
 /// The community server the player used last. Its key is never kept here.
@@ -57,6 +74,7 @@ impl Default for Settings {
             auto_update: true,
             shares_as: None,
             community: None,
+            haul_progress: Vec::new(),
             other: serde_json::Map::new(),
         }
     }
@@ -163,6 +181,22 @@ pub fn set_community(file: &Path, community: Option<Community>) -> Result<(), St
         return Ok(());
     }
     settings.community = community;
+    save_to(file, &settings)
+}
+
+pub fn haul_progress(file: &Path) -> Vec<HaulProgress> {
+    load_from(file).map_or_else(|_| Vec::new(), |settings| settings.haul_progress)
+}
+
+pub fn set_haul_progress(file: &Path, progress: Vec<HaulProgress>) -> Result<(), String> {
+    let _lock = SETTINGS_LOCK
+        .lock()
+        .map_err(|_| "Could not access the community setting.")?;
+    let mut settings = load_from(file)?;
+    if settings.haul_progress == progress {
+        return Ok(());
+    }
+    settings.haul_progress = progress;
     save_to(file, &settings)
 }
 

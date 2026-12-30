@@ -31,8 +31,8 @@ use tokio::{
 };
 
 use super::{
-    ANSWER_LIMIT, Community, Key, NAME_LIMIT, RECHECK, REFRESH_EVERY, Trouble, asked_to_wait,
-    finish, is_id, known, plain, refusal, refused, request,
+    ANSWER_LIMIT, Community, Key, NAME_LIMIT, RECHECK, REFRESH_EVERY, Trouble, WHOLE,
+    asked_to_wait, finish, is_id, known, plain, refusal, refused, request,
     share::{self, Whereabouts},
     unexpected,
 };
@@ -151,6 +151,9 @@ pub struct News {
     /// Only `None` when nothing has come from the server yet.
     visible: Option<bool>,
     party: Option<Party>,
+    /// Counts the changes to hauls. `None` if the server knows none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hauls: Option<u64>,
 }
 
 impl News {
@@ -162,7 +165,7 @@ impl News {
             None => None,
         };
         let fits = news.online.len() <= ONLINE_LIMIT;
-        let fits = fits && news.visible.is_some();
+        let fits = fits && news.visible.is_some() && news.hauls.is_none_or(|it| it <= WHOLE);
         (fits && news.online.iter().all(|id| is_id(id))).then_some(news)
     }
 
@@ -183,6 +186,7 @@ impl News {
             online: Vec::new(),
             visible: None,
             party: None,
+            hauls: None,
         }
     }
 }
@@ -219,6 +223,14 @@ pub struct View {
     pub party: bool,
     /// The party sees something of the player.
     pub shown: bool,
+}
+
+/// What hauls have to know.
+#[derive(Clone, Copy)]
+pub struct Heard {
+    pub stream: u64,
+    /// The revision of the hauls. `None` if the server knows no hauls.
+    pub hauls: Option<u64>,
 }
 
 pub struct Live {
@@ -309,6 +321,25 @@ impl Live {
             lost: last.lost.map(|at| at.elapsed()).unwrap_or_default(),
             party: member.is_some(),
             shown: member.is_some_and(|it| it.status.is_some()),
+        })
+    }
+
+    /// What the last news for this key says about that, if there was any.
+    pub fn knows_hauls(&self, key: &Key) -> Option<bool> {
+        let last = self.last();
+        let last = last.as_ref().filter(|last| last.key == *key)?;
+        Some(last.news.hauls.is_some())
+    }
+
+    /// `None` without a connection for this key.
+    pub fn heard(&self, key: &Key) -> Option<Heard> {
+        let last = self.last();
+        let last = last
+            .as_ref()
+            .filter(|it| it.key == *key && it.lost.is_none())?;
+        Some(Heard {
+            stream: last.stream,
+            hauls: last.news.hauls,
         })
     }
 
@@ -640,7 +671,7 @@ async fn pass_on(community: &Community, key: &Key, stream: u64, mut lines: Lines
 }
 
 impl Community {
-    fn current_key(&self) -> Option<Key> {
+    pub(super) fn current_key(&self) -> Option<Key> {
         self.state().session.as_ref()?.key.clone()
     }
 

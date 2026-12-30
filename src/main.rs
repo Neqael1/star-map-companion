@@ -1341,6 +1341,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     updater.start();
     community.start();
     community.share(&telemetry);
+    community.haul(&shared_plan);
     let quit = async {
         if no_tray {
             std::future::pending::<()>().await;

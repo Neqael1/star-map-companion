@@ -33,7 +33,7 @@ use self::{
 };
 pub use self::{
     activity::Page,
-    private::{Login, Reset},
+    private::{KNOWN_DAYS, Login, Reset},
     ranks::{Permission, Permissions, ShownRank},
 };
 use crate::{
@@ -412,6 +412,7 @@ impl Database {
                     _ => old_role,
                 };
                 if role != old_role {
+                    private::end_resets(&change, &id)?;
                     activity::record(&change, now, Event::OwnerMade, None, Some(&id))?;
                 }
                 change.execute(
@@ -991,7 +992,7 @@ fn forget_secrets(copy: &Path) -> Result<(), Failure> {
     connection.pragma_update(None, "secure_delete", true)?;
     connection.pragma_update(None, "journal_mode", "memory")?;
     connection.execute_batch("DELETE FROM sessions; DELETE FROM invites;")?;
-    private::forget_resets(&connection)?;
+    private::forget_secrets(&connection)?;
     connection.close().map_err(|(_, error)| error.into())
 }
 
@@ -1060,15 +1061,21 @@ pub fn backup_names(folder: &Path) -> io::Result<Vec<String>> {
 }
 
 /// Make this day's backup unless there is one. Called every hour, so that a
-/// server that is off at night has backups too.
+/// server that is off at night has backups too. One from before an update or a
+/// restore doesn't count: it has nothing of what came after.
 pub fn back_up_daily(folder: &Path, now: u64) -> Result<(), Failure> {
     let today: String = Connection::open_in_memory()?.query_row(
-        "SELECT strftime('community-%Y-%m-%d', ?1 / 1000, 'unixepoch')",
+        "SELECT strftime('community-%Y-%m-%d-', ?1 / 1000, 'unixepoch')",
         [now],
         |row| row.get(0),
     )?;
     let made = backup_names(folder)?;
-    if !made.iter().any(|name| name.starts_with(&today)) {
+    let is_daily = |name: &String| {
+        let time = name.strip_prefix(&today);
+        let time = time.and_then(|time| time.strip_suffix(".db"));
+        time.is_some_and(|time| time.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    if !made.iter().any(is_daily) {
         back_up(folder, now, "")?;
     }
     Ok(())
@@ -1160,7 +1167,7 @@ fn prepare_restored(backup: &Path, restored: &Path, blocks: &[Block]) -> Result<
     // The password of whoever is deleted here has to go too.
     connection.pragma_update(None, "foreign_keys", true)?;
     connection.execute_batch("DELETE FROM sessions; DELETE FROM invites;")?;
-    private::forget_resets(&connection)?;
+    private::forget_secrets(&connection)?;
     for block in blocks {
         connection.execute(
             "INSERT OR REPLACE INTO blocked (discord_id, id, name, blocked_at)

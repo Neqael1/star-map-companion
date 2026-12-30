@@ -256,3 +256,7 @@ test("a link for a new password is read from the address, and only a whole one",
   assert.equal(resetFromPath("/reset/" + code + "/"), code);
   for (const path of ["/reset/", "/reset/" + code.slice(1), "/reset/" + code + "x", "/reset/" + code + "/x", "/invite/" + code]) assert.equal(resetFromPath(path), null, path);
 });
+
+test("the pages say that a cookie is kept for a year after a password", () => {
+  for (const text of [script, signIn.page]) assert.match(text, /With a password, an?(?:other)? cookie lets the server know this browser for a year/);
+});

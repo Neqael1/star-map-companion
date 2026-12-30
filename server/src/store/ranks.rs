@@ -9,7 +9,7 @@ use super::{
     Account, Database, Role,
     activity::{self, Event},
     begin, owners,
-    private::PREFIX,
+    private::{self, PREFIX},
     role, role_name,
 };
 use crate::{problem::Problem, secrets, text};
@@ -486,6 +486,7 @@ impl Database {
             [&*other.id, role_name(role)],
         )?;
         end_invites(&change)?;
+        private::end_resets(&change, &other.id)?;
         activity::record_by(&change, now, event, &by, Some(&other.id))?;
         Ok(change.commit()?)
     }
@@ -515,6 +516,7 @@ impl Database {
             [&owner.id, DEFAULT_RANK],
         )?;
         end_invites(&change)?;
+        private::end_resets(&change, &owner.id)?;
         activity::record(&change, now, Event::OwnerSteppedDown, None, Some(&owner.id))?;
         Ok(change.commit()?)
     }

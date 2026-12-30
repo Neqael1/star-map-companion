@@ -99,9 +99,13 @@ fn backups_have_no_links_for_new_passwords() {
     let (_, member) = join_as(&mut database, "Bob");
     let reset = database.make_reset(&owner.id, &member.id, NOW).unwrap();
     let hash = secrets::hash(&reset.code);
+    let known = database.remember_browser("bob", "the hash of Bob", None, NOW);
+    let known = secrets::hash(&known.unwrap().unwrap());
     back_up_daily(&folder.0, NOW).unwrap();
     let backup = folder.0.join(BACKUPS).join(&backups(&folder)[0]);
     assert!(!holds(&backup, &hash) && !holds(&backup, reset.code.as_bytes()));
+    assert!(!holds(&backup, &known));
+    assert!(database.knows_browser("bob", &known, NOW).unwrap());
     // Without this, nobody with a password could sign in after a restore.
     assert!(holds(&backup, b"the hash of Bob"));
     // The original has the link, but never as it is.
@@ -117,6 +121,7 @@ fn backups_have_no_links_for_new_passwords() {
     let database = open(&folder);
     let refused = database.reset_for(&reset.code, NOW).err();
     assert_eq!(refused, Some(Problem::ResetInvalid));
+    assert!(!database.knows_browser("bob", &known, NOW).unwrap());
     assert_eq!(
         database.login_of("bob").unwrap().unwrap().account,
         member.id
@@ -217,12 +222,10 @@ fn whoever_runs_the_server_can_help_everybody_with_a_password() {
     );
 
     // One that has run out is forgotten.
-    let count =
-        |database: &Database| column::<u32>(database, "SELECT count(*) FROM password_resets")[0];
     database.tidy(NOW + DAY - 1).unwrap();
-    assert_eq!(count(&database), 1);
+    assert_eq!(resets(&database), 1);
     database.tidy(NOW + DAY).unwrap();
-    assert_eq!(count(&database), 0);
+    assert_eq!(resets(&database), 0);
 }
 
 #[test]
@@ -241,4 +244,144 @@ fn a_private_account_leaves_no_trace_in_the_files_either() {
     database.delete_own_account(&account.id, NOW).unwrap();
     database.tidy(NOW).unwrap();
     assert!(!found("Zaphod") && !found("zaphod") && !found(&account.id));
+}
+
+fn resets(database: &Database) -> u32 {
+    column(database, "SELECT count(*) FROM password_resets")[0]
+}
+
+/// Two owners and a member. Returns their IDs.
+fn two_owners(database: &mut Database) -> [String; 3] {
+    let [ada, bob, cyd] = ["Ada", "Bob", "Cyd"].map(|name| join_as(database, name).1.id);
+    database.set_role(&ada, &bob, Role::Owner, NOW).unwrap();
+    [ada, bob, cyd]
+}
+
+#[test]
+fn a_link_doesnt_outlast_what_let_its_maker_make_it() {
+    type End = fn(&mut Database, &str, &str);
+    let ends: [End; 4] = [
+        |database, _, maker| database.end_owner(maker, NOW).unwrap(),
+        |database, _, maker| {
+            let by = maker.to_owned();
+            database.set_role(&by, maker, Role::Member, NOW).unwrap();
+        },
+        |database, _, maker| database.delete_own_account(maker, NOW).unwrap(),
+        |database, other, maker| {
+            database.end_owner(maker, NOW).unwrap();
+            database.remove_account(other, maker, NOW).unwrap();
+            // Not even if they come back as an owner.
+            let_back_in(database, maker);
+            let invite = database.owner_invite(NOW).unwrap();
+            let who = newcomer("Bob");
+            database.sign_in(who, Some(&invite.code), "", NOW).unwrap();
+        },
+    ];
+    for end in ends {
+        let folder = Folder::new();
+        let mut database = open(&folder);
+        let [ada, bob, cyd] = two_owners(&mut database);
+        let reset = database.make_reset(&bob, &cyd, NOW).unwrap();
+        assert!(database.reset_for(&reset.code, NOW).is_ok());
+        end(&mut database, &ada, &bob);
+        assert_eq!(resets(&database), 0);
+        let refused = database.reset_password(&reset.code, "new".into(), NOW);
+        assert_eq!(refused.err(), Some(Problem::ResetInvalid));
+        // What the other one or the server makes is not concerned.
+        let reset = database.make_reset(&ada, &cyd, NOW).unwrap();
+        assert!(database.reset_for(&reset.code, NOW).is_ok());
+    }
+}
+
+#[test]
+fn a_link_for_a_member_never_opens_an_owners_account() {
+    for how in ["another owner", "an owner's invite"] {
+        let folder = Folder::new();
+        let mut database = open(&folder);
+        let [ada, _, cyd] = two_owners(&mut database);
+        let reset = database.make_reset(&ada, &cyd, NOW).unwrap();
+        if how == "another owner" {
+            database.set_role(&ada, &cyd, Role::Owner, NOW).unwrap();
+        } else {
+            let invite = database.owner_invite(NOW).unwrap();
+            let who = Entrant::Private {
+                account: cyd.clone(),
+                hash: "the hash of Cyd".into(),
+            };
+            database.sign_in(who, Some(&invite.code), "", NOW).unwrap();
+        }
+        assert_eq!(resets(&database), 0, "{how}");
+        let refused = database.reset_password(&reset.code, "new".into(), NOW);
+        assert_eq!(refused.err(), Some(Problem::ResetInvalid), "{how}");
+        // Nor when they are a member again.
+        database.end_owner(&cyd, NOW).unwrap();
+        assert!(database.reset_for(&reset.code, NOW).is_err());
+        // Whoever runs the server can still help an owner.
+        let reset = database.make_any_reset(&ada, NOW).unwrap();
+        assert!(
+            database
+                .reset_password(&reset.code, "new".into(), NOW)
+                .is_ok()
+        );
+    }
+}
+
+/// Should a link be left over in spite of that.
+#[test]
+fn who_is_an_owner_is_looked_at_again_when_a_link_is_used() {
+    for change in [
+        "UPDATE accounts SET role = 'member' WHERE name = 'Bob'",
+        "UPDATE accounts SET role = 'owner' WHERE name = 'Cyd'",
+    ] {
+        let folder = Folder::new();
+        let mut database = open(&folder);
+        let [_, bob, cyd] = two_owners(&mut database);
+        let reset = database.make_reset(&bob, &cyd, NOW).unwrap();
+        database.connection.execute(change, []).unwrap();
+        assert!(database.reset_for(&reset.code, NOW).is_err());
+        let refused = database.reset_password(&reset.code, "new".into(), NOW);
+        assert_eq!(refused.err(), Some(Problem::ResetInvalid), "{change}");
+    }
+}
+
+#[test]
+fn an_account_knows_a_few_browsers_for_a_year() {
+    let folder = Folder::new();
+    let mut database = open(&folder);
+    join_as(&mut database, "Ada");
+    join_as(&mut database, "Bob");
+    let mut remember = |replaces: Option<Hash>| {
+        let secret = database.remember_browser("ada", "the hash of Ada", replaces, NOW);
+        secrets::hash(&secret.unwrap().unwrap())
+    };
+    let mut known: Vec<_> = (0..6).map(|_| remember(None)).collect();
+    known.push(remember(Some(known[3])));
+    let knows = |database: &Database, name: &str, now| {
+        let knows = known
+            .iter()
+            .map(|secret| database.knows_browser(name, secret, now));
+        knows.map(Result::unwrap).collect::<Vec<_>>()
+    };
+    let expected = [false, true, true, false, true, true, true];
+    assert_eq!(knows(&database, "ada", NOW), expected);
+    assert_eq!(knows(&database, "bob", NOW), [false; 7]);
+    // Not for a password that isn't theirs, nor for nobody.
+    for (name, hash) in [("ada", "the hash of Bob"), ("cyd", "the hash of Ada")] {
+        let none = database.remember_browser(name, hash, Some(known[6]), NOW);
+        assert_eq!(none.unwrap(), None);
+    }
+    assert_eq!(knows(&database, "ada", NOW), expected);
+
+    let end = day(NOW) + 365 * DAY;
+    assert_eq!(knows(&database, "ada", end - 1), expected);
+    assert_eq!(knows(&database, "ada", end), [false; 7]);
+    let count =
+        |database: &Database| column::<u32>(database, "SELECT count(*) FROM known_browsers")[0];
+    database.tidy(end - 1).unwrap();
+    assert_eq!(count(&database), 5);
+    let ada = owner_id(&database);
+    let bob = database.login_of("bob").unwrap().unwrap().account;
+    database.set_role(&ada, &bob, Role::Owner, NOW).unwrap();
+    database.delete_own_account(&ada, NOW).unwrap();
+    assert_eq!(count(&database), 0);
 }

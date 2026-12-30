@@ -296,13 +296,16 @@ version of the app is needed for that. Some of its sentences still speak only of
   the name the others see, and it can't be changed. Two can't differ only in capital
   letters.
 - The **password** has 10 to 128 characters of any kind. The server refuses those that
-  contain the username, repeat one character, or are among the most common ones. Members
-  can change theirs in the browser, under **Account**. That ends their other sign-ins,
+  contain the username, repeat one character, or are little more than common words, rows
+  of keys and repetitions. Members can change theirs in the browser, under **Account**. That ends their other sign-ins,
   also in the app.
 - After about ten wrong passwords for a username, that connection has to wait a minute
-  for each further try. After a hundred from everywhere together, everybody has to wait
-  for that username, half a minute for each. Whoever is signed in already doesn't notice,
-  and a link for a new password still works.
+  for each further try. After a hundred from everywhere together, there is only one more
+  try every half minute for everybody, so somebody who keeps guessing from many places
+  can keep others from signing in with that username. That doesn't concern whoever is
+  signed in already, nor browsers in which the right password was used in the last year:
+  they have ten tries of their own. A link for a new password works as well. An owner who
+  is locked out gets one with [`reset-password`](#forgotten-passwords).
 - A private account and a Discord account can't be joined into one. Somebody who wants to
   change needs a new invite.
 - When you remove a player with a private account, nobody can take that username until you
@@ -321,6 +324,8 @@ The server knows no email address, so it can't help by itself. **An owner** can:
 nobody else, as whoever has it gets into the account. Make sure first that it is really
 them who asks. The link works once, for 24 hours, and a new one replaces it. With the new
 password, all their earlier sign-ins end. The activity log shows who made a link for whom.
+A link stops working when the member becomes an owner, or when the owner who made it no
+longer is one.
 
 Owners can't do this for each other. Whoever runs the server can do it for everybody, with
 the username or the account's ID, which `owners` lists for owners:
@@ -407,7 +412,8 @@ After a restore:
 | With Discord: the display name, as of the last sign-in | to show who is in the community | the account is deleted |
 | With a private account: the username | to recognise the player, and to show who is in the community | the account is deleted |
 | With a private account: a hash of the password (Argon2id, with a random salt) | to check the password | the account is deleted or removed, or the password is changed |
-| Links for a new password: a hash of the code, whose it is and when it ends | to let a member set a new password | it is used or replaced, or 24 hours |
+| Links for a new password: a hash of the code, whose it is, which owner made it and when it ends | to let a member set a new password | it is used or replaced, 24 hours, or either of them becomes or stops being an owner |
+| Per browser in which the right password was used, the newest five: a hash of the secret in its cookie and when that ends | to let the player in there while others guess at the password | the password is changed, or a year after the last sign-in there |
 | A random account ID, the rank and whether the player is an owner | to know what they may do | the account is deleted |
 | When the player joined | shown to all members | the account is deleted |
 | The day the player was last seen, without a time | shown to owners and to members who may remove others | the account is deleted |
@@ -420,14 +426,16 @@ After a restore:
 
 All members see each other's name, rank and when they joined, and who is an owner.
 
-The page for browsers sets two cookies, both only for signing in: one for the way to
-Discord and back, which lasts 10 minutes, and one that keeps the browser signed in for
-7 days. It loads nothing from anywhere else.
+The pages for browsers set three cookies, all only for signing in: one for the way to
+Discord and back, which lasts 10 minutes, one that keeps the browser signed in for 7 days,
+and after a sign-in with a password one by which the server knows the browser for a year.
+That one signs nobody in. The pages load nothing from anywhere else.
 
 What is deleted is overwritten in the database file within an hour. Backups hold
 the same as the database, so what is deleted is gone from them after 14 more backups,
 which is normally 14 days. Your own snapshots keep it for as long as you keep
-those. Only sign-ins, invites and links for a new password are left out of backups.
+those. Only sign-ins, known browsers, invites and links for a new password are left out of
+backups.
 
 **The hashes of passwords are in the backups**, because nobody with a private account could
 sign in after a restore without them. A password can't be read from its hash, but whoever

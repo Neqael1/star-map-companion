@@ -141,6 +141,12 @@ fn network_key(address: IpAddr) -> Option<IpAddr> {
     }
 }
 
+/// Whom to count a guess at a password under. It is for one account only, so
+/// others on the same network hardly notice.
+pub fn guesser_key(address: IpAddr) -> IpAddr {
+    network_key(address).unwrap_or(address)
+}
+
 fn first_bits(address: Ipv6Addr, bits: u32) -> IpAddr {
     Ipv6Addr::from_bits(address.to_bits() >> (128 - bits) << (128 - bits)).into()
 }

@@ -6,6 +6,7 @@ use crate::passwords::Password;
 
 const WEB: &str = "__Host-star-map-web";
 const ATTEMPT: &str = "__Host-star-map-sign-in";
+const KNOWN: &str = "__Host-star-map-known";
 /// What a browser sends along for a script on our own page.
 const OWN: [(&str, &str); 3] = [
     ("x-star-map-api", "1"),
@@ -93,7 +94,7 @@ impl Community {
     async fn code_for_app(&self, form: &str, name: &str) -> String {
         let answer = self.for_app(form, name, SECRET).await;
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
-        assert!(!answer.headers.contains_key("set-cookie"));
+        assert_eq!(cookie_of(&answer, WEB), None);
         let url = answer.json()["url"].as_str().unwrap().to_owned();
         let start = format!("http://127.0.0.1:{PORT}/signed-in?code=");
         assert!(url.starts_with(&start), "{url}");
@@ -140,6 +141,15 @@ impl Community {
         let body = json!({ "username": name, "password": password });
         let answer = self.send_from(from, "POST", PAGES[0], &OWN, Some(body));
         answer.await.status.as_u16()
+    }
+
+    /// Sign in from a browser that has this cookie to be known by.
+    async fn log_in_known(&self, known: &str, name: &str, password: &str) -> Answer {
+        let cookie = format!("{KNOWN}={known}");
+        let headers = [&OWN[..], &[("cookie", &cookie)]].concat();
+        let body = json!({ "username": name, "password": password });
+        self.send_from("5.5.5.5", "POST", PAGES[0], &headers, Some(body))
+            .await
     }
 
     fn limit_guesses(&mut self, client: Rate, together: Rate) {
@@ -365,6 +375,12 @@ async fn turned_off_nothing_of_it_is_there_and_accounts_wait() {
         let body = json!({ "username": "Ada", "password": SECRET, "app": app() });
         off.post(path, "", body).await.is_error(404, "not_found");
     }
+    // Whatever is there for the app means nothing, as before.
+    for nothing in [app(), json!(5), json!({ "port": "x" })] {
+        let body = json!({ "app": nothing });
+        let answer = off.post("/v1/web/sign-in", "", body).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    }
     for path in ["/reset/x", "/sign-in.js", "/reset.js"] {
         let answer = off.send("GET", path, &[], None).await;
         answer.is_error(404, "not_found");
@@ -428,7 +444,7 @@ async fn without_the_portal_only_the_app_can_be_signed_in() {
     let code = community.reset_code(&owner, &id).await;
     let answer = community.use_reset(&code, OTHER).await;
     assert_eq!(answer.json(), json!({ "url": null, "username": "Bob" }));
-    assert!(!answer.headers.contains_key("set-cookie"));
+    assert_eq!(cookie_of(&answer, WEB), None);
     let answer = community.for_app("sign-in", "Bob", OTHER).await;
     assert_eq!(answer.status, StatusCode::OK);
 }
@@ -629,16 +645,18 @@ async fn usernames_and_passwords_have_rules_that_are_explained() {
         ("🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀", "over and over"),
         ("Password123", "easy to guess"),
         ("1234567890", "easy to guess"),
+        ("Password1!", "easy to guess"),
+        ("qwerty1234", "easy to guess"),
     ] {
         refused("Ada", password, why).await;
     }
-    let long = "🚀é".repeat(64);
+    let long = "🚀é1 ñß😀x".repeat(16);
     let body = json!({ "username": "Ada", "password": long, "invite": link });
     let answer = community.post(PAGES[1], "", body).await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
     assert_eq!(community.log_in("Ada", &long).await.status, 200);
     // All of it counts.
-    let almost = format!("{}e", &long[..long.len() - 2]);
+    let almost = format!("{}y", &long[..long.len() - 1]);
     assert_eq!(community.log_in("Ada", &almost).await.status, 403);
 }
 
@@ -1067,4 +1085,145 @@ async fn a_password_of_an_older_kind_is_hashed_anew() {
     );
     assert_eq!(community.log_in("Ada", SECRET).await.status, 200);
     assert_eq!(hash().await.1, newer);
+}
+
+/// Strangers can use up all the guesses there are for a username. Whoever used
+/// the right password in a browser before still gets in there.
+#[tokio::test]
+async fn guesses_from_elsewhere_dont_keep_a_known_browser_out() {
+    let mut community = Community::private().await;
+    let answer = community.create("Ada", Some(&community.owner_link)).await;
+    let joined = cookie_of(&answer, KNOWN).unwrap();
+    let ada = cookie_of(&answer, WEB).unwrap();
+    let owner = community.token_for("Ada").await;
+    let link = community.new_link(&owner, 1).await;
+    let answer = community.create("Bob", Some(&link)).await;
+    let bobs = cookie_of(&answer, KNOWN).unwrap();
+
+    let none = Rate {
+        burst: 2.0,
+        per_second: 0.0001,
+    };
+    community.limit_guesses(none, none);
+    assert_eq!(community.guess("1.1.1.1", "Ada", OTHER).await, 403);
+    assert_eq!(community.guess("2.2.2.2", "Ada", OTHER).await, 403);
+    // It is over for everybody else, and nothing tells them why, not even with a
+    // cookie that is made up or belongs to another account.
+    let refused = community.log_in("Ada", SECRET).await;
+    refused.is_error(429, "rate_limited");
+    let long = "x".repeat(5000);
+    for known in ["", STATE, &bobs, &long, "%00"] {
+        let answer = community.log_in_known(known, "Ada", SECRET).await;
+        assert_eq!(
+            (answer.status, &answer.text),
+            (refused.status, &refused.text)
+        );
+        assert_eq!(answer.headers, refused.headers);
+    }
+    let answer = community.log_in_known(&joined, "ADA", SECRET).await;
+    assert_eq!(answer.json(), json!({ "url": "/" }));
+    let mut cookies = answer.headers.get_all("set-cookie").iter();
+    let cookie = cookies.find(|cookie| cookie.to_str().unwrap().starts_with(KNOWN));
+    let (cookie, attributes) = cookie.unwrap().to_str().unwrap().split_once("; ").unwrap();
+    assert_eq!(
+        attributes,
+        "Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict"
+    );
+    let known = cookie.rsplit('=').next().unwrap();
+    // Each secret works for one sign-in.
+    assert_ne!(known, joined);
+    let answer = community.log_in_known(&joined, "Ada", SECRET).await;
+    answer.is_error(429, "rate_limited");
+
+    // It is no password, and nobody is signed in by it.
+    for wrong in [OTHER, ""] {
+        let answer = community.log_in_known(known, "Ada", wrong).await;
+        assert_eq!(told(&answer), (403, "wrong_password".into()));
+        assert!(!answer.headers.contains_key("set-cookie"));
+    }
+    // A thief of the cookie has few guesses too.
+    let answer = community.log_in_known(known, "Ada", SECRET).await;
+    answer.is_error(429, "rate_limited");
+    let cookie = format!("{KNOWN}={known}");
+    let headers = [&OWN[..], &[("cookie", &cookie)]].concat();
+    let me = community.send("GET", "/v1/me", &headers, None).await;
+    me.is_error(401, "signed_out");
+    let me = community.api("GET", "/v1/me", known, None).await;
+    me.is_error(401, "signed_out");
+    assert!(community.is_in(&ada).await);
+}
+
+#[tokio::test]
+async fn a_new_password_makes_other_browsers_unknown() {
+    let mut community = Community::private().await;
+    let answer = community.create("Ada", Some(&community.owner_link)).await;
+    let web = cookie_of(&answer, WEB).unwrap();
+    let first = cookie_of(&answer, KNOWN).unwrap();
+    // One that signs the app in is known as well.
+    let answer = community.for_app("sign-in", "Ada", SECRET).await;
+    let second = cookie_of(&answer, KNOWN).unwrap();
+
+    let body = json!({ "current": SECRET, "new": OTHER });
+    let changed = community.post(PAGES[3], &web, body).await;
+    assert_eq!(cookie_of(&changed, WEB), None);
+    let third = cookie_of(&changed, KNOWN).unwrap();
+    let made = community
+        .app
+        .store()
+        .run(|database| database.make_any_reset("ada", unix_time()));
+    let code = made.await.unwrap().code;
+
+    let none = Rate {
+        burst: 1.0,
+        per_second: 0.0001,
+    };
+    community.limit_guesses(none, none);
+    assert_eq!(community.guess("1.1.1.1", "Ada", SECRET).await, 403);
+    for old in [&first, &second] {
+        let answer = community.log_in_known(old, "Ada", OTHER).await;
+        answer.is_error(429, "rate_limited");
+    }
+    let answer = community.log_in_known(&third, "Ada", OTHER).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let fourth = cookie_of(&answer, KNOWN).unwrap();
+
+    let answer = community.use_reset(&code, SECRET).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let fifth = cookie_of(&answer, KNOWN).unwrap();
+    let answer = community.log_in_known(&fourth, "Ada", SECRET).await;
+    answer.is_error(429, "rate_limited");
+    let answer = community.log_in_known(&fifth, "Ada", SECRET).await;
+    assert_eq!(answer.status, StatusCode::OK);
+}
+
+/// A link made for a member would otherwise give away an owner's account.
+#[tokio::test]
+async fn a_link_ends_when_its_member_becomes_an_owner_or_its_owner_a_member() {
+    let community = Community::private().await;
+    let ada = community.joined("Ada", &community.owner_link).await;
+    let ada = community.id_of(&ada).await;
+    let owner = community.token_for("Ada").await;
+    let link = community.new_link(&owner, 5).await;
+    let id = async |name: &str| community.id_of(&community.joined(name, &link).await).await;
+    let (bob, cyd) = (id("Bob").await, id("Cyd").await);
+    let role = async |by: &str, id: &str, role: &str| {
+        let path = format!("/v1/accounts/{id}/role");
+        let body = Some(json!({ "role": role }));
+        let answer = community.api("PUT", &path, by, body).await;
+        assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text);
+    };
+    let for_bob = community.reset_code(&owner, &bob).await;
+    role(&owner, &bob, "owner").await;
+    let refused = community.use_reset(&for_bob, OTHER).await;
+    refused.is_error(403, "reset_invalid");
+
+    let bobs = community.token_for("Bob").await;
+    let from_ada = community.reset_code(&owner, &cyd).await;
+    role(&owner, &ada, "member").await;
+    let refused = community.use_reset(&from_ada, OTHER).await;
+    refused.is_error(403, "reset_invalid");
+    // One by somebody who is still an owner works.
+    let from_bob = community.reset_code(&bobs, &cyd).await;
+    let answer = community.use_reset(&from_bob, OTHER).await;
+    assert_eq!(answer.status, StatusCode::OK);
 }

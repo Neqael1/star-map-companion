@@ -25,9 +25,9 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use crate::{
-    caller::{ATTEMPT_COOKIE, Caller, Portal, WEB_COOKIE, cookie, set_cookie},
+    caller::{ATTEMPT_COOKIE, Caller, KNOWN_COOKIE, Known, Portal, WEB_COOKIE, cookie, set_cookie},
     config::Config,
-    guesses::Guesses,
+    guesses::{Guesser, Guesses},
     limits::{Crowding, Limiter, Rate, Shared, client_key},
     passwords::Hashing,
     pending::{Attempt, FIRST_USE, Goal, Kept, PATIENCE, Pending, Ticket},
@@ -36,8 +36,8 @@ use crate::{
     secrets::{self, Hash},
     serve::Peer,
     store::{
-        Account, DAY, Database, Entrant, Invite, Member, Page, Permission, Permissions, Reset,
-        Role, ShownRank, Store, WEB_SESSION_DAYS,
+        Account, DAY, Database, Entrant, Invite, KNOWN_DAYS, Member, Page, Permission, Permissions,
+        Reset, Role, ShownRank, Store, WEB_SESSION_DAYS,
     },
     text,
 };
@@ -435,7 +435,7 @@ fn goal(
     invite: Option<String>,
     start: Option<Start>,
 ) -> Result<Goal, Problem> {
-    if let Some(start) = start.filter(|_| app.config.private) {
+    if let Some(start) = start {
         return start.goal();
     }
     if !app.config.portal {
@@ -517,10 +517,16 @@ fn web_cookie(value: &str, seconds: u64) -> SetCookie {
     AppendHeaders([(header::SET_COOKIE, cookie)])
 }
 
+fn known_cookie(value: &str) -> SetCookie {
+    let cookie = set_cookie(KNOWN_COOKIE, value, KNOWN_DAYS * DAY / 1000, "Strict");
+    AppendHeaders([(header::SET_COOKIE, cookie)])
+}
+
 #[derive(Deserialize)]
 struct WebStart {
     invite: Option<String>,
-    app: Option<Start>,
+    /// Of no meaning, whatever it is, unless a page for the app can ask.
+    app: Option<Value>,
 }
 
 /// Only for our own page, so that no other can sign somebody in here.
@@ -531,6 +537,9 @@ async fn start_web_sign_in(
     request: Request,
 ) -> Result<Response, Problem> {
     let WebStart { invite, app: start } = body(request).await?;
+    let start = start.filter(|_| app.config.private);
+    let start = start.map(|start| Start::deserialize(start).map_err(|_| INCOMPLETE));
+    let start = start.transpose()?;
     // Whether the invite works is only told to who has signed in at Discord.
     let goal = goal(&app, caller, invite, start)?;
     let (cookie, url) = begin(&app, client, goal).ok_or(Problem::Unavailable)?;

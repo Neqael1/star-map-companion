@@ -21,6 +21,7 @@ use crate::{
 /// `__Host-` keeps other hosts of the same domain from setting these.
 pub const WEB_COOKIE: &str = "__Host-star-map-web";
 pub const ATTEMPT_COOKIE: &str = "__Host-star-map-sign-in";
+pub const KNOWN_COOKIE: &str = "__Host-star-map-known";
 
 const FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
@@ -72,6 +73,20 @@ impl FromRequestParts<Arc<App>> for Portal {
             ));
         }
         Ok(Self(Caller::read(method, headers, app.config())))
+    }
+}
+
+/// The hash of the secret that a browser got for a password that was right. It
+/// signs nobody in. Whether it is worth anything is for the database to say.
+pub struct Known(pub Option<Hash>);
+
+impl<State: Sync> FromRequestParts<State> for Known {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &State) -> Result<Self, Infallible> {
+        let secret = cookie(&parts.headers, KNOWN_COOKIE);
+        let secret = secret.filter(|secret| secrets::is_well_formed(secret));
+        Ok(Self(secret.map(secrets::hash)))
     }
 }
 

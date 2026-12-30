@@ -30,22 +30,20 @@ struct Credentials {
     app: Option<Start>,
 }
 
-/// Look at a password, unless there were too many wrong ones. `whose` names the
-/// allowance this counts against. Returns the hash to go on with.
+/// Look at a password, unless there were too many wrong ones by this guesser.
+/// Returns the hash to go on with.
 async fn check_password(
     app: &App,
-    client: Client,
-    whose: &str,
+    guesser: Guesser,
     password: Password,
     login: Option<Login>,
 ) -> Result<Option<(String, String)>, Problem> {
-    let whose = secrets::hash(whose);
-    let guess = app.guesses.take(client.0, whose, Instant::now());
+    let guess = app.guesses.take(guesser, Instant::now());
     guess.map_err(Problem::RateLimited)?;
     let (account, kept) = login.map(|login| (login.account, login.hash)).unzip();
     let verdict = app.hashing.verify(password, kept.clone()).await;
     if !matches!(&verdict, Ok(verdict) if !verdict.right) {
-        app.guesses.give_back(client.0, whose, Instant::now());
+        app.guesses.give_back(guesser, Instant::now());
     }
     let verdict = verdict?;
     let (Some(account), Some(kept), true) = (account, kept, verdict.right) else {
@@ -61,23 +59,54 @@ async fn check_password(
     app.store.run(work).await
 }
 
+/// Remember this browser, so that others who guess at this account can't keep
+/// its player out here. That only helps later, so a sign-in never fails for it.
+async fn remember_browser(
+    app: &App,
+    Known(known): Known,
+    key: String,
+    hash: String,
+) -> Option<SetCookie> {
+    let now = app.now();
+    let work = move |database: &mut Database| database.remember_browser(&key, &hash, known, now);
+    let secret = app.store.run(work).await.ok()??;
+    Some(known_cookie(&secret))
+}
+
 async fn sign_in(
     State(app): State<Arc<App>>,
     Extension(client): Extension<Client>,
     Portal(caller): Portal,
+    Known(known): Known,
     request: Request,
 ) -> Result<Response, Problem> {
     let asked: Credentials = body(request).await?;
     let goal = goal(&app, caller, asked.invite, asked.app)?;
     let key = username_key(&asked.username);
-    let whose = format!("username {key}");
-    let login = app
+    let whose = secrets::hash(&format!("username {key}"));
+    let (asked_for, now) = (key.clone(), app.now());
+    let (login, guesser) = app
         .store
-        .run(move |database| database.login_of(&key))
+        .run(move |database| {
+            // Known to this account, or as good as none.
+            let guesser = match known {
+                Some(known) if database.knows_browser(&asked_for, &known, now)? => {
+                    Guesser::Known(known)
+                }
+                _ => Guesser::Client(client.0, whose),
+            };
+            Ok((database.login_of(&asked_for)?, guesser))
+        })
         .await?;
-    let right = check_password(&app, client, &whose, asked.password, login).await?;
+    let right = check_password(&app, guesser, asked.password, login).await?;
     let (account, hash) = right.ok_or(Problem::WrongPassword)?;
-    arrive(&app, goal, Entrant::Private { account, hash }).await
+    let who = Entrant::Private {
+        account,
+        hash: hash.clone(),
+    };
+    let answer = arrive(&app, goal, who).await?;
+    let cookie = remember_browser(&app, Known(known), key, hash).await;
+    Ok((cookie, answer).into_response())
 }
 
 /// Make a private account. For the app it isn't made here but when the app
@@ -85,6 +114,7 @@ async fn sign_in(
 async fn join(
     State(app): State<Arc<App>>,
     Portal(caller): Portal,
+    known: Known,
     request: Request,
 ) -> Result<Response, Problem> {
     let asked: Credentials = body(request).await?;
@@ -99,7 +129,15 @@ async fn join(
             .await?;
     }
     let hash = app.hashing.hash(asked.password).await?;
-    arrive(&app, goal, Entrant::New { username, hash }).await
+    let key = username_key(&username);
+    let who = Entrant::New {
+        username,
+        hash: hash.clone(),
+    };
+    let answer = arrive(&app, goal, who).await?;
+    // For the app there is no account yet, and so nothing to remember.
+    let cookie = remember_browser(&app, known, key, hash).await;
+    Ok((cookie, answer).into_response())
 }
 
 /// Let somebody in where they came from. The page goes to the address in the
@@ -136,8 +174,9 @@ async fn change_password(
     State(app): State<Arc<App>>,
     Extension(client): Extension<Client>,
     Portal(caller): Portal,
+    known: Known,
     request: Request,
-) -> Result<StatusCode, Problem> {
+) -> Result<Response, Problem> {
     let login = app
         .signed_in(caller, |database, account, _| {
             database.own_login(&account.id)
@@ -147,16 +186,20 @@ async fn change_password(
     new.check(&login.username)?;
     // An allowance of its own, so that strangers who guess at the password
     // can't keep the player from changing it.
-    let whose = format!("account {}", login.account);
-    let right = check_password(&app, client, &whose, current, Some(login)).await?;
+    let whose = secrets::hash(&format!("account {}", login.account));
+    let guesser = Guesser::Client(client.0, whose);
+    let key = username_key(&login.username);
+    let right = check_password(&app, guesser, current, Some(login)).await?;
     let wrong = Problem::NotAllowed("This isn't your current password.");
     let (_, old) = right.ok_or(wrong)?;
     let new = app.hashing.hash(new).await?;
+    let hash = new.clone();
     app.signed_in(caller, move |database, account, session| {
         database.change_password(&account.id, &session, &old, &new)
     })
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    let cookie = remember_browser(&app, known, key, hash).await;
+    Ok((cookie, StatusCode::NO_CONTENT).into_response())
 }
 
 #[derive(Deserialize)]
@@ -170,6 +213,7 @@ struct NewPassword {
 async fn set_new_password(
     State(app): State<Arc<App>>,
     Portal(caller): Portal,
+    remembered: Known,
     request: Request,
 ) -> Result<Response, Problem> {
     let NewPassword { code, password } = body(request).await?;
@@ -181,7 +225,7 @@ async fn set_new_password(
         .await?;
     password.check(&login.username)?;
     let hash = app.hashing.hash(password).await?;
-    let (portal, replaces) = (app.config.portal, web_session(caller));
+    let (portal, replaces, kept) = (app.config.portal, web_session(caller), hash.clone());
     let secret = app
         .store
         .run(move |database| {
@@ -193,12 +237,11 @@ async fn set_new_password(
             Ok(Some(secret))
         })
         .await?;
-    let Some(secret) = secret else {
-        return Ok(Json(json!({ "url": null, "username": login.username })).into_response());
-    };
-    let (cookie, url) = arrived(&secret, false);
-    let answer = json!({ "url": url, "username": login.username });
-    Ok((cookie, Json(answer)).into_response())
+    let (cookie, url) = secret.map(|secret| arrived(&secret, false)).unzip();
+    let answer = Json(json!({ "url": url, "username": login.username }));
+    let key = username_key(&login.username);
+    let known = remember_browser(&app, remembered, key, kept).await;
+    Ok((cookie, known, answer).into_response())
 }
 
 /// An owner makes a link for a member who forgot their password.

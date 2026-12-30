@@ -1,12 +1,12 @@
-//! Accounts with a username and a password instead of Discord, and links to set
-//! a new password. Passwords are hashed before they get here.
+//! Accounts with a username and a password instead of Discord, links to set a
+//! new password, and the browsers that know one. Passwords are hashed before they get here.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::{
-    Database, Entrant, HOUR,
+    DAY, Database, Entrant, HOUR,
     activity::{self, Event},
-    begin, find_invite,
+    begin, day, find_invite,
     ranks::{Act, check, find},
 };
 use crate::{
@@ -18,6 +18,8 @@ use crate::{
 /// What private accounts have in front of their ID in the place of a Discord ID.
 pub const PREFIX: &str = "private:";
 const RESET_HOURS: u64 = 24;
+pub const KNOWN_DAYS: u64 = 365;
+const KNOWN_EACH: u32 = 5;
 
 /// A link's secret, which only its maker ever sees.
 pub struct Reset {
@@ -69,36 +71,80 @@ pub fn add(change: &Transaction, account: &str, username: &str, hash: &str) -> R
     Ok(())
 }
 
-/// Take the links out of a copy. One of an older version may have none.
-pub fn forget_resets(copy: &Connection) -> rusqlite::Result<()> {
+/// Take the links and the browsers out of a copy. One of an older version may
+/// have neither.
+pub fn forget_secrets(copy: &Connection) -> rusqlite::Result<()> {
     let known: bool = copy.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'password_resets')",
         [],
         |row| row.get(0),
     )?;
     if known {
-        copy.execute("DELETE FROM password_resets", [])?;
+        copy.execute_batch("DELETE FROM password_resets; DELETE FROM known_browsers;")?;
     }
+    Ok(())
+}
+
+/// To be done whenever somebody becomes an owner or is one no more. A link made
+/// for a member must not lead to an owner's account, and one that an owner made
+/// must not outlast that.
+pub fn end_resets(change: &Transaction, account: &str) -> rusqlite::Result<()> {
+    change.execute(
+        "DELETE FROM password_resets WHERE account = ?1 OR made_by = ?1",
+        [account],
+    )?;
+    Ok(())
+}
+
+/// After a new password, whatever let somebody in with the old one is gone.
+fn forget_old_password(change: &Transaction, account: &str) -> rusqlite::Result<()> {
+    change.execute("DELETE FROM password_resets WHERE account = ?1", [account])?;
+    change.execute("DELETE FROM known_browsers WHERE account = ?1", [account])?;
     Ok(())
 }
 
 pub fn tidy(connection: &Connection, now: u64) -> rusqlite::Result<()> {
     connection.execute("DELETE FROM password_resets WHERE expires_at <= ?1", [now])?;
+    connection.execute("DELETE FROM known_browsers WHERE ends_at <= ?1", [now])?;
     Ok(())
 }
 
 /// Make a link for this account, in the place of an earlier one.
-fn insert_reset(change: &Transaction, account: &str, now: u64) -> rusqlite::Result<Reset> {
+fn insert_reset(
+    change: &Transaction,
+    account: &str,
+    made_by: Option<&str>,
+    now: u64,
+) -> rusqlite::Result<Reset> {
     let reset = Reset {
         code: secrets::secret(),
         expires_at: now + RESET_HOURS * HOUR,
     };
     change.execute("DELETE FROM password_resets WHERE account = ?1", [account])?;
     change.execute(
-        "INSERT INTO password_resets (code_hash, account, expires_at) VALUES (?1, ?2, ?3)",
-        params![secrets::hash(&reset.code), account, reset.expires_at],
+        "INSERT INTO password_resets (code_hash, account, made_by, expires_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            secrets::hash(&reset.code),
+            account,
+            made_by,
+            reset.expires_at
+        ],
     )?;
     Ok(reset)
+}
+
+/// The account a link is for, if it works. Changes of who is an owner delete
+/// the links they concern; this makes sure once more.
+fn find_reset(connection: &Connection, code: &str, now: u64) -> rusqlite::Result<Option<String>> {
+    let query = "SELECT accounts.id FROM password_resets
+                 JOIN accounts ON accounts.id = password_resets.account
+                 LEFT JOIN accounts AS maker ON maker.id = made_by
+                 WHERE code_hash = ?1 AND expires_at > ?2
+                 AND (made_by IS NULL OR maker.role = 'owner' AND accounts.role = 'member')";
+    connection
+        .query_row(query, params![secrets::hash(code), now], |row| row.get(0))
+        .optional()
 }
 
 const LOGIN: &str = "SELECT accounts.id, accounts.name, hash
@@ -179,7 +225,7 @@ impl Database {
             "DELETE FROM sessions WHERE account = ?1 AND token_hash <> ?2",
             params![account, session],
         )?;
-        change.execute("DELETE FROM password_resets WHERE account = ?1", [account])?;
+        forget_old_password(&change, account)?;
         Ok(change.commit()?)
     }
 
@@ -194,7 +240,7 @@ impl Database {
             &by,
             Some(&member.id),
         )?;
-        let reset = insert_reset(&change, &member.id, now)?;
+        let reset = insert_reset(&change, &member.id, Some(&by.id), now)?;
         change.commit()?;
         Ok(reset)
     }
@@ -218,20 +264,14 @@ impl Database {
             });
         };
         activity::record(&change, now, Event::PasswordResetMade, None, Some(&id))?;
-        let reset = insert_reset(&change, &id, now)?;
+        let reset = insert_reset(&change, &id, None, now)?;
         change.commit()?;
         Ok(reset)
     }
 
     /// Whose password a link is for. This doesn't use it up.
     pub fn reset_for(&self, code: &str, now: u64) -> Result<Login, Problem> {
-        let query = "SELECT account FROM password_resets
-                     WHERE code_hash = ?1 AND expires_at > ?2";
-        let account: Option<String> = self
-            .connection
-            .query_row(query, params![secrets::hash(code), now], |row| row.get(0))
-            .optional()?;
-        let login = match account {
+        let login = match find_reset(&self.connection, code, now)? {
             Some(account) => self.login("account", &account)?,
             None => None,
         };
@@ -247,12 +287,8 @@ impl Database {
         now: u64,
     ) -> Result<Entrant, Problem> {
         let change = begin(&mut self.connection)?;
-        let query = "DELETE FROM password_resets
-                     WHERE code_hash = ?1 AND expires_at > ?2 RETURNING account";
-        let account: Option<String> = change
-            .query_row(query, params![secrets::hash(code), now], |row| row.get(0))
-            .optional()?;
-        let account = account.ok_or(Problem::ResetInvalid)?;
+        let account = find_reset(&change, code, now)?.ok_or(Problem::ResetInvalid)?;
+        forget_old_password(&change, &account)?;
         change.execute(
             "UPDATE passwords SET hash = ?2 WHERE account = ?1",
             [&account, &hash],
@@ -260,5 +296,60 @@ impl Database {
         change.execute("DELETE FROM sessions WHERE account = ?1", [&account])?;
         change.commit()?;
         Ok(Entrant::Private { account, hash })
+    }
+
+    /// Whether the account with this username was signed in to with its password
+    /// in the browser that has this secret.
+    pub fn knows_browser(
+        &self,
+        username_key: &str,
+        secret: &Hash,
+        now: u64,
+    ) -> Result<bool, Problem> {
+        let query = "SELECT EXISTS (
+                         SELECT 1 FROM known_browsers JOIN passwords USING (account)
+                         WHERE secret_hash = ?1 AND username_key = ?2 AND ends_at > ?3)";
+        let known = params![secret, username_key, now];
+        Ok(self.connection.query_row(query, known, |row| row.get(0))?)
+    }
+
+    /// Remember the browser in which the password with this hash was right, in
+    /// the place of what it was known by. Returns the secret for its cookie, or
+    /// nothing if there is no such account, or if it has another password by now.
+    pub fn remember_browser(
+        &mut self,
+        username_key: &str,
+        hash: &str,
+        replaces: Option<Hash>,
+        now: u64,
+    ) -> Result<Option<String>, Problem> {
+        let change = begin(&mut self.connection)?;
+        let query = "SELECT account FROM passwords WHERE username_key = ?1 AND hash = ?2";
+        let account: Option<String> = change
+            .query_row(query, [username_key, hash], |row| row.get(0))
+            .optional()?;
+        let Some(account) = account else {
+            return Ok(None);
+        };
+        if let Some(replaced) = replaces {
+            change.execute(
+                "DELETE FROM known_browsers WHERE secret_hash = ?1",
+                [replaced],
+            )?;
+        }
+        let secret = secrets::secret();
+        // Only by the day, as with other sign-ins. The row says which is newer.
+        change.execute(
+            "INSERT INTO known_browsers (secret_hash, account, ends_at) VALUES (?1, ?2, ?3)",
+            params![secrets::hash(&secret), account, day(now) + KNOWN_DAYS * DAY],
+        )?;
+        change.execute(
+            "DELETE FROM known_browsers WHERE rowid IN (
+                 SELECT rowid FROM known_browsers WHERE account = ?1
+                 ORDER BY rowid DESC LIMIT -1 OFFSET ?2)",
+            params![account, KNOWN_EACH],
+        )?;
+        change.commit()?;
+        Ok(Some(secret))
     }
 }

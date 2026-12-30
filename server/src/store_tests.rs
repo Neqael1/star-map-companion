@@ -868,3 +868,30 @@ fn backups_let_nobody_in() {
 
 #[path = "store_private_tests.rs"]
 mod private;
+
+/// Whoever joins after an update would otherwise be in no backup until the next
+/// day.
+#[test]
+fn a_backup_from_before_an_update_or_a_restore_isnt_that_days() {
+    let folder = Folder::new();
+    first_version(&folder);
+    let mut database = open(&folder);
+    join(&mut database, 1);
+    assert_eq!(backups(&folder).len(), 1);
+    back_up_daily(&folder.0, NOW + 1000).unwrap();
+    let made = backups(&folder);
+    assert_eq!(made.len(), 2, "{made:?}");
+    assert_eq!(made[1], "community-2026-12-27-120001.db");
+    // That one is.
+    back_up_daily(&folder.0, NOW + 2000).unwrap();
+    assert_eq!(backups(&folder).len(), 2);
+
+    let folder = Folder::new();
+    let mut database = open(&folder);
+    join(&mut database, 1);
+    drop(database);
+    back_up_daily(&folder.0, NOW - DAY).unwrap();
+    restore(&folder.0, &backups(&folder)[0], NOW).unwrap();
+    back_up_daily(&folder.0, NOW + 1000).unwrap();
+    assert_eq!(backups(&folder).len(), 3, "{:?}", backups(&folder));
+}

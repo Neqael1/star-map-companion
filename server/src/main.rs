@@ -4,6 +4,7 @@
 mod caller;
 mod config;
 mod discord;
+mod guessable;
 mod guesses;
 mod limits;
 mod passwords;

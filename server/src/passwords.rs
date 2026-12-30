@@ -10,7 +10,7 @@ use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVe
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-use crate::{problem::Problem, secrets};
+use crate::{guessable::is_guessable, problem::Problem, secrets};
 
 /// 19 MiB, two passes and one lane, as OWASP recommends for Argon2id.
 const MEMORY: u32 = 19_456;
@@ -33,46 +33,6 @@ const PASSWORD: std::ops::RangeInclusive<usize> = 10..=128;
 /// No character takes more than four.
 const PASSWORD_BYTES: usize = 4 * 128;
 
-/// Among the most used ones, those that are long enough. In lower case.
-const COMMON: [&str; 36] = [
-    "0123456789",
-    "0987654321",
-    "1234567890",
-    "1234567891",
-    "12345678910",
-    "123456789a",
-    "1q2w3e4r5t",
-    "1q2w3e4r5t6y",
-    "1qaz2wsx3edc",
-    "9876543210",
-    "abc123456789",
-    "abcd123456",
-    "abcd1234567",
-    "abcdefghij",
-    "administrator",
-    "asdfghjkl1",
-    "changeme123",
-    "football123",
-    "iloveyou12",
-    "iloveyou123",
-    "letmein123",
-    "password01",
-    "password10",
-    "password12",
-    "password123",
-    "password1234",
-    "passwordpassword",
-    "princess123",
-    "q1w2e3r4t5",
-    "qwerty12345",
-    "qwerty123456",
-    "qwertyuiop",
-    "qwertyuiop123",
-    "starcitizen",
-    "starcitizen1",
-    "welcome123",
-];
-
 /// Has no way to be printed, so that it can't end up in a log.
 #[derive(Deserialize)]
 #[serde(transparent)]
@@ -94,9 +54,10 @@ impl Password {
         if password.chars().all(|character| Some(character) == first) {
             return problem("Choose a password that isn't one character over and over.");
         }
-        if COMMON.contains(&&*lower) {
+        if is_guessable(&lower) {
             return problem(
-                "Many people use this password, so it is easy to guess. Choose another.",
+                "This password is easy to guess, because it is little more than common words, \
+                 rows of keys or repetitions. Choose another, such as a few unrelated words.",
             );
         }
         Ok(())
@@ -261,14 +222,5 @@ mod tests {
         let hashing = Hashing::new();
         let verdict = hashing.verify("anything".into(), None).await.unwrap();
         assert!(!verdict.right && verdict.newer.is_none());
-    }
-
-    #[test]
-    fn the_list_of_common_passwords_can_match() {
-        for common in COMMON {
-            assert!(PASSWORD.contains(&common.len()), "{common}");
-            assert_eq!(common, common.to_lowercase());
-            assert!(Password::from(common).check("ada").is_err());
-        }
     }
 }

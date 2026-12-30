@@ -355,7 +355,7 @@ function start() {
     $("paste-create").hidden = false;
     say("sign-again-note", "For joining with another account, or for a link that makes you an owner.");
     say("welcome-sign-in", "Sign in there the same way as here. No invite is needed for that.");
-    say("privacy", "With Discord, this community's server stores your Discord name and ID. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game is sent. Other members see your name, rank and when you joined, and the activity log keeps what was done for 90 days. Signing in here keeps this browser signed in for 7 days with a cookie.");
+    say("privacy", "With Discord, this community's server stores your Discord name and ID. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game is sent. Other members see your name, rank and when you joined, and the activity log keeps what was done for 90 days. Signing in here keeps this browser signed in for 7 days with a cookie. With a password, another cookie lets the server know this browser for a year, so that others who guess at your password can't keep you out.");
   }
   void boot();
 }

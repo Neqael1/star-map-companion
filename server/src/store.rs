@@ -1200,9 +1200,8 @@ fn read_blocks(database: &Path) -> rusqlite::Result<Vec<Block>> {
     blocks.collect()
 }
 
-/// Copy a backup, check it and add `blocks`. Sessions and invites are left out:
-/// some of them may have been ended since because they fell into the wrong hands.
-/// Not creating it, and writing only so far as SQLite's log needs it.
+/// Open the database about to be replaced. This doesn't create it, and writes
+/// only so far as SQLite's log needs it.
 fn open_replaced(database: &Path) -> rusqlite::Result<Connection> {
     Connection::open_with_flags(
         database,
@@ -1222,6 +1221,9 @@ fn read_choices(database: &Path) -> rusqlite::Result<Vec<(String, bool)>> {
     choices.collect()
 }
 
+/// Copy a backup, check it and add `blocks` and `choices`. Sessions and invites
+/// are left out: some of them may have been ended since because they fell into
+/// the wrong hands.
 fn prepare_restored(
     backup: &Path,
     restored: &Path,

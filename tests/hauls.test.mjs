@@ -4,8 +4,8 @@ import test from "node:test";
 import { earningId, recordCompleted } from "../web/earnings.js";
 import {
   answerWhole, coveredContracts, coversTracked, divideDraft, draftProblem, dropPart, enterLoad, fitProblem, followLog, followNews, hasCargoAboard, haulNews, haulRequest, haulsToClose,
-  isAsSent, isPaidByGame, joinDraft, loadAmount, missingParts, partFits, partNote, partOf, partProgress, postKey, postReason, putParts, restoreWhole, sameContractHauls,
-  stopsFromPart, strayCargo, suggestParts, takePart, tidyHauls, unpaidHaul, wholeQuestion, wrongTotals,
+  isAsSent, isPaidByGame, joinDraft, loadAmount, missingParts, partFits, partNote, partOf, partProgress, payDelivered, payEnded, payFinished, postKey, postReason, putParts, restoreWhole, rewardText, sameContractHauls,
+  stopsFromPart, strayCargo, suggestParts, takePart, tidyHauls, wholeQuestion, wrongTotals,
 } from "../web/hauls.js";
 import { cargoLots } from "../web/mission-cargo.js";
 import { createMissionSync } from "../web/mission-sync.js";
@@ -634,20 +634,190 @@ test("what the community would refuse is left out or asked for first", () => {
   assert.equal(postKey({ id: "mission-1", postKey: "k" }), "k");
 });
 
-test("the poster is paid once, also without a part, and others when all of theirs are done", () => {
+/** A mission entered by hand: 10 SCU of gold and 20 SCU of tin, each with a pickup and a delivery of its own. */
+const twoLegs = (extra = {}, done = {}) => ({
+  id: "0".repeat(31) + "1", title: "By hand", reward: 100_000, included: true,
+  pickups: [stop("everus", { cargo: [scu("Gold", 10)], ...done }), stop("baijini", { cargo: [scu("Tin", 20)] })],
+  deliveries: [stop("levski", { cargo: [scu("Gold", 10)], ...done }), stop("tressler", { cargo: [scu("Tin", 20)] })], ...extra,
+});
+
+test("a leg that was delivered by hand doesn't keep the whole mission in the plan", () => {
+  for (const log of [undefined, { id: "contract-1" }]) {
+    for (const edit of [(draft) => draft, mineFirst]) {
+      const ada = player(haulServer(), "a1", emptyPlan([twoLegs({ log }, { completed: true })]));
+      ada.post(twoLegs().id, edit);
+      assert.deepEqual(pickupsOf(ada.plan), edit === mineFirst ? [["baijini"]] : []);
+    }
+  }
+  // Somebody else has the same contract in the plan, and claims a part.
   const community = haulServer();
-  const ada = player(community, "a1", emptyPlan([imported()]));
+  const haul = player(community, "a1", emptyPlan([twoLegs({ log: { id: "contract-1" } })])).post(twoLegs().id);
+  const claiming = (mission) => {
+    const bo = player(community, "b2", emptyPlan([{ ...mission, id: "bos", log: { id: "contract-1" } }]));
+    const stray = strayCargo(bo.plan, haul, ["q2"]);
+    bo.claim(haul.id, "q2");
+    community.free("b2", haul.id, "q2");
+    return [stray, pickupsOf(bo.plan)];
+  };
+  assert.deepEqual(claiming(twoLegs({}, { completed: true })), [[], [["baijini"]]]);
+  // What is still aboard, or may be, isn't dropped without asking.
+  const stays = [["everus"], [["baijini"], ["everus", "baijini"]]];
+  const loaded = twoLegs();
+  loaded.pickups[0].completed = true;
+  assert.deepEqual(claiming(loaded), stays);
+  const same = twoLegs({}, { completed: true });
+  same.deliveries[1].cargo = [scu("Tin", 20), scu("gold", 5)];
+  assert.deepEqual(claiming(same), stays, "more of the same cargo is on its way");
+  const unknown = twoLegs({}, { completed: true });
+  delete unknown.pickups[0].cargo;
+  assert.deepEqual(claiming(unknown), stays, "nobody knows what was picked up");
+  const boxed = twoLegs({}, { completed: true });
+  Object.assign(boxed.pickups[0], { cargo: undefined, boxes: [{ commodity: "Tin", counts: { 2: 5 }, delivery: "levski" }] });
+  assert.deepEqual(claiming(boxed), [[], [["baijini"]]], "boxes say where they went");
+});
+
+/** The player's earnings, kept as the page does it. */
+function wallet(it, earnings = []) {
+  const take = (paid) => {
+    earnings = paid.earnings;
+    it.plan = {
+      ...it.plan, missions: it.plan.missions.map((mission) => paid.missions.includes(mission.id) ? { ...mission, paid: true } : mission),
+      hauls: { ...it.plan.hauls, ...Object.fromEntries(paid.hauls.map((id) => [id, { ...it.plan.hauls[id], paid: true }])) },
+    };
+  };
+  return {
+    list: () => earnings.map(({ id, title, at, amount, source }) => [id, title, at, amount, source]),
+    /** Fly missions of the plan to the end. */
+    fly(at, wanted = () => true) {
+      const ids = it.plan.missions.filter(wanted).map(({ id }) => id);
+      const done = (stops) => stops.map((each) => ({ ...each, completed: true }));
+      it.plan = { ...it.plan, missions: it.plan.missions.map((mission) => ids.includes(mission.id) ? { ...mission, pickups: done(mission.pickups), deliveries: done(mission.deliveries) } : mission) };
+      take(payFinished(freeze(it.plan), freeze(earnings), ids, at));
+      it.report();
+    },
+    hear() {
+      it.hear();
+      take(payDelivered(freeze(it.plan), freeze(earnings)));
+      it.plan = tidyHauls(it.plan);
+    },
+    read(log) {
+      it.read(log);
+      take(payEnded(freeze(it.plan), freeze(earnings), log.ended, 99));
+      it.plan = tidyHauls(it.plan);
+    },
+  };
+}
+const { id: handId } = twoLegs();
+
+test("a mission of the player's own that was posted earns once, for all of it, when the haul is delivered", () => {
+  const community = haulServer();
+  const ada = player(community, "a1", emptyPlan([twoLegs()]));
+  const [hers, bo] = [wallet(ada), player(community, "b2")];
+  const his = wallet(bo);
+  const haul = ada.post(handId, mineFirst);
+  hers.fly(5);
+  assert.deepEqual(hers.list(), [], "the rest of it isn't delivered yet");
+  bo.claim(haul.id, "q2");
+  his.fly(6);
+  assert.deepEqual(his.list(), [["haul-" + haul.id, "By hand", 6, null, null]], "the reward is the poster's, and nobody else sees it");
+  for (let again = 0; again < 3; again++) hers.hear();
+  assert.deepEqual(hers.list(), [[handId, "By hand", 2, 100_000, "entered"]], "at the time when it was delivered");
+  ada.plan = dropPart(ada.plan, haul.id, "q1");
+  hers.hear();
+  assert.deepEqual([hers.list().length, ada.plan.hauls], [1, {}]);
+});
+
+test("a mission that was put back is paid once, also after a part of it was flown", () => {
+  const community = haulServer();
+  const ada = player(community, "a1", emptyPlan([twoLegs()]));
+  const hers = wallet(ada);
+  const haul = ada.post(handId, mineFirst);
+  hers.fly(5);
+  community.close("a1", haul.id, "cancelled");
+  hers.hear();
+  assert.deepEqual(hers.list(), []);
+  ada.plan = restoreWhole(ada.plan, haul.id, community.get("a1", haul.id), ada.newId).plan;
+  hers.fly(8);
+  hers.hear();
+  assert.deepEqual(hers.list(), [[handId, "By hand", 8, 100_000, "entered"]]);
+});
+
+test("the reward that the poster entered counts, also when others fly all of it", () => {
+  const community = haulServer();
+  const ada = player(community, "a1", emptyPlan([twoLegs()]));
+  const [hers, bo] = [wallet(ada), player(community, "b2")];
+  const haul = ada.post(handId);
+  assert.deepEqual(ada.plan.missions, []);
+  for (const part of ["q1", "q2"]) bo.claim(haul.id, part);
+  wallet(bo).fly(6);
+  hers.hear();
+  assert.deepEqual(hers.list(), [[handId, "By hand", 2, 100_000, "entered"]]);
+  assert.deepEqual(ada.plan.hauls, {}, "nothing is kept that isn't needed");
+
+  // One of the game's contracts is paid when the game says so, and once.
+  const ended = { hauls: [], ended: [{ id: "contract-1", outcome: "Complete", at: 7, earned: 880 }] };
+  for (const edit of [(draft) => draft, mineFirst]) {
+    const cy = player(haulServer(), "c3", emptyPlan([{ ...imported(), reward: 900 }]));
+    const theirs = wallet(cy);
+    cy.post("whole", edit);
+    if (edit === mineFirst) theirs.fly(5);
+    assert.deepEqual(theirs.list(), []);
+    for (let again = 0; again < 3; again++) theirs.read(ended);
+    assert.deepEqual(theirs.list(), [["contract-1", loggedHaul().title, 7, 900, "entered"]]);
+  }
+  // Without one, the balance says it, which can be later than the end.
+  const cy = player(haulServer(), "c3", emptyPlan([imported()]));
+  const theirs = wallet(cy);
+  cy.post("whole");
+  theirs.read({ hauls: [], ended: [{ ...ended.ended[0], earned: null }] });
+  assert.deepEqual(theirs.list(), [["contract-1", loggedHaul().title, 7, null, null]]);
+  theirs.read(ended);
+  assert.deepEqual(theirs.list(), [["contract-1", loggedHaul().title, 7, 880, "game"]]);
+});
+
+test("a contract that the game says nothing more about is paid before its haul is forgotten", () => {
+  const community = haulServer();
+  const ada = player(community, "a1", emptyPlan([{ ...imported(), reward: 900 }]));
+  const hers = wallet(ada);
   const haul = ada.post("whole");
-  assert.equal(unpaidHaul(ada.plan, "contract-1"), haul.id);
-  assert.equal(unpaidHaul(ada.plan, "contract-2"), undefined);
-  // It can be delivered before the game says that the contract is.
   community.close("b2", haul.id, "delivered");
-  ada.hear();
-  assert.equal(unpaidHaul(ada.plan, "contract-1"), haul.id);
+  hers.hear();
+  assert.deepEqual([hers.list(), Object.keys(ada.plan.hauls)], [[], [haul.id]], "the game may still say it");
   assert.equal(coveredContracts(ada.plan).size, 0);
   community.hauls.clear();
-  ada.hear();
+  hers.hear();
+  assert.deepEqual(hers.list(), [["contract-1", loggedHaul().title, 1, 900, "entered"]]);
   assert.deepEqual(ada.plan.hauls, {}, "nothing is kept forever");
+});
+
+test("a poster who flew all of a haul that was cancelled is paid for it", () => {
+  const community = haulServer();
+  for (const all of [true, false]) {
+    const ada = player(community, "a1", emptyPlan([twoLegs({ postKey: "k" + all })]));
+    const hers = wallet(ada);
+    const haul = ada.post(handId, (draft) => all ? takePart(mineFirst(draft), "p2", true) : mineFirst(draft));
+    community.close("a1", haul.id, "cancelled");
+    hers.hear();
+    hers.fly(5);
+    assert.deepEqual(hers.list(), all ? [[handId, "By hand", 5, 100_000, "entered"]] : []);
+  }
+});
+
+test("a reward that was corrected in a part counts, and is told as the whole contract's", () => {
+  const community = haulServer();
+  const ada = player(community, "a1", emptyPlan([twoLegs()]));
+  const haul = ada.post(handId, mineFirst);
+  assert.equal(rewardText(ada.plan.missions[0]), "100,000 aUEC for the whole contract");
+  assert.equal(rewardText(dropPart(ada.plan, haul.id, "q1", { keep: true }).missions[0]), "100,000 aUEC for the whole contract");
+  assert.deepEqual([rewardText(twoLegs()), rewardText({ reward: 5, part: {} }), rewardText({})], ["100,000 aUEC", "5 aUEC for the whole contract", ""]);
+  ada.plan = structuredClone(ada.plan);
+  ada.plan.missions[0].reward = 120_000;
+  const closed = community.close("a1", haul.id, "cancelled");
+  assert.equal(restoreWhole(ada.plan, haul.id, closed, ada.newId).plan.missions[0].reward, 120_000);
+});
+
+test("whether the game says when a part is paid depends on the player's own log", () => {
+  const community = haulServer();
   const other = player(community, "c3", emptyPlan([imported()])).post("whole");
   const bo = player(community, "b2");
   bo.claim(other.id, "q1");

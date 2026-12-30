@@ -170,7 +170,7 @@ screen("a part is claimed from the list, and the keyboard keeps its place", asyn
   assert.equal(app.key("claim:q1"), null);
   await app.press("claim:q2");
   assert.equal(app.$("community-hauls-status").textContent, "You claimed part 2. It is in your plan.");
-  assert.equal(document.activeElement, app.key("back:q2"));
+  assert.equal(document.activeElement, app.key("part:q2"));
   assert.deepEqual(app.plan.missions.map(({ title, haul }) => [title, haul.part]), [["Junior | Small Haul (part 2 of 2)", "q2"]]);
 });
 
@@ -231,12 +231,110 @@ screen("giving back, freeing and closing ask first, and only those who may do it
   assert.match(app.root.textContent, /Bo loses it/);
   await app.press("yes0:free:q2");
   assert.equal(community.get("a1", id).parts[1].holder, null);
-  assert.equal(document.activeElement, app.key("claim:q2"));
+  assert.equal(document.activeElement, app.key("part:q2"));
   await app.press("close");
   assert.equal(document.activeElement.textContent, "Keep it open");
   await app.press("yes1:close");
   assert.equal(community.get("a1", id).outcome, "cancelled");
   assert.equal(app.key("close"), null);
+  assert.equal(document.activeElement.id, "community-haul-title");
+});
+
+/** Enter as a browser has it: held down, it repeats, and it presses the button that has the focus by then. */
+async function enter(repeat = false) {
+  const node = document.activeElement;
+  const event = Object.assign(new Event("keydown", { cancelable: true }), { key: "Enter", repeat });
+  // Events of the small page don't rise, so the window hears it by itself.
+  Object.defineProperty(event, "target", { value: node });
+  let root = node;
+  while (root.parentElement !== document.body) root = root.parentElement;
+  root.dispatchEvent(event);
+  if (!event.defaultPrevented && node.tagName === "button") node.click();
+  await settled();
+}
+
+screen("Enter pressed twice, or held down, does only what was asked", async () => {
+  const community = haulServer();
+  const { id } = post(community, "a1", mission(), [0]);
+  community.claim("b2", id, "q2");
+  const app = await looking(member(community, "a1"));
+  const holders = () => community.get("a1", id).parts.map(({ holder }) => holder?.id ?? null);
+  await app.press("haul:" + id);
+  for (const [question, after] of [["free:q2", ["a1", null]], ["back:q1", [null, null]]]) {
+    await app.press(question);
+    app.key("yes0:" + question).focus();
+    for (const repeat of [false, false, true, true]) await enter(repeat);
+    assert.deepEqual(holders(), after, question);
+    assert.equal(document.activeElement, app.key("part:" + question.split(":")[1]));
+  }
+  app.key("claim:q1").focus();
+  for (const repeat of [false, true, true, true]) await enter(repeat);
+  assert.deepEqual(holders(), ["a1", null]);
+  assert.equal(app.key("no:back:q1"), null, "nor is anything asked");
+  // The second click of a double-click may be on another button already.
+  app.key("claim:q2").dispatchEvent(Object.assign(new Event("click"), { detail: 2 }));
+  await settled();
+  assert.deepEqual(holders(), ["a1", null]);
+
+  app.key("back:q1").focus();
+  for (const repeat of [false, true]) await enter(repeat);
+  assert.equal(document.activeElement, app.key("no:back:q1"), "a question isn't cancelled by the key that asked it");
+  app.key("yes0:back:q1").focus();
+  await enter();
+  app.plan = { ...app.plan, hauls: { [id]: { title: "x", server: "club/a", posted: true, original: mission(), pickups: {}, deliveries: {} } } };
+  await app.press("close");
+  app.key("yes1:close").focus();
+  for (const repeat of [false, false, true]) await enter(repeat);
+  assert.equal(community.get("a1", id).outcome, "cancelled");
+  assert.ok(app.key("restore"));
+  assert.deepEqual(app.plan.missions, [], "it wasn't put back as well");
+});
+
+screen("holding Enter in the window for posting writes lines, and posts nothing", async () => {
+  const app = await looking(member(haulServer(), "a1", [mission()]));
+  app.hauls.post(hex(1));
+  for (const [id, stopped] of [["post-note", false], ["post-send", true]]) {
+    app.$(id).focus();
+    const event = Object.assign(new Event("keydown", { cancelable: true }), { key: "Enter", repeat: true });
+    Object.defineProperty(event, "target", { value: app.$(id) });
+    app.dialog.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, stopped, id);
+  }
+});
+
+screen("a haul that couldn't be read is read again once the community is back", async () => {
+  const community = haulServer();
+  const { id } = post(community, "b2");
+  const app = await looking(member(community));
+  app.fail = Object.assign(new Error("Could not reach the community."), { code: "unreachable" });
+  await app.press("haul:" + id);
+  assert.match(app.$("community-haul-parts").textContent, /Loading/);
+  assert.equal(app.$("community-hauls-status").textContent, "Could not reach the community.");
+  // The app has the list from before, but reading still fails.
+  const news = { ...community.news("a1"), state: "unreachable" };
+  app.fail = null;
+  app.extra = news;
+  await app.wait(2000);
+  assert.match(app.$("community-haul-parts").textContent, /Loading/);
+  app.extra = {};
+  await app.wait(2000);
+  assert.match(app.$("community-haul-parts").textContent, /60 SCU of Copper/);
+  assert.equal(app.$("community-hauls-status").textContent, "");
+});
+
+screen("a haul that is gone doesn't look as if it was still loading", async () => {
+  const community = haulServer();
+  const { id } = post(community, "b2");
+  const app = await looking(member(community));
+  app.fail = Object.assign(new Error("This haul isn't there any more."), { code: "not_found" });
+  await app.press("haul:" + id);
+  const reads = () => app.calls.filter(([, path]) => path !== "/hauls").length;
+  assert.equal(app.$("community-hauls-status").textContent, "This haul isn't there any more.");
+  assert.doesNotMatch(app.root.textContent, /Loading/);
+  app.fail = null;
+  const before = reads();
+  await app.wait(2000);
+  assert.equal(reads(), before, "it isn't asked for again and again");
 });
 
 screen("a mission is posted with the player's own parts, and undone as it was", async () => {
@@ -311,6 +409,7 @@ screen("amounts that don't add up are asked about once", async () => {
   app.type("amount:l2", "90");
   await app.submit();
   assert.match(app.$("post-feedback").textContent, /100 SCU of Copper in all for Depot\. You entered 180\..*press Post again/);
+  assert.equal(document.activeElement.id, "post-feedback", "so that Enter pressed twice doesn't post it");
   assert.equal(community.hauls.size, 0);
   await app.submit();
   assert.equal(community.hauls.size, 1);

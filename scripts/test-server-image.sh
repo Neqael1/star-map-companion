@@ -32,8 +32,10 @@ done
 $tool exec "$name" /star-map-server healthcheck
 $tool exec "$name" /star-map-server --version
 grep -q 'https://starmap.example.org/invite/' <<< "$($tool logs "$name" 2>&1)"
-# A normal build must not know the setting that replaces Discord.
-$tool cp "$name:/star-map-server" - | { ! grep -aq TEST_DISCORD_URL; }
+# A normal build must not know the settings that replace Discord and GitHub.
+for setting in TEST_DISCORD_URL TEST_GITHUB_URL; do
+  $tool cp "$name:/star-map-server" - | { ! grep -aq "$setting"; }
+done
 started=$SECONDS
 $tool stop "$name" >/dev/null
 test $((SECONDS - started)) -lt 8

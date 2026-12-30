@@ -72,6 +72,8 @@ struct Memory {
     /// Becomes public after so many more changes.
     public_after: Option<usize>,
     changing: Arc<AtomicBool>,
+    /// The text of issues that are refused for what is in them.
+    refused: Option<String>,
 }
 
 /// A change being made, also if whoever asked for it is gone before it ends.
@@ -154,6 +156,11 @@ impl FakeGitHub {
 
     pub fn recover(&self) {
         self.memory.lock().unwrap().fails.clear();
+    }
+
+    /// Refuse all issues with this in their text.
+    pub fn refuse_issues(&self, with: &str) {
+        self.memory.lock().unwrap().refused = Some(with.into());
     }
 
     /// Change something about the repository.
@@ -353,6 +360,9 @@ async fn delete(
 ) -> Response {
     let change = body(&bytes);
     answer(&memory, &headers, Act::Delete, |memory| {
+        if !memory.files.contains_key(&path) {
+            return Err(refusal(404, "Not Found"));
+        }
         fits(memory, &path, &change)?;
         memory.files.remove(&path);
         Ok(Json(json!({ "content": null })).into_response())
@@ -385,6 +395,10 @@ async fn open_issue(State(memory): State<Shared>, headers: HeaderMap, bytes: Byt
     answer(&memory, &headers, Act::OpenIssue, |memory| {
         let labels = issue["labels"].as_array().unwrap();
         let text = |value: &Value| value.as_str().unwrap().to_owned();
+        let refused = memory.refused.as_ref();
+        if refused.is_some_and(|it| text(&issue["body"]).contains(it)) {
+            return Err(refusal(422, "Validation Failed"));
+        }
         memory.issues.push(Issue {
             title: text(&issue["title"]),
             body: text(&issue["body"]),

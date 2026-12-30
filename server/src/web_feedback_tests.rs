@@ -121,6 +121,12 @@ impl Desk {
         app.feedback().unwrap().look_after(app).await;
     }
 
+    /// Look at the repository again if that is due, but at no stuck report.
+    async fn check_only(&self) {
+        let app = &self.community.app;
+        app.feedback().unwrap().look_at_repository(app).await;
+    }
+
     async fn is_ready(&self) -> bool {
         let status = self.community.send("GET", "/v1/status", &[], None).await;
         status.json()["feedback"].as_bool().unwrap()
@@ -202,7 +208,10 @@ async fn a_report_arrives_as_agreed_and_only_once() {
 
     let issues = desk.github.issues();
     assert_eq!(issues.len(), 1);
-    assert_eq!(issues[0].title, "Mission: The station is wrong");
+    assert_eq!(
+        issues[0].title,
+        "Mission, from a player: \"The station is wrong\""
+    );
     assert_eq!(issues[0].labels, ["mission"]);
     assert!(issues[0].body.contains("| From: player0\n"));
     let paths = desk.github.files();
@@ -385,32 +394,155 @@ async fn a_token_that_doesnt_work_is_noticed() {
         desk.look_after().await;
         assert!(!desk.is_ready().await, "{status}");
     }
-    // Only a change shows that the token may change nothing.
-    for (act, status) in [
-        (Act::List, 403),
-        (Act::Write, 403),
-        (Act::Write, 404),
-        (Act::OpenIssue, 403),
-        (Act::OpenIssue, 410),
-        (Act::Write, 401),
-    ] {
+    // One that is no longer any good says so at once.
+    desk.start_over().await;
+    desk.github.fail(Act::Write, Fail::Status(401), 1);
+    let answer = desk.send_first().await;
+    answer.is_error(503, "feedback_unavailable");
+    assert!(!answer.text.contains(TOKEN) && !desk.is_ready().await);
+    desk.community.skip(MINUTE);
+    desk.look_after().await;
+    is_sent(&desk.send_first().await, 201, 1);
+    desk.has_first("picture.png");
+}
+
+const MISSING: [(Act, u16); 5] = [
+    (Act::List, 403),
+    (Act::Write, 403),
+    (Act::Write, 404),
+    (Act::OpenIssue, 403),
+    (Act::OpenIssue, 410),
+];
+
+#[tokio::test]
+async fn one_refusal_stops_reports_for_a_minute_only() {
+    let mut desk = Desk::open().await;
+    for (act, status) in MISSING {
         desk.start_over().await;
         desk.github.fail(act, Fail::Status(status), 1);
         let answer = desk.send_first().await;
         answer.is_error(503, "feedback_unavailable");
         assert!(!answer.text.contains(TOKEN));
-        assert!(!desk.is_ready().await, "{act:?} {status}");
-        // GitHub is left alone for a while then, and it is tried again.
+        // Members can still write one meanwhile.
+        assert!(desk.is_ready().await, "{act:?} {status}");
         desk.github.take_acts();
         desk.send_first()
             .await
             .is_error(503, "feedback_unavailable");
         assert!(desk.github.take_acts().is_empty());
-        desk.community.skip(3 * HOUR);
-        desk.look_after().await;
-        assert!(desk.is_ready().await, "{act:?} {status}");
-        assert!(desk.send_first().await.status.is_success());
+        desk.community.skip(MINUTE);
+        let sent = desk.send_first().await;
+        assert!(sent.status.is_success(), "{act:?} {status}: {}", sent.text);
         desk.has_first("picture.png");
+    }
+}
+
+#[tokio::test]
+async fn a_permission_that_stays_missing_is_tried_less_and_less() {
+    let mut desk = Desk::open().await;
+    for (act, status) in MISSING {
+        desk.start_over().await;
+        desk.github.fail(act, Fail::Status(status), usize::MAX);
+        // In minutes, up to three hours.
+        for (tries, wait) in [1, 2, 4, 8, 16, 32, 64, 128, 180, 180]
+            .into_iter()
+            .enumerate()
+        {
+            desk.send_first()
+                .await
+                .is_error(503, "feedback_unavailable");
+            assert!(desk.github.has_seen(act), "{act:?} {status} {tries}");
+            // From the second time on the app is told not to offer it.
+            assert_eq!(
+                desk.is_ready().await,
+                tries == 0,
+                "{act:?} {status} {tries}"
+            );
+            desk.github.take_acts();
+            // Almost all of that time nothing is asked at all.
+            desk.community.skip(wait * MINUTE - 20 * SECOND);
+            desk.look_after().await;
+            if tries < 3 {
+                let answer = desk.send_first().await;
+                answer.is_error(503, "feedback_unavailable");
+            }
+            assert!(
+                desk.github.take_acts().is_empty(),
+                "{act:?} {status} {tries}"
+            );
+            desk.community.skip(20 * SECOND);
+            desk.check_only().await;
+        }
+        // What works again starts anew.
+        desk.github.recover();
+        desk.send_first().await;
+        desk.has_first("picture.png");
+        desk.github.fail(act, Fail::Status(status), 1);
+        let second = desk.send(report(&id(2)), Value::Null).await;
+        second.is_error(503, "feedback_unavailable");
+        assert!(desk.is_ready().await, "{act:?} {status}");
+    }
+}
+
+#[tokio::test]
+async fn a_picture_that_is_already_gone_is_no_trouble() {
+    let mut desk = Desk::open().await;
+    for sent_again in [true, false] {
+        desk.start_over().await;
+        // The picture arrives, and the report doesn't.
+        desk.github.fail_after(Act::Write, Fail::Status(500), 1);
+        desk.send_first()
+            .await
+            .is_error(503, "feedback_unavailable");
+        desk.github.fail(Act::Delete, Fail::Status(404), 1);
+        if sent_again {
+            is_sent(&desk.send(report(&id(1)), Value::Null).await, 201, 1);
+        } else {
+            desk.community.skip(2 * MINUTE);
+            desk.look_after().await;
+        }
+        assert!(desk.github.has_seen(Act::Delete) && desk.is_ready().await);
+        // Nothing is left to do.
+        desk.github.take_acts();
+        desk.community.skip(2 * MINUTE);
+        desk.look_after().await;
+        assert!(desk.github.take_acts().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_report_gets_its_issue_after_its_account_was_deleted() {
+    let mut desk = Desk::open().await;
+    let members = [desk.member(1).await, desk.member(2).await];
+    for (member, has_report) in members.iter().zip([true, false]) {
+        desk.start_over().await;
+        let mut sent = report(&id(1));
+        sent["from"] = json!("me");
+        let failing = if has_report {
+            (Act::OpenIssue, 0)
+        } else {
+            (Act::Write, 1)
+        };
+        desk.github
+            .fail_after(failing.0, Fail::Status(500), failing.1);
+        let answer = desk.send_as(member, sent, picture("png", PNG)).await;
+        answer.is_error(503, "feedback_unavailable");
+        let gone = desk.community.api("DELETE", "/v1/me", member, None).await;
+        assert!(gone.status.is_success(), "{}", gone.text);
+        desk.community.skip(2 * MINUTE);
+        desk.look_after().await;
+        if has_report {
+            desk.has_first("picture.png");
+            // They are gone, so their name isn't written down once more.
+            assert!(desk.github.issues()[0].body.contains("| From: not told\n"));
+        } else {
+            assert!(desk.github.files().is_empty() && desk.github.issues().is_empty());
+        }
+        let folder = &desk.community.folder.0;
+        let connection = rusqlite::Connection::open(folder.join("community.db")).unwrap();
+        let count = "SELECT count(*) FROM feedback_reports";
+        let left: u32 = connection.query_row(count, [], |row| row.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 }
 
@@ -548,8 +680,39 @@ async fn a_stuck_report_is_seen_to_less_often_the_longer_it_fails() {
             tries.push(minute);
         }
     }
-    assert_eq!(tries, [2, 3, 5, 9]);
+    assert_eq!(tries, [2, 4, 6, 10]);
     desk.has_first("picture.png");
+}
+
+#[tokio::test]
+async fn a_report_that_github_refuses_holds_up_no_other() {
+    let desk = Desk::open().await;
+    // One is refused for good, whatever happens to the others.
+    desk.github.refuse_issues(&id(1));
+    desk.send_first()
+        .await
+        .is_error(503, "feedback_unavailable");
+    desk.github.fail(Act::OpenIssue, Fail::Status(500), 1);
+    let second = desk.send(report(&id(2)), Value::Null).await;
+    second.is_error(503, "feedback_unavailable");
+
+    let mut tries = Vec::new();
+    for minute in 1..=60 {
+        desk.community.skip(MINUTE);
+        desk.github.take_acts();
+        desk.look_after().await;
+        if desk.github.has_seen(Act::OpenIssue) {
+            tries.push(minute);
+        }
+        if minute == 3 {
+            let issues = desk.github.issues();
+            assert_eq!(issues.len(), 1);
+            assert!(issues[0].body.contains(&id(2)));
+        }
+    }
+    // The one that is refused is still tried, but less and less.
+    assert_eq!(tries, [2, 3, 4, 6, 8, 12, 20, 36]);
+    assert_eq!(desk.github.issues().len(), 1);
 }
 
 #[tokio::test]

@@ -903,9 +903,10 @@ fn block(change: &Transaction, id: &str, by_owner: bool, now: u64) -> rusqlite::
 }
 
 /// Delete an account and all that belongs to it. Hauls outlast it, without its
-/// name. Returns how many there were.
+/// name, and so do feedback reports until they have arrived. Returns how many there were.
 fn delete_account(connection: &Connection, id: &str, now: u64) -> rusqlite::Result<usize> {
     hauls::forget_account(connection, id, now)?;
+    feedback::forget_account(connection, id)?;
     connection.execute("DELETE FROM accounts WHERE id = ?1", [id])
 }
 

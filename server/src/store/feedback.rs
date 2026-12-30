@@ -14,7 +14,8 @@ const KEPT_DAYS: u64 = 30;
 /// A report on its way.
 pub struct Entry {
     pub id: String,
-    pub account: String,
+    /// Nobody's if the account was deleted meanwhile.
+    pub account: Option<String>,
     /// The month it first came in, such as `2026-12`.
     pub month: String,
     /// A day before that, as GitHub wants it, in case a clock is wrong.
@@ -44,10 +45,10 @@ fn entry(row: &Row) -> rusqlite::Result<Entry> {
 fn known(connection: &Connection, by: &str, id: &str, now: u64) -> Result<Option<bool>, Problem> {
     let query = "SELECT account, state = 'done' FROM feedback_reports WHERE id = ?1";
     let found = connection.query_row(query, [id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?))
     });
     if let Some((account, done)) = found.optional()? {
-        if account != by {
+        if account.as_deref() != Some(by) {
             return Err(Problem::BadRequest(
                 "This report can't be sent. Write it again as a new one.",
             ));
@@ -127,18 +128,40 @@ impl Database {
     /// because nothing of it arrived.
     pub fn end_report(&mut self, id: &str, arrived: bool) -> Result<(), Problem> {
         let state = if arrived { "done" } else { "empty" };
+        let change = begin(&mut self.connection)?;
         let query = "UPDATE feedback_reports SET state = ?2 WHERE id = ?1";
-        self.connection.execute(query, [id, state])?;
+        change.execute(query, [id, state])?;
+        // Nobody is left who could send it again.
+        let query = "DELETE FROM feedback_reports WHERE id = ?1 AND account IS NULL";
+        change.execute(query, [id])?;
+        change.commit()?;
         Ok(())
     }
 
-    /// Reports that got stuck on their way and weren't tried again after `before`.
+    /// Note that a stuck report is about to be tried again, so that it comes
+    /// after all others if that fails.
+    pub fn retry_report(&mut self, id: &str, now: u64) -> Result<(), Problem> {
+        let query = "UPDATE feedback_reports SET tried_at = ?2 WHERE id = ?1";
+        self.connection.execute(query, params![id, now])?;
+        Ok(())
+    }
+
+    /// Reports that got stuck on their way and weren't tried again after `before`,
+    /// the one that has waited longest first.
     pub fn stuck_reports(&self, before: u64) -> Result<Vec<Entry>, Problem> {
-        let query = format!("{ENTRY} WHERE state = 'open' AND tried_at <= ?1 ORDER BY sent_at");
+        let query = format!("{ENTRY} WHERE state = 'open' AND tried_at <= ?1 ORDER BY tried_at");
         let mut query = self.connection.prepare(&query)?;
         let found = query.query_map([before], entry)?;
         Ok(found.collect::<Result<_, _>>()?)
     }
+}
+
+/// Forget the reports of an account that is about to be deleted. Those still on
+/// their way lose only their account, or nobody would learn of them.
+pub fn forget_account(connection: &Connection, id: &str) -> rusqlite::Result<()> {
+    let query = "DELETE FROM feedback_reports WHERE account = ?1 AND state <> 'open'";
+    connection.execute(query, [id])?;
+    Ok(())
 }
 
 pub fn tidy(connection: &Connection, now: u64) -> rusqlite::Result<()> {

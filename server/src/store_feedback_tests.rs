@@ -57,13 +57,19 @@ fn new_accounts_dont_make_room_for_more_reports() {
         let query = "SELECT id FROM accounts WHERE role = 'member'";
         let account = column::<String>(&database, query).remove(0);
         assert_eq!(send(&mut database, &account, number, NOW), Ok(true));
+        // The others are still on their way when the account goes.
+        if number % 2 == 0 {
+            database.end_report(&id(number), true).unwrap();
+        }
         if number % 10 == 9 {
             database.delete_own_account(&account, NOW).unwrap();
         }
     }
-    // All that is left of them is that there were so many.
+    // Nothing that is left says whose they were, only that there were so many.
     let count = "SELECT count(*) FROM feedback_reports";
-    assert_eq!(column::<u32>(&database, count), [0]);
+    assert_eq!(column::<u32>(&database, count), [50]);
+    let count = format!("{count} WHERE account IS NOT NULL");
+    assert_eq!(column::<u32>(&database, &count), [0]);
     let owner = owner_id(&database);
     assert_eq!(send(&mut database, &owner, 100, NOW), Err(86_400));
     // Not even a restart or the hourly tidying helps.
@@ -81,7 +87,7 @@ fn a_report_belongs_to_who_sent_it_first() {
     let mut database = open(&folder);
     let [ada, bo] = [0, 1].map(|number| join(&mut database, number).1.id);
     let (entry, name) = database.begin_report(&ada, &id(1), NOW).unwrap();
-    assert_eq!((&*name, &*entry.account), ("player0", &*ada));
+    assert_eq!((&*name, entry.account.as_deref()), ("player0", Some(&*ada)));
     assert_eq!((&*entry.month, entry.issue_at), ("2026-12", None));
     assert_eq!(entry.since, "2026-12-26T12:00:00Z");
     for theirs in [
@@ -130,6 +136,47 @@ fn a_report_that_got_stuck_is_found_until_it_is_done() {
     assert!(done(&database, 1));
     database.tidy(NOW + 30 * DAY).unwrap();
     assert!(!done(&database, 1));
+}
+
+#[test]
+fn a_stuck_report_outlives_its_account_without_it() {
+    let folder = Folder::new();
+    let mut database = open(&folder);
+    join(&mut database, 0);
+    let ada = join(&mut database, 1).1.id;
+    for number in 1..=4 {
+        database.begin_report(&ada, &id(number), NOW).unwrap();
+    }
+    database.end_report(&id(1), true).unwrap();
+    database.end_report(&id(2), false).unwrap();
+    database.delete_own_account(&ada, NOW).unwrap();
+    // Only what is still on its way is left, and nothing says whose it was.
+    let stuck = database.stuck_reports(NOW).unwrap();
+    let found: Vec<_> = stuck
+        .iter()
+        .map(|it| (&*it.id, it.account.as_deref()))
+        .collect();
+    assert_eq!(found, [(&*id(3), None), (&*id(4), None)]);
+    let count = |database: &Database| {
+        column::<u32>(database, "SELECT count(*) FROM feedback_reports").remove(0)
+    };
+    assert_eq!(count(&database), 2);
+    // Nobody can go on with it.
+    let owner = owner_id(&database);
+    assert!(database.begin_report(&owner, &id(3), NOW).is_err());
+    // It is forgotten as soon as it is done, whatever became of it.
+    database.end_report(&id(3), true).unwrap();
+    assert_eq!(count(&database), 1);
+    database.end_report(&id(4), false).unwrap();
+    assert_eq!(count(&database), 0);
+    // It counts for nobody else, but for all together.
+    for number in 5..=14 {
+        assert_eq!(send(&mut database, &owner, number, NOW), Ok(true));
+    }
+    assert_eq!(
+        column::<u32>(&database, "SELECT count(*) FROM feedback_times"),
+        [14]
+    );
 }
 
 #[test]

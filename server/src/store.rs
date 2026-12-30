@@ -262,15 +262,7 @@ impl Database {
             )?;
         }
         let failed = |error| format!("The database could not be updated: {error}.");
-        // All steps or none, so that a failure leaves the old version usable.
-        let change = begin(&mut self.connection).map_err(failed)?;
-        for migration in &migrations[version..] {
-            change.execute_batch(migration).map_err(failed)?;
-        }
-        change
-            .pragma_update(None, "user_version", migrations.len())
-            .map_err(failed)?;
-        change.commit().map_err(failed)
+        update(&mut self.connection, migrations).map_err(failed)
     }
 
     /// Delete accounts that were deleted before, in case this is an old
@@ -778,6 +770,17 @@ fn begin(connection: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
     connection.transaction_with_behavior(TransactionBehavior::Immediate)
 }
 
+/// Bring a database up to date. All steps or none, so that a failure leaves the
+/// old version usable.
+fn update(connection: &mut Connection, migrations: &[&str]) -> rusqlite::Result<()> {
+    let change = begin(connection)?;
+    for migration in &migrations[version(&change)?..] {
+        change.execute_batch(migration)?;
+    }
+    change.pragma_update(None, "user_version", migrations.len())?;
+    change.commit()
+}
+
 fn version(connection: &Connection) -> rusqlite::Result<usize> {
     connection.query_row("PRAGMA user_version", [], |row| row.get(0))
 }
@@ -1207,45 +1210,16 @@ fn open_replaced(database: &Path) -> rusqlite::Result<Connection> {
     )
 }
 
-/// Which accounts others may see online. A database from before there was that
-/// choice only has those that an earlier restore left there.
+/// Which accounts others may see online. Nothing if it is from before there was
+/// that choice.
 fn read_choices(database: &Path) -> rusqlite::Result<Vec<(String, bool)>> {
     let connection = open_replaced(database)?;
-    let table = if version(&connection)? >= CHOICES_SINCE {
-        "accounts"
-    } else if connection.table_exists(None, "choices_kept")? {
-        "choices_kept"
-    } else {
+    if version(&connection)? < CHOICES_SINCE {
         return Ok(Vec::new());
-    };
-    let mut query = connection.prepare(&format!("SELECT id, visible FROM {table}"))?;
+    }
+    let mut query = connection.prepare("SELECT id, visible FROM accounts")?;
     let choices = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     choices.collect()
-}
-
-/// Nobody who chose to appear offline since the backup may be shown again
-/// without knowing. A backup from before there was that choice stays as old as
-/// it is, because that may be what it is restored for: the next update of the
-/// database takes the choices over.
-fn keep_choices(connection: &Connection, choices: &[(String, bool)]) -> rusqlite::Result<()> {
-    let mut keep = if version(connection)? >= CHOICES_SINCE {
-        connection.prepare("UPDATE accounts SET visible = ?2 WHERE id = ?1")?
-    } else {
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS choices_kept (
-                 id      TEXT PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
-                 visible INTEGER NOT NULL
-             ) STRICT",
-        )?;
-        connection.prepare(
-            "INSERT OR REPLACE INTO choices_kept (id, visible)
-             SELECT id, ?2 FROM accounts WHERE id = ?1",
-        )?
-    };
-    for (id, visible) in choices {
-        keep.execute(params![id, visible])?;
-    }
-    Ok(())
 }
 
 fn prepare_restored(
@@ -1257,7 +1231,7 @@ fn prepare_restored(
     remove_if_there(restored)?;
     private_file(restored)?;
     fs::write(restored, fs::read(backup)?)?;
-    let connection = Connection::open(restored)?;
+    let mut connection = Connection::open(restored)?;
     let health: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if health != "ok" {
         return Err("this backup is damaged".into());
@@ -1280,7 +1254,15 @@ fn prepare_restored(
         // Under an ID the list of removed accounts may say something else about.
         connection.execute("DELETE FROM accounts WHERE discord_id = ?1", [&block.0])?;
     }
-    keep_choices(&connection, choices)?;
+    // Nobody who chose to appear offline since the backup may be shown again
+    // without knowing. An older backup first needs the place for that choice.
+    update(&mut connection, MIGRATIONS)?;
+    for (id, visible) in choices {
+        connection.execute(
+            "UPDATE accounts SET visible = ?2 WHERE id = ?1",
+            params![id, visible],
+        )?;
+    }
     connection.close().map_err(|(_, error)| error)?;
     File::open(restored)?.sync_all()?;
     Ok(())

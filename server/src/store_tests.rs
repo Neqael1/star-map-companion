@@ -933,19 +933,11 @@ fn a_restore_shows_nobody_who_has_chosen_to_appear_offline() {
         for now in [NOW + 1000, NOW + 2000] {
             let told = restore(&folder.0, &backup, now).unwrap();
             assert!(!told.contains("appears offline"), "{told}");
-            // The older server can still use what was restored for it.
-            let version = version(&connect(&folder.0.join(DATABASE)).unwrap()).unwrap();
-            assert_eq!(version, since);
         }
-        drop(open_version(&folder, since));
-        for _ in 0..2 {
-            let database = open(&folder);
-            assert_eq!(names(&database), ["player0", "player1", "player2"]);
-            assert!(!database.is_visible("a1").unwrap(), "from version {since}");
-            assert!(database.is_visible("a2").unwrap(), "from version {since}");
-        }
-        let left = "SELECT name FROM sqlite_schema WHERE name = 'choices_kept'";
-        assert!(column::<String>(&open(&folder), left).is_empty());
+        let database = open(&folder);
+        assert_eq!(names(&database), ["player0", "player1", "player2"]);
+        assert!(!database.is_visible("a1").unwrap(), "from version {since}");
+        assert!(database.is_visible("a2").unwrap(), "from version {since}");
     }
 }
 

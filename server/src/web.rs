@@ -737,13 +737,12 @@ pub async fn body<T: DeserializeOwned>(request: Request) -> Result<T, Problem> {
     body_within(request, BODY_TIME).await
 }
 
-const TOO_SLOW: Problem = Problem::BadRequest("The rest of this request didn't arrive in time.");
 const NOT_UNDERSTOOD: Problem = Problem::BadRequest("The server didn't understand this request.");
 
 async fn body_within<T: DeserializeOwned>(request: Request, time: Duration) -> Result<T, Problem> {
     let Json(body) = timeout(time, Json::from_request(request, &()))
         .await
-        .map_err(|_| TOO_SLOW)?
+        .map_err(|_| Problem::TooSlow)?
         .map_err(|refused| match refused.status() {
             StatusCode::PAYLOAD_TOO_LARGE => {
                 Problem::BadRequest("This is too much for the server at once.")

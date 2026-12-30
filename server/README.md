@@ -329,8 +329,9 @@ by itself once every stop is.
   **appear offline**. When such a member posts, claims or finishes something, others can tell
   that they are playing.
 - There can be 200 open hauls, 10 of each member, with 50 parts each. Closed ones can't be
-  changed any more and are deleted after 30 days, or earlier if there are more than 1,000. The
-  app lists the newest 50 of them.
+  changed any more and are deleted after 30 days. The oldest go earlier if there are more than
+  50 from the same member, 100 from members who are gone, or 1,000 in all. The app lists the
+  newest 50.
 - Everybody can post 10 hauls in a row and then one a minute, and change something about hauls
   60 times in a row and then once every two seconds. What members post, and free or close for others,
   also counts towards the 300 entries a day in the activity log.
@@ -515,7 +516,7 @@ After a restore:
 | Per signed-in app: a hash of its key, what kind of device it is (such as "Windows PC") and the day it was last used | to keep it signed in | signing out, or 90 days without use |
 | Invites: the code, how many uses are left, when it ends and who made it | shown to owners and to who made it | it is used up, deleted or has ended, or whoever made it is gone or may no longer invite people |
 | For removed players: the Discord ID if they had one, the name, the random account ID and the day they were removed | to keep them from joining again, and to list them for owners and members who may remove others | they are let back in |
-| Hauls: what the player who posted it wrote and chose to share (title, note, places, cargo, boxes, the game's ID of the contract), when it was posted and closed, the random account IDs of who posted it and who has which part, and which stops are done | shown with names to all members | 30 days after it is closed, or 1,000 newer closed ones. The ID of a player who deletes their account or is removed is wiped at once |
+| Hauls: what the player who posted it wrote and chose to share (title, note, places, cargo, boxes, the game's ID of the contract), when it was posted and closed, the random account IDs of who posted it and who has which part, and which stops are done | shown with names to all members | 30 days after it is closed, or until there are 50 newer closed ones from the same player, 100 from players who are gone, or 1,000 in all. The ID of a player who deletes their account or is removed is wiped at once |
 | Activity log: what was done and when, with the random account IDs of who did it and to whom, and the titles of hauls | shown with names to owners and to members who may see the log | 90 days, or 20,000 newer entries. The ID of a player who deletes their account or is let back in is wiped at once |
 | For deleted accounts: the random account ID, whether the player was removed and whether they were let back in | to delete them again after a restore | you delete `removed-accounts.txt` |
 

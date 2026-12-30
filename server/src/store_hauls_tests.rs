@@ -474,6 +474,104 @@ fn only_so_many_closed_hauls_are_kept_and_fewer_are_listed() {
     assert_eq!(shown["open"][0]["id"], *kept.id);
 }
 
+/// Closed hauls of `poster`, or of nobody: the first of them `at`, and each of
+/// the others a millisecond later.
+fn fill(database: &Database, name: &str, poster: Option<&str>, count: u32, at: u64) {
+    let query = "WITH RECURSIVE number (n) AS
+             (SELECT 0 UNION ALL SELECT n + 1 FROM number LIMIT ?3)
+         INSERT INTO hauls (id, poster, posted_at, closed_at, outcome, title, origins,
+             destinations)
+         SELECT ?1 || n, ?2, ?4, ?4 + n, 'delivered', 'Old', '[]', '[]' FROM number";
+    let values = params![name, poster, count, at];
+    database.connection.execute(query, values).unwrap();
+}
+
+/// The IDs of the closed hauls of `poster`, oldest first.
+fn closed_of(database: &Database, poster: Option<&str>) -> Vec<String> {
+    let whose = poster.map_or("IS NULL".into(), |id| format!("= '{id}'"));
+    let query = format!(
+        "SELECT id FROM hauls WHERE closed_at IS NOT NULL AND poster {whose}
+         ORDER BY closed_at, number"
+    );
+    column(database, &query)
+}
+
+#[test]
+fn nobody_pushes_out_what_others_have_closed() {
+    let folder = Folder::new();
+    let mut database = open(&folder);
+    let [busy, other] = [0, 1].map(|number| join(&mut database, number).1.id);
+    // Older than all that the busy one has closed.
+    fill(&database, "other", Some(&other), 50, NOW);
+    fill(&database, "gone", None, 100, NOW);
+    fill(&database, "busy", Some(&busy), 50, NOW + MINUTE);
+    let others = [Some(&*other), None].map(|poster| closed_of(&database, poster));
+
+    // Each way to close one makes room at once.
+    let later = NOW + DAY;
+    let mut closed = Vec::new();
+    let by_hand = post(&mut database, &busy, "by-hand", 1, later);
+    let flown = post(&mut database, &busy, "flown", 1, later);
+    let cancelled = Outcome::Cancelled;
+    database
+        .close_haul(&busy, &by_hand.id, cancelled, later)
+        .unwrap();
+    closed.push(by_hand.id);
+    assert_eq!(closed_of(&database, Some(&busy)).len(), 50);
+    let part = &flown.parts[0].id;
+    let claimed = database.claim_part(&other, &flown.id, part, later).unwrap();
+    let done = progress(claimed.parts[0].claim.as_ref().unwrap(), true, true);
+    let last = database.set_progress(&other, &flown.id, part, &done, later + 1);
+    assert_eq!(last.unwrap().outcome, Some(Outcome::Delivered));
+    closed.push(flown.id);
+    assert_eq!(closed_of(&database, Some(&busy)).len(), 50);
+    let mut at_once = haul("at-once", 1, true);
+    for stops in ["pickups", "deliveries"] {
+        at_once["parts"][0][stops][0]["done"] = json!(true);
+    }
+    let (at_once, _) = database.post_haul(&busy, read(at_once), later + 2).unwrap();
+    assert_eq!(at_once.outcome, Some(Outcome::Delivered));
+    closed.push(at_once.id);
+    let left = closed_of(&database, Some(&busy));
+    assert_eq!((left.len(), &*left[0]), (50, "busy3"));
+    assert_eq!(left[47..], closed);
+
+    // With the clock set back it is the oldest, but whoever closes it sees it.
+    let early = post(&mut database, &busy, "early", 1, NOW);
+    let answer = database.close_haul(&busy, &early.id, cancelled, NOW);
+    assert_eq!(answer.unwrap().outcome, Some(cancelled));
+    assert!(database.haul(&busy, &early.id).is_ok());
+
+    // Nobody else has lost anything, and the tidying agrees.
+    database.tidy(later).unwrap();
+    let after = [Some(&*other), None].map(|poster| closed_of(&database, poster));
+    assert_eq!(after, others);
+}
+
+#[test]
+fn a_new_account_makes_no_room_for_more_closed_hauls() {
+    let folder = Folder::new();
+    let mut database = open(&folder);
+    join(&mut database, 0);
+    for round in 1..=4 {
+        let id = join(&mut database, round).1.id;
+        let at = NOW + u64::from(round) * MINUTE;
+        fill(&database, &format!("{round}-"), Some(&id), 50, at);
+        let open_one = post(&mut database, &id, "open", 1, at);
+        let before = revision(&database);
+        database.delete_own_account(&id, at + SECOND).unwrap();
+        assert_eq!(revision(&database), before + 1);
+        let left = closed_of(&database, None);
+        // The one that was open is closed with the account, and counts too.
+        assert_eq!(left.len(), if round == 1 { 51 } else { 100 });
+        assert_eq!(left.last(), Some(&open_one.id));
+    }
+    // Two rounds of 51, less the oldest two.
+    assert_eq!(closed_of(&database, None)[0], "3-2");
+    let parts: Vec<u32> = column(&database, "SELECT count(*) FROM haul_parts");
+    assert_eq!(parts, [2]);
+}
+
 #[test]
 fn the_revision_never_goes_back() {
     let folder = Folder::new();

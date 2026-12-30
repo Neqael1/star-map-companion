@@ -140,7 +140,7 @@ struct Freeing {
 async fn body_if_any<T: DeserializeOwned + Default>(request: Request) -> Result<T, Problem> {
     let bytes = timeout(BODY_TIME, Bytes::from_request(request, &()))
         .await
-        .map_err(|_| TOO_SLOW)?
+        .map_err(|_| Problem::TooSlow)?
         .map_err(|_| NOT_UNDERSTOOD)?;
     if bytes.is_empty() {
         return Ok(T::default());

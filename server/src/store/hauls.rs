@@ -32,9 +32,14 @@ const OPEN: u32 = 200;
 const OPEN_EACH: u32 = 10;
 const CLOSED_SHOWN: u32 = 50;
 const KEPT_DAYS: u64 = 30;
-/// Of closed ones, for a month in which somebody posts all day. Otherwise a
-/// single member could fill the disk.
+/// Of closed ones, for a month in which many members post all day.
 const CLOSED_KEPT: u32 = 1_000;
+/// Of those, for each poster. Otherwise a single member could fill the disk and
+/// push out what the others have closed.
+const CLOSED_KEPT_EACH: u32 = 50;
+/// The same for all whose poster is gone, or deleting an account and making
+/// another would get around it.
+const CLOSED_KEPT_ORPHANED: u32 = 100;
 
 const POSTS: Rate = Rate {
     burst: 10.0,
@@ -292,6 +297,8 @@ impl Found {
             "UPDATE hauls SET closed_at = ?2, outcome = ?3 WHERE number = ?1",
             params![self.number, now, outcome.name()],
         )?;
+        let poster = self.poster.as_deref();
+        delete_surplus_of(change, poster, Some(self.number))?;
         Ok(())
     }
 
@@ -355,10 +362,32 @@ pub fn forget_account(connection: &Connection, id: &str, now: u64) -> rusqlite::
         "UPDATE hauls SET poster = NULL, post_key = NULL WHERE poster = ?1",
         [id],
     )?;
+    delete_surplus_of(connection, None, None)?;
     raise_revision(connection)
 }
 
-/// Delete what was closed long ago.
+/// Delete the oldest closed hauls of one poster, or of all who are gone, beyond
+/// what is kept for them. `spared` was closed just now: it stays even if the
+/// clock was set back, or whoever closed it would be told that it isn't there.
+fn delete_surplus_of(
+    connection: &Connection,
+    poster: Option<&str>,
+    spared: Option<i64>,
+) -> rusqlite::Result<usize> {
+    let kept = match poster {
+        Some(_) => CLOSED_KEPT_EACH,
+        None => CLOSED_KEPT_ORPHANED,
+    };
+    connection.execute(
+        "DELETE FROM hauls WHERE number IS NOT ?3 AND number IN (
+             SELECT number FROM hauls WHERE poster IS ?1 AND closed_at IS NOT NULL
+             ORDER BY closed_at DESC, number DESC LIMIT -1 OFFSET ?2)",
+        params![poster, kept, spared],
+    )
+}
+
+/// Delete what was closed long ago, and what is too much in all. What is too much
+/// of one poster goes whenever one of theirs is closed.
 pub fn tidy(database: &mut Database, now: u64) -> Result<(), Problem> {
     database.allowances.tidy(now);
     let change = begin(&mut database.connection)?;

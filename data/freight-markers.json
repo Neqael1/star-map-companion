@@ -10,7 +10,7 @@
   {"location": "rods-fuel", "position": [-21100599.776928, -9275477.447968, -9518769.19755]},
   {"location": "ruin", "position": [-315346.452217, 302409.057068, -100477.857041]},
   {"location": "starlight-service-station", "position": [10905193.962445, 4250544.723749, 1357701.060931]},
-  {"location": "pyro-stanton-gateway", "position": [-19162.107346, -37842.049301, 6727.802807]},
+  {"location": "pyro-stanton-gateway", "position": [-19162.107346, -37842.049301, 6727.802807], "pickup_of": ["Carbon"]},
   {"location": "pyro-nyx-gateway", "position": [-19162.107349, -37842.049301, 6727.802807]},
   {"location": "sunset-mesa", "position": [373539.798855, -262716.041903, -269591.417313]},
   {"location": "chawlas-beach", "position": [-245087.58123, -85870.076293, 189412.479765]},

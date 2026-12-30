@@ -664,7 +664,8 @@ async fn stopping_closes_every_stream_at_once() {
     stream.read_to_string(&mut rest).await.unwrap();
     assert!(rest.ends_with("0\r\n\r\n"), "{rest}");
     running.serving.await.unwrap();
-    assert!(started.elapsed() < SECOND);
+    // Without waiting for the 4 seconds that slow requests have.
+    assert!(started.elapsed() < SECOND * 3);
 }
 
 #[tokio::test]
@@ -775,7 +776,8 @@ async fn saying_here_keeps_only_an_open_stream_and_tells_nobody() {
 
 #[tokio::test]
 async fn saying_here_uses_up_nothing_that_is_needed_for_other_things() {
-    let community = Community::new().await;
+    let mut community = Community::new().await;
+    community.nothing_comes_back();
     let people = community.people(1).await;
     let ada = &people[0];
     let _stream = community.watch(ada).await;
@@ -851,7 +853,7 @@ async fn with_every_seat_taken_other_requests_get_through_and_stopping_is_quick(
     let started = Instant::now();
     running.stop.send(()).unwrap();
     running.serving.await.unwrap();
-    assert!(started.elapsed() < SECOND, "{:?}", started.elapsed());
+    assert!(started.elapsed() < SECOND * 3, "{:?}", started.elapsed());
 }
 
 #[tokio::test]

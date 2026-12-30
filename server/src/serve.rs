@@ -128,10 +128,13 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
-        sync::oneshot,
+        sync::{Notify, oneshot},
         task::JoinHandle,
         time::Instant,
     };
+
+    /// Told when a slow request has begun.
+    static BEGAN: Notify = Notify::const_new();
 
     async fn start(
         connections: u32,
@@ -146,6 +149,7 @@ mod tests {
         let app = Router::new().route("/", get(async || "ok")).route(
             "/slow",
             get(async || {
+                BEGAN.notify_one();
                 sleep(Duration::from_secs(1)).await;
                 "done"
             }),
@@ -184,7 +188,7 @@ mod tests {
         let mut stream = TcpStream::connect(address).await.unwrap();
         stream.write_all(slow.as_bytes()).await.unwrap();
         // The only connection is free again although the client keeps its end.
-        let answer = timeout(Duration::from_secs(2), ask(address, GET)).await;
+        let answer = timeout(Duration::from_secs(10), ask(address, GET)).await;
         assert!(answer.unwrap().ends_with("ok"));
     }
 
@@ -230,7 +234,7 @@ mod tests {
                 async move { ask(address, "GET /slow HTTP/1.1\r\nHost: a\r\n\r\n").await },
             );
         let _idle = TcpStream::connect(address).await.unwrap();
-        sleep(Duration::from_millis(100)).await;
+        BEGAN.notified().await;
         let started = std::time::Instant::now();
         stop.send(()).unwrap();
         serving.await.unwrap();

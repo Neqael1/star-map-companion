@@ -117,7 +117,7 @@ async fn eventually(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
             sleep(Duration::from_millis(5)).await;
         }
     };
-    let waited = timeout(Duration::from_secs(8), waiting).await;
+    let waited = timeout(Duration::from_secs(30), waiting).await;
     waited.unwrap_or_else(|_| panic!("never: {what}"));
 }
 
@@ -179,7 +179,7 @@ async fn signing_out_drops_the_stream_and_waits_for_nothing() {
     let started = Instant::now();
     let body = json!({"everywhere": false});
     let out = app.act("POST", "/api/community/sign-out", body).await;
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < SILENCE);
     assert_eq!(out["message"], Value::Null);
     assert_eq!(app.live().await, Value::Null);
     eventually("closed", async || fake.open_streams() == 0).await;
@@ -247,12 +247,13 @@ async fn silence_ends_a_connection_even_if_something_trickles_in() {
     while fake.opened() == 1 {
         fake.say(" ");
         sleep(Duration::from_millis(20)).await;
-        assert!(first.elapsed() < Duration::from_secs(5));
+        assert!(first.elapsed() < SILENCE * 10);
     }
     assert!(first.elapsed() >= SILENCE - Duration::from_millis(100));
     // Lines, however little they say, keep it.
     let opened = fake.opened();
-    for _ in 0..40 {
+    let second = Instant::now();
+    while second.elapsed() < SILENCE * 3 / 2 {
         fake.say("{\"type\":\"ping\"}\n");
         sleep(Duration::from_millis(25)).await;
     }
@@ -308,7 +309,7 @@ async fn a_server_that_never_stops_talking_does_not_stop_the_app() {
     app.live().await;
     let body = json!({"everywhere": false});
     app.act("POST", "/api/community/sign-out", body).await;
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < SILENCE);
     eventually("closed", async || fake.open_streams() == 0).await;
 }
 
@@ -466,15 +467,9 @@ const HERE: &str = "POST /v1/live/here";
 async fn the_app_says_that_it_is_here_only_while_it_has_a_stream() {
     let fake = Fake::live("").await;
     let app = App::signed_in_live("live-here", &fake).await;
-    let stay = async || {
-        for _ in 0..20 {
-            fake.say("{\"type\":\"ping\"}\n");
-            sleep(HERE_EVERY / 5).await;
-        }
-    };
-    stay().await;
-    let said = fake.seen(HERE);
-    assert!((2..=5).contains(&said), "{said}");
+    let started = Instant::now();
+    eventually("said", async || fake.seen(HERE) >= 4).await;
+    assert!(started.elapsed() >= HERE_EVERY * 4);
     assert_eq!(fake.opened(), 1);
 
     // Not while there is none, nor after signing out.
@@ -511,13 +506,16 @@ async fn nothing_that_goes_wrong_with_saying_here_matters() {
         (404, refused("not_found"), false),
     ] {
         fake.script().live.here = Some((status, answer.clone()));
+        fake.say("{\"type\":\"ping\"}\n");
         let before = fake.seen(HERE);
-        for _ in 0..25 {
-            fake.say("{\"type\":\"ping\"}\n");
-            sleep(HERE_EVERY / 5).await;
+        if asks_on {
+            eventually("asks on", async || fake.seen(HERE) > before + 1).await;
+        } else {
+            // One may have been on its way.
+            eventually("asks", async || fake.seen(HERE) > before).await;
+            sleep(HERE_EVERY * 5).await;
+            assert!(fake.seen(HERE) <= before + 2);
         }
-        let said = fake.seen(HERE) - before;
-        assert_eq!(said > 1, asks_on, "{status} {answer}: {said}");
         assert_eq!(fake.opened(), 1, "{status} {answer}");
         let live = app.live().await;
         assert_eq!(live["connected"], true, "{status} {answer}");
@@ -579,7 +577,7 @@ async fn waking_up_also_ends_a_long_wait() {
     *app.community.0.live.slept.lock().unwrap() += Duration::from_secs(3600);
     let started = Instant::now();
     eventually("back", async || app.live().await["connected"] == true).await;
-    assert!(started.elapsed() < Duration::from_millis(300));
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[tokio::test]

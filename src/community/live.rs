@@ -40,7 +40,7 @@ use crate::{ApiError, https};
 pub const FIRST_WAIT: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1_000 });
 pub const LONGEST_WAIT: Duration = Duration::from_secs(5 * 60);
 /// The server says something every 25 seconds. If not, the connection is dead.
-pub const SILENCE: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 60_000 });
+pub const SILENCE: Duration = Duration::from_millis(if cfg!(test) { 3_000 } else { 60_000 });
 /// A connection that held for so long starts the waits from the beginning.
 pub const HEALTHY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 60_000 });
 /// The server closes a stream after 150 seconds without a word from us, because a

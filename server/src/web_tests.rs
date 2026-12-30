@@ -834,16 +834,24 @@ async fn sessions_end_after_ninety_unused_days() {
     me.is_error(401, "signed_out");
 }
 
+impl Community {
+    /// Requests that are used up don't come back while a slow machine is still
+    /// sending more of them.
+    fn nothing_comes_back(&mut self) {
+        let slow = |rate: Rate| Rate {
+            per_second: 0.001,
+            ..rate
+        };
+        let app = Arc::get_mut(&mut self.app).unwrap();
+        app.other_limit = Limiter::new(slow(OTHER_CLIENT), slow(OTHER_NETWORK));
+        app.here_limit = Limiter::new(slow(HERE_CLIENT), slow(HERE_NETWORK));
+    }
+}
+
 #[tokio::test]
 async fn too_many_requests_are_refused_by_client() {
     let mut community = Community::new().await;
-    // It doesn't come back while a slow machine is still sending them.
-    let slow = |rate: Rate| Rate {
-        per_second: 0.001,
-        ..rate
-    };
-    Arc::get_mut(&mut community.app).unwrap().other_limit =
-        Limiter::new(slow(OTHER_CLIENT), slow(OTHER_NETWORK));
+    community.nothing_comes_back();
     let path = format!(
         "/v1/sign-in?port={PORT}&state={STATE}&challenge={}",
         secrets::challenge(VERIFIER)

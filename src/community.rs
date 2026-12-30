@@ -2096,6 +2096,11 @@ mod tests {
                 .unwrap_or_default()
                 .to_owned();
             let line = format!("{} {}", head.method, head.uri);
+            // Before the request is counted, so that nothing is waited for from
+            // there to the answer, unless that is held: a test that has seen a
+            // request may change the script for the next one.
+            let body = body.collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
             let (fault, hold) = {
                 let mut script = self.script();
                 script.seen.push(format!("{line} {token}"));
@@ -2123,8 +2128,6 @@ mod tests {
                 }
                 Some(Fault::Endless) => return Body::new(Endless(None)).into_response(),
             }
-            let body = body.collect().await.unwrap().to_bytes();
-            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
             let mut script = self.script();
             let account = (script.account.clone())
                 .unwrap_or_else(|| json!({"id": "a1", "name": "Mira", "role": "owner"}));
@@ -2167,7 +2170,10 @@ mod tests {
             if !script.tokens.contains(&token) {
                 return json_answer(401, json!({"error": "signed_out", "message": "x"}));
             }
-            script.sent.push((line.clone(), body.clone()));
+            // The app says that by itself, at any time.
+            if line != "POST /v1/live/here" {
+                script.sent.push((line.clone(), body.clone()));
+            }
             if let Some(answer) = script.live.answer(&line, &token) {
                 return answer;
             }

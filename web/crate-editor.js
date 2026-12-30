@@ -1,11 +1,10 @@
+import { describeBoxes } from "./haul-text.js";
 import { BOX_SIZES, boxCargo, normalizeBoxCounts } from "./mission-cargo.js";
+
+export { describeBoxes };
 
 const byId = (id) => document.getElementById(id);
 const resourceKey = (value) => value.trim().toLocaleLowerCase();
-
-export function describeBoxes(boxes) {
-  return boxes.map(({ size, count }) => count + " × " + size + " SCU").join(" + ");
-}
 
 export function createCrateEditor({ locationName, resources, recommend, save }) {
   const dialog = byId("crate-dialog");

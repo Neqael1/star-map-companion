@@ -1,4 +1,4 @@
-/** Just enough of a page to run a part of index.html in: elements, focus and events, but no styles. */
+/** Just enough of a page to run a part of a real one in: elements, focus and events, but no styles. */
 import { readFileSync } from "node:fs";
 
 const VOID = new Set(["input", "br", "img", "meta", "link", "hr"]);
@@ -69,9 +69,12 @@ class Element extends EventTarget {
   click() { this.dispatchEvent(new Event("click")); }
 }
 
-/** The element with this ID from index.html, in a page of its own, with others after it. */
-export function pageWith(id, ...others) {
-  const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8").replaceAll(/<svg[\s\S]*?<\/svg>/g, "");
+/** The element with this ID from the app's index.html, in a page of its own, with others after it. */
+export const pageWith = (...ids) => pageFrom("web/index.html", ...ids);
+
+/** The same from another file. */
+export function pageFrom(file, id, ...others) {
+  const html = readFileSync(new URL("../" + file, import.meta.url), "utf8").replaceAll(/<svg[\s\S]*?<\/svg>/g, "");
   const body = new Element("body");
   const events = new EventTarget();
   globalThis.CSS = { escape: String };

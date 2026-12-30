@@ -3,8 +3,11 @@
 
 import { buildLoadingPlan } from "./loading-plan.js";
 import { earningId, formatAmount, recordCompleted } from "./earnings.js";
+import { partProgress } from "./haul-text.js";
 import { BOX_SIZES, cargoForStop, cargoLots, normalizeBoxCounts } from "./mission-cargo.js";
 import { sameTitle } from "./mission-sync.js";
+
+export { partProgress };
 
 export const MAX_PARTS = 50;
 export const MAX_NOTE = 200;
@@ -1044,11 +1047,4 @@ export function fitProblem(ship, part) {
   const largest = Math.max(0, ...part.pickups.flatMap(({ boxes }) => boxes).map(({ size }) => size));
   return ship.bays.every(({ max_container_scu: max }) => max && largest > max) ? { text: "Your " + ship.name + " can't take its " + largest + " SCU boxes.", trips: false } :
     { text: "It doesn't fit your " + ship.name + " in one trip.", trips: true };
-}
-
-/** How far a part is: "free", "claimed", "picked_up" or "delivered". */
-export function partProgress({ holder, claim, pickups, deliveries }) {
-  if ([...pickups, ...deliveries].every(({ done }) => done)) return "delivered";
-  if (!holder && !claim) return "free";
-  return pickups.every(({ done }) => done) ? "picked_up" : "claimed";
 }

@@ -124,6 +124,7 @@
     </header>
     <nav id="nav" aria-label="Community sections">
       <a href="#invites" data-section="invites">Invites</a>
+      <a href="#hauls" data-section="hauls">Hauls</a>
       <a href="#members" data-section="members">Members</a>
       <a href="#ranks" data-section="ranks">Ranks</a>
       <a href="#activity" data-section="activity">Activity</a>
@@ -176,6 +177,36 @@
         </div>
       </div>
       <p id="account-problem" class="warning" role="alert"></p>
+    </section>
+
+    <section id="hauls-section" class="view" aria-label="Hauls" hidden>
+      <p id="hauls-state" class="warning" role="status"></p>
+      <div id="hauls-lists" class="view">
+        <h2 id="hauls-title" tabindex="-1">Hauls</h2>
+        <div id="hauls-yours-part" class="view" hidden>
+          <h3 id="hauls-yours-title">Yours</h3>
+          <ul id="hauls-yours" class="community-list" aria-labelledby="hauls-yours-title"></ul>
+          <button type="button" id="hauls-yours-all" class="button" hidden>Show all</button>
+        </div>
+        <div class="view">
+          <h3 id="hauls-open-title">Open</h3>
+          <ul id="hauls-open" class="community-list" aria-labelledby="hauls-open-title"></ul>
+          <button type="button" id="hauls-open-all" class="button" hidden>Show all</button>
+        </div>
+        <div id="hauls-closed-part" class="view" hidden>
+          <h3 id="hauls-closed-title">Closed</h3>
+          <ul id="hauls-closed" class="community-list" aria-labelledby="hauls-closed-title"></ul>
+          <button type="button" id="hauls-closed-all" class="button" hidden>Show all</button>
+        </div>
+      </div>
+      <div id="haul" class="view" hidden>
+        <a href="#hauls" class="button">Back to all hauls</a>
+        <h2 id="haul-title" tabindex="-1"></h2>
+        <div id="haul-facts"></div>
+        <ol id="haul-parts" class="haul-parts" aria-label="Parts"></ol>
+        <div id="haul-actions" class="actions"></div>
+      </div>
+      <p id="hauls-status" class="community-says" role="status"></p>
     </section>
 
     <div id="community-panels" hidden>

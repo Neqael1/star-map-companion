@@ -44,12 +44,15 @@ CREATE INDEX haul_parts_at_a_glance
     ON haul_parts (haul, holder, pickups_done, deliveries_done);
 
 -- Goes up with every change to any haul, so that apps know when to look again.
--- One row, which outlasts the hauls: the number must never go back.
+-- One row, which outlasts the hauls: the number must never go back. `epoch` is
+-- new after each restore of a backup, so that apps know to send again what they
+-- have told the server since.
 CREATE TABLE haul_revision (
     one      INTEGER PRIMARY KEY CHECK (one = 1),
-    revision INTEGER NOT NULL
+    revision INTEGER NOT NULL,
+    epoch    TEXT NOT NULL
 ) STRICT;
-INSERT INTO haul_revision (one, revision) VALUES (1, 1);
+INSERT INTO haul_revision (one, revision, epoch) VALUES (1, 1, lower(hex(randomblob(16))));
 
 -- Officers look after hauls too, whatever that rank is called by now.
 UPDATE ranks SET permissions = json_insert(permissions, '$[#]', 'manage_hauls')

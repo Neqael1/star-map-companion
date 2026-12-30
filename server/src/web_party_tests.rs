@@ -470,39 +470,136 @@ async fn sharing_too_often_is_refused_and_uses_up_nothing_else() {
     assert_eq!(from("POST", "/v1/live/here").await, StatusCode::OK);
 }
 
+/// Read whatever is still to come of what has happened.
+async fn settled(stream: &mut Stream) {
+    while tokio::time::timeout(SECOND * 3, stream.state())
+        .await
+        .is_ok()
+    {}
+}
+
 #[tokio::test]
-async fn a_busy_party_is_told_a_few_times_a_second_at_most() {
+async fn new_places_are_told_together_and_everything_else_soon() {
+    let community = Community::new().await;
+    let people = community.people(4).await;
+    let [ada, bo, cy, di] = &people[..] else {
+        panic!()
+    };
+    let _here = community.say_here(&[ada, bo, cy, di]);
+    let (_connected, _) = community.all_in_a_party(&[ada, bo, cy]).await;
+    let mut stream = community.watch(ada).await;
+    settled(&mut stream).await;
+    let places = |state: &Value| {
+        let members = state["party"]["members"].as_array().unwrap().clone();
+        let places = members.iter().map(|it| it["status"]["place"][0].clone());
+        json!(places.collect::<Vec<_>>())
+    };
+
+    // One line for all that comes within two seconds of the first.
+    let started = Clock::now();
+    community.share(bo, in_a_ship(&["Lorville"])).await;
+    sleep(SECOND).await;
+    community.share(cy, in_a_ship(&["Area18"])).await;
+    sleep(SECOND / 2).await;
+    community.share(bo, in_a_ship(&["Orison"])).await;
+    let state = stream.state().await;
+    let waited = started.elapsed();
+    assert!(
+        (SECOND * 2..SECOND * 2 + SOON).contains(&waited),
+        "{waited:?}"
+    );
+    assert_eq!(places(&state), json!([null, "Orison", "Area18"]));
+    stream.is_quiet(SECOND * 5).await;
+
+    // Whatever else happens isn't held up by them, and takes them along.
+    community.share(bo, in_a_ship(&["Levski"])).await;
+    sleep(SECOND).await;
+    let started = Clock::now();
+    let coming = community.connect(di).await;
+    let state = stream.state().await;
+    assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
+    assert_eq!(state["online"].as_array().unwrap().len(), 4);
+    assert_eq!(places(&state), json!([null, "Levski", "Area18"]));
+    stream.is_quiet(SECOND * 5).await;
+
+    // Above all that somebody wants to be seen no longer.
+    community.share(cy, in_a_ship(&["Lorville"])).await;
+    sleep(SECOND).await;
+    let started = Clock::now();
+    community.share(bo, Value::Null).await;
+    let state = stream.state().await;
+    assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
+    assert_eq!(places(&state), json!([null, null, "Lorville"]));
+    // And who changes their mind in time was never seen.
+    community.share(bo, in_a_ship(&["Levski"])).await;
+    community.share(bo, Value::Null).await;
+    stream.is_quiet(SECOND * 5).await;
+    drop(coming);
+}
+
+#[tokio::test]
+async fn a_busy_party_is_told_every_two_seconds_at_most() {
     let community = Community::new().await;
     let people = community.people(5).await;
     let people: Vec<_> = people.iter().collect();
-    let (_connected, code) = community.all_in_a_party(&people[1..]).await;
+    let (_connected, _) = community.all_in_a_party(&people).await;
     let mut stream = community.watch(people[0]).await;
-    community.join(people[0], &code).await;
-    stream.party_until(has(5)).await;
-    while tokio::time::timeout(SECOND, stream.state()).await.is_ok() {}
+    settled(&mut stream).await;
+    // Reads all the while, or there would be fewer lines for that reason.
+    let reading = tokio::spawn(async move {
+        let is_last = |state: &Value| {
+            let members = state["party"]["members"].as_array().unwrap();
+            let there = members.iter().filter(|it| it["status"]["place"][0] == "7");
+            there.count() == 4
+        };
+        let mut lines = 1;
+        while !is_last(&stream.state().await) {
+            lines += 1;
+        }
+        lines
+    });
     let started = Clock::now();
-    for round in 0..5 {
+    for round in 0..8 {
         for person in &people[1..] {
-            community
-                .share(person, in_a_ship(&[&round.to_string()]))
-                .await;
-            sleep(Duration::from_millis(50)).await;
+            let place = round.to_string();
+            community.share(person, in_a_ship(&[&place])).await;
+            sleep(SECOND / 4).await;
         }
     }
-    let took = started.elapsed();
-    let mut lines = 1;
-    let is_last = |state: &Value| {
-        let members = state["party"]["members"].as_array().unwrap();
-        members
-            .iter()
-            .filter(|it| it["status"]["place"][0] == "4")
-            .count()
-            == 4
+    let lines = reading.await.unwrap();
+    let most = started.elapsed().as_secs() / 2 + 1;
+    assert!((2..=most).contains(&lines), "{lines} lines");
+}
+
+#[tokio::test]
+async fn whoever_changes_squads_on_and_on_is_told_to_wait() {
+    let community = Community::new().await;
+    let people = community.people(2).await;
+    let [ada, bo] = &people[..] else { panic!() };
+    let (_connected, _) = community.all_in_a_party(&[ada, bo]).await;
+    let red = community.new_squad(ada, "Red").await;
+    let mut changes = 0;
+    let refused = loop {
+        let squad = if changes % 2 == 0 {
+            json!(red)
+        } else {
+            Value::Null
+        };
+        let answer = community.put_in_squad(bo, bo, squad).await;
+        if answer.status != StatusCode::OK {
+            break answer;
+        }
+        changes += 1;
+        assert!(changes < 1000, "there is no limit");
     };
-    // They wait for nobody: each line has what is true when it is written.
-    while !is_last(&stream.state().await) {
-        lines += 1;
-    }
-    let most = took.as_millis() / 300 + 2;
-    assert!(lines <= most, "{lines} lines in {took:?}");
+    assert!(changes >= 120, "{changes}");
+    refused.is_error(429, "rate_limited");
+    assert!(refused.text.contains("changed squads"), "{}", refused.text);
+    let wait: u64 = refused.header("retry-after").parse().unwrap();
+    assert!((1..=5).contains(&wait), "{wait}");
+    // The leader can still put things right.
+    let answer = community.put_in_squad(ada, bo, json!(red)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    let answer = community.party(bo, "DELETE", "", Value::Null).await;
+    assert_eq!(answer.status, StatusCode::NO_CONTENT);
 }

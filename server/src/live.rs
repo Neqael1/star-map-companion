@@ -34,7 +34,7 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 
-use self::hub::{Hub, Opened, ShownParty, Status, Who};
+use self::hub::{Hub, Opened, ShownParty, State as Told, Status, Who};
 use crate::{
     caller::Caller,
     problem::Problem,
@@ -50,6 +50,9 @@ const STREAMS: usize = if cfg!(test) { 40 } else { 400 };
 const PING: Duration = Duration::from_secs(25);
 /// What changes within this time is told together.
 const TOGETHER: Duration = Duration::from_millis(300);
+/// The same for ships and places alone. They change often, and each time the
+/// whole party is told everything, over a connection that may be somebody's home.
+const STATUSES_TOGETHER: Duration = Duration::from_secs(2);
 /// How often to see for certain that the session hasn't ended.
 const RECHECK: Duration = Duration::from_secs(5 * 60);
 /// For a reader to take the next line. Nothing piles up meanwhile.
@@ -279,6 +282,30 @@ async fn follow(app: Arc<App>, caller: Caller, mut watching: Watching, lines: mp
     }
 }
 
+/// Something is new since the reader was told: wait for what else is. Not for
+/// long, unless it is only about where others are.
+async fn gather(
+    live: &Live,
+    account: &str,
+    told: &Told,
+    changed: &mut watch::Receiver<()>,
+    news: &Notify,
+) {
+    let latest = Instant::now() + STATUSES_TOGETHER;
+    let may_wait = || {
+        let state = live.hub().view(account);
+        state.is_some_and(|state| state.may_wait(told))
+    };
+    while may_wait() {
+        select! {
+            _ = changed.changed() => {}
+            () = news.notified() => {}
+            () = sleep_until(latest) => return,
+        }
+    }
+    sleep(TOGETHER).await;
+}
+
 async fn write(
     app: &App,
     caller: Caller,
@@ -293,14 +320,14 @@ async fn write(
         matches!(sent, Ok(Ok(())))
     };
     let mut changed = live.changed.subscribe();
-    let mut told = None;
+    let mut told: Option<Told> = None;
     let mut ping = Instant::now() + PING;
     let mut check = Instant::now() + RECHECK;
     loop {
         changed.borrow_and_update();
         let mut state = live.hub().view(account);
-        if told.is_some() && state != told {
-            sleep(TOGETHER).await;
+        if let Some(told) = told.as_ref().filter(|told| state.as_ref() != Some(told)) {
+            gather(live, account, told, &mut changed, news).await;
             changed.borrow_and_update();
             state = live.hub().view(account);
         }
@@ -512,6 +539,17 @@ async fn make_leader(
     .await
 }
 
+async fn change_squads(
+    app: &App,
+    caller: Caller,
+    work: impl FnOnce(&mut Hub, &str) -> Result<(), Problem> + Send + 'static,
+) -> Result<Json<ShownParty>, Problem> {
+    change_party(app, caller, |hub, who, _, now| {
+        hub.change_squads(&who.account, now, work)
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 struct NewSquad {
     name: String,
@@ -524,10 +562,7 @@ async fn make_squad(
 ) -> Result<Json<ShownParty>, Problem> {
     app.may_ask(caller, |_| Ok(())).await?;
     let NewSquad { name } = body(request).await?;
-    change_party(&app, caller, move |hub, who, _, _| {
-        hub.make_squad(&who.account, &name)
-    })
-    .await
+    change_squads(&app, caller, move |hub, by| hub.make_squad(by, &name)).await
 }
 
 #[derive(Deserialize)]
@@ -550,9 +585,9 @@ async fn change_squad(
 ) -> Result<Json<ShownParty>, Problem> {
     app.may_ask(caller, |_| Ok(())).await?;
     let SquadChange { name, lead } = body(request).await?;
-    change_party(&app, caller, move |hub, who, _, _| {
+    change_squads(&app, caller, move |hub, by| {
         let lead = lead.as_ref().map(Option::as_deref);
-        hub.change_squad(&who.account, &id, name.as_deref(), lead)
+        hub.change_squad(by, &id, name.as_deref(), lead)
     })
     .await
 }
@@ -562,10 +597,7 @@ async fn delete_squad(
     caller: Caller,
     Id(id): Id,
 ) -> Result<Json<ShownParty>, Problem> {
-    change_party(&app, caller, move |hub, who, _, _| {
-        hub.delete_squad(&who.account, &id)
-    })
-    .await
+    change_squads(&app, caller, move |hub, by| hub.delete_squad(by, &id)).await
 }
 
 #[derive(Deserialize)]
@@ -582,8 +614,8 @@ async fn put_in_squad(
 ) -> Result<Json<ShownParty>, Problem> {
     app.may_ask(caller, |_| Ok(())).await?;
     let ToSquad { squad } = body(request).await?;
-    change_party(&app, caller, move |hub, who, _, _| {
-        hub.put_in_squad(&who.account, &id, squad.as_deref())
+    change_squads(&app, caller, move |hub, by| {
+        hub.put_in_squad(by, &id, squad.as_deref())
     })
     .await
 }

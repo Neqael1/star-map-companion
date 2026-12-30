@@ -1066,6 +1066,116 @@ fn a_squad_is_led_by_somebody_who_is_in_it() {
 }
 
 #[test]
+fn a_leader_can_sort_a_whole_party_but_nobody_can_go_on_forever() {
+    let mut clock = Clock::new();
+    let ada = app(0);
+    let code = clock.make(&ada);
+    for number in 1..PARTY_SIZE as u8 {
+        clock.join(&app(number), &code).unwrap();
+    }
+    let put = |clock: &mut Clock, by: &Who, id: &str, squad: Option<&str>| {
+        clock.change(|hub, now| {
+            hub.change_squads(&by.account, now, |hub, by| hub.put_in_squad(by, id, squad))
+        })
+    };
+    for number in 0..10 {
+        let name = format!("Squad {number}");
+        let made = clock
+            .change(|hub, now| hub.change_squads("a0", now, |hub, by| hub.make_squad(by, &name)));
+        made.unwrap();
+    }
+    let squads = clock.party(&ada).squads;
+    let squads: Vec<_> = squads.iter().map(|squad| &*squad.id).collect();
+    for number in 0..PARTY_SIZE {
+        put(
+            &mut clock,
+            &ada,
+            &format!("a{number}"),
+            Some(squads[number % 10]),
+        )
+        .unwrap();
+    }
+    for (number, squad) in squads.iter().enumerate() {
+        let lead = format!("a{number}");
+        let led = clock.change(|hub, now| {
+            hub.change_squads("a0", now, |hub, by| {
+                hub.change_squad(by, squad, None, Some(Some(&lead)))
+            })
+        });
+        led.unwrap();
+    }
+
+    // What changes nothing, or is refused, doesn't count.
+    for _ in 0..200 {
+        put(&mut clock, &ada, "a7", Some(squads[7])).unwrap();
+        assert_eq!(put(&mut clock, &ada, "a99", None), Err(Problem::NotFound));
+    }
+    // Who switches on and on is slowed down, and nobody else is.
+    let bo = app(1);
+    let started = clock.now;
+    let mut changes = 0;
+    while clock.now < started + 600 * SECOND {
+        match put(&mut clock, &bo, "a1", Some(squads[changes % 10])) {
+            Ok(()) => changes += 1,
+            Err(refused) => {
+                assert!(
+                    matches!(refused, Problem::TooOften(_, 1..=5)),
+                    "{refused:?}"
+                );
+                clock.wait(SECOND);
+            }
+        }
+    }
+    assert!((230..=241).contains(&changes), "{changes}");
+    put(&mut clock, &ada, "a2", None).unwrap();
+    // Leaving and coming back is no way around it.
+    let _ = put(&mut clock, &bo, "a1", None);
+    clock.change(|hub, now| hub.leave("a1", now));
+    clock.join(&bo, &code).unwrap();
+    assert!(put(&mut clock, &bo, "a1", Some(squads[0])).is_err());
+    clock.wait(601 * SECOND);
+    assert!(clock.hub.squad_changes.left.is_empty());
+}
+
+#[test]
+fn only_news_of_ships_and_places_can_wait() {
+    let mut clock = Clock::new();
+    let [ada, bo, cy] = [app(1), app(2), app(3)];
+    let _ada = clock.open(&ada);
+    let bos = clock.open(&bo);
+    let code = clock.make(&ada);
+    clock.join(&bo, &code).unwrap();
+    let red = clock.make_squad(&ada, "Red");
+    let mut told = clock.hub.view("a1").unwrap();
+    let mut may_wait = |clock: &Clock| {
+        let state = clock.hub.view("a1").unwrap();
+        let may_wait = state.may_wait(&told);
+        told = state;
+        may_wait
+    };
+    clock.share(&bo, "Lorville").unwrap();
+    assert!(may_wait(&clock));
+    clock.share(&bo, "Area18").unwrap();
+    clock.share(&ada, "Area18").unwrap();
+    assert!(may_wait(&clock));
+    clock.hub.stop_sharing("a2", &bo.session);
+    clock.share(&ada, "Orison").unwrap();
+    assert!(!may_wait(&clock), "somebody shares nothing any more");
+    clock.share(&ada, "Lorville").unwrap();
+    clock.put(&bo, "a2", Some(&red)).unwrap();
+    assert!(!may_wait(&clock), "a squad");
+    clock.share(&ada, "Area18").unwrap();
+    clock.join(&cy, &code).unwrap();
+    assert!(!may_wait(&clock), "a new member");
+    clock.share(&ada, "Orison").unwrap();
+    clock.close(&bo, &bos);
+    clock.wait(GRACE);
+    assert!(!may_wait(&clock), "offline");
+    clock.change(|hub, now| hub.leave("a1", now));
+    assert!(!may_wait(&clock), "no party");
+}
+
+#[test]
 fn squads_have_different_names_and_there_are_only_so_many() {
     let mut clock = Clock::new();
     let ada = app(1);

@@ -45,6 +45,10 @@ type Guesses = Allowance<10, 60>;
 type Shows = Allowance<5, 60>;
 /// How often a member may tell their party of another ship or place.
 type Statuses = Allowance<10, 3>;
+/// How often somebody may change squads. To make ten, name who leads each and
+/// sort fifty members takes 70, so there is room to change one's mind. Whoever
+/// goes on and on is slowed down to what the streams of a party hardly notice.
+type SquadChanges = Allowance<120, 5>;
 
 type Id = Arc<str>;
 
@@ -253,6 +257,22 @@ pub struct State {
     party: Option<ShownParty>,
 }
 
+impl State {
+    /// Whether all that is new since `told` is where members of the party are
+    /// and in which ship. That somebody shares it no longer can't wait.
+    pub fn may_wait(&self, told: &Self) -> bool {
+        let mut expected = told.clone();
+        if let (Some(old), Some(new)) = (&mut expected.party, &self.party) {
+            for (old, new) in old.members.iter_mut().zip(&new.members) {
+                if new.status.is_some() {
+                    old.status = new.status.clone();
+                }
+            }
+        }
+        expected == *self
+    }
+}
+
 #[derive(Default)]
 pub struct Hub {
     /// Only those who are online, watch or belong to a party.
@@ -261,6 +281,7 @@ pub struct Hub {
     guesses: Guesses,
     shows: Shows,
     statuses: Statuses,
+    squad_changes: SquadChanges,
     /// Numbers streams and parties.
     count: u64,
     closed: bool,
@@ -304,6 +325,7 @@ impl Hub {
         self.guesses.settle(now);
         self.shows.settle(now);
         self.statuses.settle(now);
+        self.squad_changes.settle(now);
     }
 
     /// When time alone will change something. Only right after `settle`.

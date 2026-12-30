@@ -1,6 +1,7 @@
 //! The squads of a party. They live and end with it.
 
 use serde::Serialize;
+use tokio::time::Instant;
 
 use super::{Hub, Id, Party};
 use crate::{problem::Problem, secrets, text};
@@ -53,6 +54,28 @@ impl Party {
 }
 
 impl Hub {
+    /// Do `work`, one of the changes below, for `by`. What changes nothing is
+    /// told to nobody, and so doesn't count.
+    pub fn change_squads(
+        &mut self,
+        by: &str,
+        now: Instant,
+        work: impl FnOnce(&mut Self, &str) -> Result<(), Problem>,
+    ) -> Result<(), Problem> {
+        let before = self.party(by)?;
+        if let Some(wait) = self.squad_changes.wait(by, now) {
+            return Err(Problem::TooOften(
+                "You have changed squads very often. Wait a few seconds and try again.",
+                wait,
+            ));
+        }
+        work(self, by)?;
+        if self.party(by)? != before {
+            self.squad_changes.take(by, now);
+        }
+        Ok(())
+    }
+
     pub fn make_squad(&mut self, by: &str, name: &str) -> Result<(), Problem> {
         let party = self.led_by(by)?;
         if party.squads.len() >= SQUADS {

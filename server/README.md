@@ -296,6 +296,10 @@ party. Nobody else is, whatever their rank, and nothing shows them that somethin
 - Whoever is offline for 15 minutes is out of the party. If its leader leaves, the
   member who has been in it longest and is online leads it, and the squads stay. Removing
   somebody gives the party a new code.
+- New ships and places reach the party after about two seconds, so that several are sent
+  together. That somebody stops sharing is told at once, like everything else.
+- Everybody can change squads 120 times in a row, and then once every five seconds. That is
+  plenty for sorting a full party.
 - The server forgets a player's ship and place as soon as they stop sharing them, leave the
   party or are removed from it, sign out or get a new password. When the connection of the
   PC that shared them ends, they go with it after the same 30 seconds, even if the player

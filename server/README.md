@@ -751,7 +751,7 @@ cargo test --locked --features test-discord
 ```
 
 `src/portal/` has the pages for browsers, which become part of the program.
-`community-panel.js` there is a copy of the one in the app's `web/`.
+`community-panel.js` and `haul-text.js` there are copies of the ones in the app's `web/`.
 
 The tests use stand-ins for Discord and GitHub on 127.0.0.1, ports 5100 to 5149. The
 feature `test-discord` lets the program itself use them, at the addresses in

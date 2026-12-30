@@ -124,6 +124,7 @@ async fn everybody_sees_the_members_and_ranks_but_not_when_others_were_there() {
     let rank = json!({ "id": "member", "name": "Member" });
     let expected = json!({
         "id": people[0].id, "name": "player1", "role": "member", "rank": rank, "permissions": [],
+        "sign_in": "discord",
     });
     assert_eq!(me, expected);
     let me = community.get("/v1/me", &people[2]).await;

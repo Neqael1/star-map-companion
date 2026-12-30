@@ -7,6 +7,7 @@
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#181f26">
 <meta name="community" content="{community}">
+<meta name="private-accounts" content="{private}">
 <meta name="description" content="{description}">
 <meta property="og:title" content="{title}">
 <meta property="og:description" content="{description}">
@@ -49,11 +50,29 @@
 
     <button type="button" id="sign-in" class="button primary wide">Sign in with Discord</button>
 
+    <div id="private-join" class="view" hidden>
+      <button type="button" id="create" class="button wide">Create a private account</button>
+      <p class="note">A private account is only a username and a password.</p>
+      <button type="button" id="private-open" class="button quiet" aria-expanded="false" aria-controls="private-form">I have a private account here</button>
+    </div>
+    <p id="private-or" class="or" hidden>or with a private account</p>
+    <form id="private-form" class="view" aria-label="Sign in with a private account" novalidate hidden>
+      <label class="field">Username<input name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" aria-describedby="private-problem"></label>
+      <label class="field">Password<input name="current" type="password" autocomplete="current-password" aria-describedby="private-problem"></label>
+      <p id="private-problem" class="warning" role="alert"></p>
+      <div class="actions">
+        <button type="submit" class="button">Sign in</button>
+        <button type="button" class="button quiet" data-show>Show password</button>
+      </div>
+      <p class="note">Forgot your password? Ask an owner of the community for a link to set a new one.</p>
+    </form>
+
     <form id="paste-form" class="view divided" novalidate>
       <p>Not a member yet? Joining takes an invite.</p>
       <label class="field">Paste your invite link<input id="paste" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="paste-problem"></label>
       <p id="paste-problem" class="warning" role="alert"></p>
       <button type="submit" id="paste-join" class="button wide">Join with Discord</button>
+      <button type="button" id="paste-create" class="button wide" hidden>Create a private account</button>
     </form>
 
     <p id="privacy" class="note">This community's server stores your Discord name and ID. It gets no email address or password, and nothing from the game is sent. Other members see your name, rank and when you joined, and the activity log keeps what was done for 90 days. Signing in here keeps this browser signed in for 7 days with a cookie.</p>
@@ -65,6 +84,25 @@
     </div>
   </section>
 
+  <section id="view-create" class="view" hidden>
+    <h1 tabindex="-1">Create a private account</h1>
+    <p>It is only a username and a password, for {community} alone. The other members see the username, and it can't be changed later.</p>
+    <p><strong>Save the password</strong>, for example in a password manager. The server doesn't know your email address, so if you forget the password, only an owner of the community can help you set a new one.</p>
+    <form id="create-form" class="view" novalidate>
+      <label class="field">Username<input name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" aria-describedby="create-username-note create-problem"></label>
+      <p id="create-username-note" class="note">3 to 24 letters, digits, or _ - .</p>
+      <label class="field">Password<input name="password" type="password" autocomplete="new-password" aria-describedby="create-password-note create-problem"></label>
+      <p id="create-password-note" class="note">At least 10 characters. A few words in a row are easy to remember and hard to guess.</p>
+      <label class="field">Password again<input name="again" type="password" autocomplete="new-password" aria-describedby="create-problem"></label>
+      <p id="create-problem" class="warning" role="alert"></p>
+      <button type="submit" class="button primary wide">Create account</button>
+      <div class="actions">
+        <button type="button" class="button quiet" data-show>Show passwords</button>
+        <button type="button" id="create-back" class="button quiet">Back</button>
+      </div>
+    </form>
+  </section>
+
   <section id="view-welcome" class="view" hidden>
     <h1 tabindex="-1">Welcome to {community}</h1>
     <p>You're in. To use the community while you fly, set up the app on your PC.</p>
@@ -73,7 +111,7 @@
       <li>Open <strong>Community</strong> in it.</li>
       <li>Paste the address of this server:
         <span class="address"><code data-address></code><button type="button" class="button" data-copy-address>Copy address</button></span></li>
-      <li>Sign in with Discord. No invite is needed for that.</li>
+      <li id="welcome-sign-in">Sign in with Discord. No invite is needed for that.</li>
     </ol>
     <p class="note" role="status" data-address-copied></p>
     <button type="button" id="welcome-continue" class="button primary wide">Continue to {community}</button>
@@ -103,6 +141,23 @@
         <button type="button" id="sign-out-all" class="button" aria-describedby="sign-out-all-note">Sign out on all devices</button>
       </div>
       <p id="sign-out-all-note" class="note">Signing out on all devices signs the app out too.</p>
+      <div id="password-part" class="view divided" hidden>
+        <h3 id="password-title">Change password</h3>
+        <p class="note">This signs you out everywhere else, also in the app.</p>
+        <form id="password-form" class="view" aria-labelledby="password-title" novalidate>
+          <input name="username" type="text" autocomplete="username" readonly hidden>
+          <label class="field">Current password<input name="current" type="password" autocomplete="current-password" aria-describedby="password-problem"></label>
+          <label class="field">New password<input name="password" type="password" autocomplete="new-password" aria-describedby="password-note password-problem"></label>
+          <p id="password-note" class="note">At least 10 characters.</p>
+          <label class="field">New password again<input name="again" type="password" autocomplete="new-password" aria-describedby="password-problem"></label>
+          <p id="password-problem" class="warning" role="alert"></p>
+          <div class="actions">
+            <button type="submit" class="button">Change password</button>
+            <button type="button" class="button quiet" data-show>Show passwords</button>
+          </div>
+        </form>
+        <p id="password-changed" class="note" role="status"></p>
+      </div>
       <div class="view divided">
         <h3>Get the app</h3>
         <a class="button" href="https://github.com/Neqael1/star-map-companion/releases/latest" rel="noopener noreferrer">Download Star Map Companion</a>

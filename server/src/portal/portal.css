@@ -74,6 +74,7 @@ input[type=checkbox] { width: 1.4rem; height: 1.4rem; margin: 0; flex: none; }
 .view, #view-app, #community-panels, #community-panels > section { display: grid; gap: 1rem; align-content: start; }
 .view { justify-items: start; > :is(p, h1, h2, dl, ol, form, div, label, .wide) { justify-self: stretch; } }
 .divided { padding-top: 1.25rem; border-top: 1px solid var(--line); }
+.or { display: flex; align-items: center; gap: .75rem; color: var(--muted); &::before, &::after { content: ""; flex: 1; border-top: 1px solid var(--line); } }
 .notice { padding: .75rem 1rem; border-radius: 8px; background: var(--raised); color: var(--unload); }
 .banner { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin-bottom: 1rem; padding: .75rem 1rem; border-radius: 8px; background: var(--raised); color: var(--unload); p { flex: 1 1 12rem; } }
 .actions { display: flex; flex-wrap: wrap; gap: .5rem; }

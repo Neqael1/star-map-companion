@@ -21,6 +21,7 @@ use crate::{
 /// `__Host-` keeps other hosts of the same domain from setting these.
 pub const WEB_COOKIE: &str = "__Host-star-map-web";
 pub const ATTEMPT_COOKIE: &str = "__Host-star-map-sign-in";
+pub const KNOWN_COOKIE: &str = "__Host-star-map-known";
 
 const FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
@@ -38,7 +39,8 @@ impl Caller {
         if headers.contains_key(header::AUTHORIZATION) {
             return bearer(headers).map_or(Self::Nobody, Self::App);
         }
-        if !is_from_portal(method, headers, config) {
+        // Without the portal, no browser is signed in.
+        if !config.portal || !is_from_our_page(method, headers, config) {
             return Self::Nobody;
         }
         cookie(headers, WEB_COOKIE)
@@ -64,7 +66,7 @@ impl FromRequestParts<Arc<App>> for Portal {
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Problem> {
         let (method, headers) = (&parts.method, &parts.headers);
         if headers.contains_key(header::AUTHORIZATION)
-            || !is_from_portal(method, headers, app.config())
+            || !is_from_our_page(method, headers, app.config())
         {
             return Err(Problem::NotAllowed(
                 "Open this community's own page to sign in.",
@@ -74,9 +76,23 @@ impl FromRequestParts<Arc<App>> for Portal {
     }
 }
 
+/// The hash of the secret that a browser got for a password that was right. It
+/// signs nobody in. Whether it is worth anything is for the database to say.
+pub struct Known(pub Option<Hash>);
+
+impl<State: Sync> FromRequestParts<State> for Known {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &State) -> Result<Self, Infallible> {
+        let secret = cookie(&parts.headers, KNOWN_COOKIE);
+        let secret = secret.filter(|secret| secrets::is_well_formed(secret));
+        Ok(Self(secret.map(secrets::hash)))
+    }
+}
+
 /// Browsers write these headers themselves; no page can. Another host of the
 /// same domain is `same-site`, and may belong to somebody else.
-fn is_from_portal(method: &Method, headers: &HeaderMap, config: &Config) -> bool {
+fn is_from_our_page(method: &Method, headers: &HeaderMap, config: &Config) -> bool {
     let is_only = |name: HeaderName, expected: &str| {
         let mut values = headers.get_all(name).iter();
         values.next().is_some_and(|value| value == expected) && values.next().is_none()
@@ -87,7 +103,7 @@ fn is_from_portal(method: &Method, headers: &HeaderMap, config: &Config) -> bool
         is_only(header::ORIGIN, &config.origin) || reads && !headers.contains_key(header::ORIGIN);
     // Older browsers don't send this one at all.
     let site = is_only(FETCH_SITE, "same-origin") || !headers.contains_key(FETCH_SITE);
-    config.portal && origin && site
+    origin && site
 }
 
 fn bearer(headers: &HeaderMap) -> Option<Hash> {

@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, hash_map::Entry},
+    hash::Hash,
     net::{IpAddr, Ipv6Addr},
     sync::{Mutex, PoisonError},
     time::Instant,
@@ -140,6 +141,12 @@ fn network_key(address: IpAddr) -> Option<IpAddr> {
     }
 }
 
+/// Whom to count a guess at a password under. It is for one account only, so
+/// others on the same network hardly notice.
+pub fn guesser_key(address: IpAddr) -> IpAddr {
+    network_key(address).unwrap_or(address)
+}
+
 fn first_bits(address: Ipv6Addr, bits: u32) -> IpAddr {
     Ipv6Addr::from_bits(address.to_bits() >> (128 - bits) << (128 - bits)).into()
 }
@@ -187,16 +194,16 @@ impl Rate {
 }
 
 /// The allowances of many, of whom at most `capacity` are remembered.
-struct Buckets {
+pub struct Buckets<Key> {
     rate: Rate,
     capacity: usize,
-    known: HashMap<IpAddr, Bucket>,
+    known: HashMap<Key, Bucket>,
     /// Shared by everyone there is no room to remember.
     crowd: Bucket,
 }
 
-impl Buckets {
-    fn new(rate: Rate, capacity: usize) -> Self {
+impl<Key: Copy + Eq + Hash> Buckets<Key> {
+    pub fn new(rate: Rate, capacity: usize) -> Self {
         Self {
             rate,
             capacity,
@@ -206,12 +213,12 @@ impl Buckets {
     }
 
     /// Whoever has their full allowance needs no remembering.
-    fn forget_quiet(&mut self, now: Instant) {
+    pub fn forget_quiet(&mut self, now: Instant) {
         self.known
             .retain(|_, bucket| self.rate.left(*bucket, now) < self.rate.burst);
     }
 
-    fn find(&mut self, key: IpAddr, now: Instant) -> &mut Bucket {
+    fn find(&mut self, key: Key, now: Instant) -> &mut Bucket {
         if self.known.len() >= self.capacity && !self.known.contains_key(&key) {
             self.forget_quiet(now);
         }
@@ -222,21 +229,36 @@ impl Buckets {
         }
     }
 
-    fn take(&mut self, key: IpAddr, now: Instant) -> Result<(), u64> {
+    pub fn take(&mut self, key: Key, now: Instant) -> Result<(), u64> {
         let rate = self.rate;
         rate.take(self.find(key, now), now)
     }
 
     /// Like `take`, but without using anything up.
-    fn peek(&mut self, key: IpAddr, now: Instant) -> Result<(), u64> {
+    fn peek(&mut self, key: Key, now: Instant) -> Result<(), u64> {
         let rate = self.rate;
         let mut bucket = *self.find(key, now);
         rate.take(&mut bucket, now)
     }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.known.is_empty()
+    }
+
+    /// Undo one `take`.
+    pub fn give_back(&mut self, key: Key, now: Instant) {
+        let rate = self.rate;
+        let bucket = self.find(key, now);
+        *bucket = Bucket {
+            left: (rate.left(*bucket, now) + 1.0).min(rate.burst),
+            at: now,
+        };
+    }
 }
 
 /// Limits every client, and every IPv6 /48 they come from.
-pub struct Limiter(Mutex<[Buckets; 2]>);
+pub struct Limiter(Mutex<[Buckets<IpAddr>; 2]>);
 
 impl Limiter {
     pub fn new(client: Rate, network: Rate) -> Self {

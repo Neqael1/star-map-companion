@@ -56,8 +56,6 @@ pub const KEPT: Duration = Duration::from_secs(30);
 /// After each line, so that a server that never stops can't keep us busy.
 const PACE: Duration = Duration::from_millis(10);
 pub const LINE_LIMIT: usize = 256 * 1024;
-/// Where somebody joins a party.
-pub const JOIN: &str = "/v1/party/join";
 /// Far more than the server lets into a party.
 pub const PARTY_LIMIT: usize = 200;
 
@@ -558,7 +556,7 @@ async fn join_party(
         return Err(refused("That is too long for a party's code.".into()));
     }
     let body = Some(json!(request));
-    change_party(community, Method::POST, JOIN.into(), body).await
+    change_party(community, Method::POST, "/v1/party/join".into(), body).await
 }
 
 async fn remove_from_party(

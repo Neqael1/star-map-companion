@@ -181,3 +181,17 @@ test("what can be done to somebody comes from the server, and the risky things a
   assert.match(page, /see your name, rank and when you joined/);
   assert.match(page, /activity log keeps what was done for 90 days/);
 });
+
+test("signing in is described truly for Discord and for private accounts", () => {
+  const page = read("index.html");
+  const app = readFileSync(new URL("../src/community.rs", import.meta.url), "utf8").split("mod tests {")[0];
+  // Wherever Discord is named to a player, so is the other way.
+  assert.match(page, /id="community-continue"[^>]*>Sign in</);
+  assert.match(page, /with Discord or with a private account, whichever that community offers/);
+  assert.match(page, /stores your username and a hash of your password/);
+  assert.doesNotMatch(page, /no email address or password/);
+  assert.match(source, /your Discord name and ID, or your username and password/);
+  assert.doesNotMatch(source, /[Ss]ign(ing)? in [^"]*with Discord|that Discord user/);
+  assert.deepEqual([...app.matchAll(/"[^"\n]*Discord[^"\n]*"/g)].map(([text]) => text), []);
+  assert.doesNotMatch(describe(status("signing_in")).message, /Discord/);
+});

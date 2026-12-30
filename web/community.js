@@ -49,7 +49,7 @@ export function describe(status) {
     return { ...view, intro: true, form: server ? "remembered" : "link", forget: Boolean(server), problem: Boolean(message) };
   }
   if (state === "signing_in") {
-    return { ...view, waiting: true, cancel: true, message: message ?? "Finish signing in to " + serverName(server) + " with Discord in your browser. This window updates by itself." };
+    return { ...view, waiting: true, cancel: true, message: message ?? "Finish signing in to " + serverName(server) + " in your browser. This window updates by itself." };
   }
   view.account = account && { name: account.name, server: serverName(server), role: account.role === "owner" ? "Owner" : account.rank ?? "Member" };
   view.signOut = Boolean(account);
@@ -115,7 +115,7 @@ export function bindCommunity({ hidden }) {
     $("community-sign-in").hidden = !view?.form;
     $("community-intro").hidden = $("community-privacy").hidden = $("community-live-privacy").hidden = !view?.intro;
     $("community-link-field").hidden = view?.form === "remembered";
-    say("community-continue", view?.form === "invite" ? "Continue" : "Sign in with Discord");
+    say("community-continue", view?.form === "invite" ? "Continue" : "Sign in");
     showHost();
     const link = $("community-open-link");
     link.hidden = !view?.waiting || !signInUrl;
@@ -301,7 +301,7 @@ export function bindCommunity({ hidden }) {
     $("open-update").click();
   });
   $("community-delete").addEventListener("click", () => {
-    say("community-delete-question", "Delete your account on " + serverName(status.server) + "? This removes the account, your Discord name and ID, and your sign-ins on all devices. Copies can stay in the server's backups for up to 14 days. "
+    say("community-delete-question", "Delete your account on " + serverName(status.server) + "? This removes the account, what you sign in with (your Discord name and ID, or your username and password), and your sign-ins on all devices. Copies can stay in the server's backups for up to 14 days. "
       + "Your plan, missions and earnings on this computer are kept. You'd need a new invite to join again.");
     $("community-delete-confirm").hidden = false;
     $("community-delete-no").focus();

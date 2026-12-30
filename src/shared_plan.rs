@@ -54,7 +54,7 @@ pub struct Claim {
 }
 
 /// How far the player is with a part.
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Progress {
     pub pickups: Stops,
     pub deliveries: Stops,
@@ -66,11 +66,36 @@ pub struct Flown {
     pub parts: BTreeMap<Claim, Progress>,
 }
 
+/// How far the player was with a part when it was taken out of the plan.
+#[derive(Clone)]
+pub struct Left {
+    /// The last one that had it.
+    pub revision: u64,
+    pub progress: Progress,
+}
+
+fn parts_in(plan: Option<&Plan>) -> BTreeMap<Claim, Progress> {
+    let mut parts: BTreeMap<Claim, Progress> = BTreeMap::new();
+    let missions = plan.and_then(|plan| plan.get("missions"));
+    for mission in missions.and_then(Value::as_array).into_iter().flatten() {
+        let Ok(claim) = Claim::deserialize(&mission["haul"]) else {
+            continue;
+        };
+        let part = parts.entry(claim).or_default();
+        add_stops(&mut part.pickups, &mission["pickups"]);
+        add_stops(&mut part.deliveries, &mission["deliveries"]);
+    }
+    parts
+}
+
 #[derive(Clone)]
 pub struct Current {
     stored: Arc<Stored>,
     /// Set when the app is quitting, so nothing keeps waiting for a change.
     closed: bool,
+    /// Parts of hauls that were taken out of the plan since `take_left`, even if
+    /// they are back by now.
+    left: BTreeMap<Claim, Left>,
 }
 
 struct SaveFile {
@@ -123,6 +148,7 @@ impl SharedPlan {
         let (current, _) = watch::channel(Current {
             stored: Arc::new(stored),
             closed: false,
+            left: BTreeMap::new(),
         });
         Self(Arc::new(Shared {
             file: Mutex::new(SaveFile { path, unreadable }),
@@ -147,20 +173,27 @@ impl SharedPlan {
     /// stop is finished once every trip has finished it.
     pub fn flown(&self) -> Flown {
         let stored = self.0.current.borrow().stored.clone();
-        let mut parts: BTreeMap<Claim, Progress> = BTreeMap::new();
-        let missions = stored.plan.as_ref().and_then(|plan| plan.get("missions"));
-        for mission in missions.and_then(Value::as_array).into_iter().flatten() {
-            let Ok(claim) = Claim::deserialize(&mission["haul"]) else {
-                continue;
-            };
-            let part = parts.entry(claim).or_default();
-            add_stops(&mut part.pickups, &mission["pickups"]);
-            add_stops(&mut part.deliveries, &mission["deliveries"]);
-        }
         Flown {
             revision: stored.revision,
-            parts,
+            parts: parts_in(stored.plan.as_ref()),
         }
+    }
+
+    /// The same, with the parts that have been taken out of the plan since the
+    /// last time. No change is ever missed, however fast they follow each other.
+    pub fn take_left(&self) -> (Flown, BTreeMap<Claim, Left>) {
+        let mut taken = None;
+        self.0.current.send_if_modified(|current| {
+            let left = std::mem::take(&mut current.left);
+            taken = Some((current.stored.clone(), left));
+            false
+        });
+        let (stored, left) = taken.expect("it has just been taken");
+        let flown = Flown {
+            revision: stored.revision,
+            parts: parts_in(stored.plan.as_ref()),
+        };
+        (flown, left)
     }
 
     /// Answer every waiting request now, so that quitting doesn't wait for them.
@@ -193,9 +226,16 @@ impl SharedPlan {
             plan: Some(plan),
         };
         file.save(&next).map_err(|_| Refused::NotSaved)?;
-        self.0
-            .current
-            .send_modify(|current| current.stored = Arc::new(next));
+        let mut left = parts_in(stored.plan.as_ref());
+        let still = parts_in(next.plan.as_ref());
+        left.retain(|claim, _| !still.contains_key(claim));
+        self.0.current.send_modify(|current| {
+            for (claim, progress) in left {
+                let revision = base;
+                current.left.insert(claim, Left { revision, progress });
+            }
+            current.stored = Arc::new(next);
+        });
         Ok(base + 1)
     }
 }

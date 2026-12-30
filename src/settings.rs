@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     env,
     fs::{self, File},
     io::{ErrorKind, Write},
@@ -7,7 +8,7 @@ use std::{
     sync::Mutex,
 };
 
-use crate::shared_plan::Claim;
+use crate::shared_plan::{Claim, Progress};
 
 const CHANNELS: [&str; 4] = ["LIVE", "PTU", "EPTU", "TECH-PREVIEW"];
 const NO_FOLDER: &str = "Could not find the user settings folder.";
@@ -41,8 +42,25 @@ pub struct HaulProgress {
     pub claim: Claim,
     /// Of the plan at that time.
     pub revision: u64,
-    pub pickups: Vec<String>,
-    pub deliveries: Vec<String>,
+    /// Of the haul at that time. If the server has an older one, it has lost what
+    /// came later.
+    #[serde(default)]
+    pub version: u64,
+    #[serde(flatten)]
+    pub done: Places,
+    /// Where something else has been sent since, and may have got there or not.
+    #[serde(default)]
+    pub sending: Places,
+    /// What still has to be sent although the mission isn't in the plan any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Progress>,
+}
+
+/// Some of the stops of a part.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Places {
+    pub pickups: BTreeSet<String>,
+    pub deliveries: BTreeSet<String>,
 }
 
 /// The community server the player used last. Its key is never kept here.

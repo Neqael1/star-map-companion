@@ -1,10 +1,13 @@
 //! The one flight plan that every open device shows and changes.
 //!
-//! The server never looks inside the plan. It hands out a revision with it and
-//! refuses a change based on an older one, so that the device merges first and
-//! nobody's work is overwritten.
+//! The companion hands out a revision with it and refuses a change based on an
+//! older one, so that the device merges first and nobody's work is overwritten.
+//! It looks inside the plan for one thing only: which stops are finished in the
+//! parts of community hauls that the player flies, see `flown`. Nothing else in
+//! the plan means anything here, and nothing in it is ever changed or logged.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -37,8 +40,34 @@ struct Stored {
     plan: Option<Plan>,
 }
 
+/// The places of one kind of stop, and whether it is finished there.
+pub type Stops = BTreeMap<String, bool>;
+
+/// What ties a mission to the part of a haul that the player has claimed.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct Claim {
+    /// For which account of which community.
+    pub server: String,
+    pub id: String,
+    pub part: String,
+    pub claim: String,
+}
+
+/// How far the player is with a part.
+#[derive(Clone, Default, PartialEq)]
+pub struct Progress {
+    pub pickups: Stops,
+    pub deliveries: Stops,
+}
+
+/// The parts of hauls in one revision of the plan.
+pub struct Flown {
+    pub revision: u64,
+    pub parts: BTreeMap<Claim, Progress>,
+}
+
 #[derive(Clone)]
-struct Current {
+pub struct Current {
     stored: Arc<Stored>,
     /// Set when the app is quitting, so nothing keeps waiting for a change.
     closed: bool,
@@ -109,6 +138,31 @@ impl SharedPlan {
             .layer(Extension(self.clone()))
     }
 
+    /// Told of every change to the plan.
+    pub fn watch(&self) -> watch::Receiver<Current> {
+        self.0.current.subscribe()
+    }
+
+    /// The parts of hauls in the plan. One can be divided into several trips. A
+    /// stop is finished once every trip has finished it.
+    pub fn flown(&self) -> Flown {
+        let stored = self.0.current.borrow().stored.clone();
+        let mut parts: BTreeMap<Claim, Progress> = BTreeMap::new();
+        let missions = stored.plan.as_ref().and_then(|plan| plan.get("missions"));
+        for mission in missions.and_then(Value::as_array).into_iter().flatten() {
+            let Ok(claim) = Claim::deserialize(&mission["haul"]) else {
+                continue;
+            };
+            let part = parts.entry(claim).or_default();
+            add_stops(&mut part.pickups, &mission["pickups"]);
+            add_stops(&mut part.deliveries, &mission["deliveries"]);
+        }
+        Flown {
+            revision: stored.revision,
+            parts,
+        }
+    }
+
     /// Answer every waiting request now, so that quitting doesn't wait for them.
     pub fn close(&self) {
         self.0.current.send_modify(|current| current.closed = true);
@@ -143,6 +197,16 @@ impl SharedPlan {
             .current
             .send_modify(|current| current.stored = Arc::new(next));
         Ok(base + 1)
+    }
+}
+
+fn add_stops(known: &mut Stops, stops: &Value) {
+    for stop in stops.as_array().into_iter().flatten() {
+        if let Some(place) = stop["location"].as_str() {
+            let completed = stop["completed"] == true;
+            let known = known.entry(place.to_owned()).or_insert(true);
+            *known &= completed;
+        }
     }
 }
 

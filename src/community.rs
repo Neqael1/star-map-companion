@@ -6,6 +6,7 @@
 //! The key goes to the address that issued it and nowhere else: never to the
 //! page, a paired phone, a log or an error. It is kept in the system keyring.
 //! Everything else in the companion works without any of this.
+mod hauls;
 mod live;
 mod share;
 
@@ -53,10 +54,18 @@ const RECHECK: Duration = Duration::from_secs(15 * 60);
 /// How often the page can have the server asked who we are.
 const REFRESH_EVERY: Duration = Duration::from_secs(5);
 /// What a rank can allow. Anything else a server names means nothing here.
-const PERMISSIONS: [&str; 4] = ["invite", "remove_members", "assign_ranks", "view_log"];
+const PERMISSIONS: [&str; 5] = [
+    "invite",
+    "remove_members",
+    "assign_ranks",
+    "view_log",
+    "manage_hauls",
+];
 /// Far more than the server accepts, which is what explains its own limits.
 const NAME_LIMIT: usize = 200;
 const LIST_LIMIT: usize = 32;
+/// Beyond this, the page couldn't tell one whole number from the next.
+const WHOLE: u64 = 1 << 53;
 /// For the player to answer an unlock prompt of the system keyring.
 const UNLOCK_AT_START: Duration = Duration::from_secs(120);
 const UNLOCK_TO_SAVE: Duration = Duration::from_secs(30);
@@ -260,6 +269,7 @@ struct Inner {
     wake: Notify,
     live: live::Live,
     share: share::Share,
+    hauls: hauls::Hauls,
 }
 
 #[derive(Serialize)]
@@ -532,6 +542,7 @@ impl Community {
             wake: Notify::new(),
             live: live::Live::default(),
             share,
+            hauls: hauls::Hauls::default(),
         }))
     }
 
@@ -596,6 +607,7 @@ impl Community {
             .route("/api/community/blocked", get(list_blocked))
             .route("/api/community/blocked/{id}", delete(unblock))
             .merge(live::routes())
+            .merge(hauls::routes())
             .layer(middleware::from_fn(refuse_other_sites))
             // Another site sends the browser here, so this one checks for itself.
             .route("/signed-in", get(signed_in))
@@ -606,6 +618,7 @@ impl Community {
     fn wake(&self) {
         self.0.wake.notify_one();
         self.0.live.wake();
+        self.0.hauls.wake();
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -763,6 +776,7 @@ impl Community {
         match found {
             Some(key) => {
                 self.0.live.wake();
+                self.0.hauls.wake();
                 let mut kept = self.0.kept.lock().await;
                 if *kept == Kept::Unknown {
                     *kept = Kept::Key(key);
@@ -1318,6 +1332,7 @@ impl Community {
 
 /// Up to here, a wait is a few seconds.
 const A_MOMENT: Duration = Duration::from_secs(10);
+const A_MINUTE: Duration = Duration::from_secs(60);
 
 /// `None` if this isn't an answer from a community server, but for example a
 /// login page in front of it.
@@ -1341,6 +1356,9 @@ fn refusal(status: StatusCode, answer: &Value, wait: Option<Duration>) -> Option
         "signed_out" => "Your sign-in has ended. Sign in again.",
         "rate_limited" if wait.is_some_and(|wait| wait <= A_MOMENT) => {
             "That was too often for the server. Wait a few seconds and try again."
+        }
+        "rate_limited" if wait.is_some_and(|wait| wait > A_MINUTE) => {
+            "That was too often for the server. Try again later."
         }
         "rate_limited" => "That was too often for the server. Wait a minute and try again.",
         _ if theirs.is_empty() => "The community server refused this.",
@@ -1719,10 +1737,18 @@ fn bounded(rank: RankRequest) -> Result<Value, ApiError> {
     }
 }
 
+/// A server from before there were hauls refuses a permission it doesn't know.
+fn known_there(community: &Community, permissions: &mut Vec<String>) {
+    if community.lacks_hauls() {
+        permissions.retain(|permission| permission != "manage_hauls");
+    }
+}
+
 async fn make_rank(
     Extension(community): Extension<Community>,
-    Json(request): Json<RankRequest>,
+    Json(mut request): Json<RankRequest>,
 ) -> Result<Response, ApiError> {
+    known_there(&community, &mut request.permissions);
     let body = bounded(request)?;
     pass_on(community, Method::POST, "/v1/ranks".into(), Some(body)).await
 }
@@ -1730,10 +1756,13 @@ async fn make_rank(
 async fn change_rank(
     Extension(community): Extension<Community>,
     Path(id): Path<String>,
-    Json(request): Json<RankRequest>,
+    Json(mut request): Json<RankRequest>,
 ) -> Result<Response, ApiError> {
     known(&id)?;
-    let body = bounded(request)?;
+    known_there(&community, &mut request.permissions);
+    let mut body = bounded(request)?;
+    // Whatever else the rank allows is left as it is.
+    body["knows"] = json!(PERMISSIONS);
     let path = format!("/v1/ranks/{id}");
     pass_on(community, Method::PUT, path, Some(body)).await
 }
@@ -1776,6 +1805,7 @@ async fn read_log(
 
 #[cfg(test)]
 mod tests {
+    mod hauls;
     mod live;
     mod share;
 
@@ -1858,6 +1888,7 @@ mod tests {
         sent: Vec<(String, Value)>,
         hold: Option<Arc<Notify>>,
         live: live::Script,
+        hauls: hauls::Script,
     }
 
     #[derive(Clone)]
@@ -2001,6 +2032,9 @@ mod tests {
             }
             script.sent.push((line.clone(), body.clone()));
             if let Some(answer) = script.live.answer(&line, &token) {
+                return answer;
+            }
+            if let Some(answer) = script.hauls.answer(&line, &body, &account) {
                 return answer;
             }
             match line.as_str() {
@@ -2575,7 +2609,7 @@ mod tests {
         assert_eq!(app.keyring.uses.load(Ordering::SeqCst), 0);
     }
 
-    const ROUTES: [(&str, &str); 36] = [
+    const ROUTES: [(&str, &str); 42] = [
         ("GET", "/api/community"),
         ("DELETE", "/api/community"),
         ("POST", "/api/community/sign-in"),
@@ -2611,6 +2645,12 @@ mod tests {
         ("POST", "/api/community/party/join"),
         ("DELETE", "/api/community/party/members/a2"),
         ("PUT", "/api/community/party/leader"),
+        ("GET", "/api/community/hauls"),
+        ("POST", "/api/community/hauls"),
+        ("GET", "/api/community/hauls/h1"),
+        ("POST", "/api/community/hauls/h1/parts/p1/claim"),
+        ("DELETE", "/api/community/hauls/h1/parts/p1/claim"),
+        ("PUT", "/api/community/hauls/h1/close"),
         ("GET", "/signed-in"),
     ];
 
@@ -2632,7 +2672,8 @@ mod tests {
                 }
                 let body = r#"{"link":null,"everywhere":true,"uses":1,"days":1,
                     "rank":"member","role":"member","name":"x","permissions":[],"order":[],
-                    "visible":true,"code":"x","id":"a2"}"#;
+                    "visible":true,"code":"x","id":"a2",
+                    "key":"k1","title":"x","parts":[],"outcome":"cancelled"}"#;
                 request.body(Body::from(body)).unwrap()
             };
             for headers in [
@@ -3208,14 +3249,20 @@ mod tests {
 
         let ranks = app.act("GET", "/api/community/ranks", Value::Null).await;
         assert_eq!(ranks["ranks"][0]["id"], "member");
-        let rank = json!({"name": "Scout", "permissions": ["invite"]});
-        for (method, path) in [
-            ("POST", "/api/community/ranks"),
-            ("PUT", "/api/community/ranks/r1"),
-        ] {
-            let made = app.act(method, path, rank.clone()).await;
-            assert_eq!(made["asked"], rank);
-        }
+        let mut rank = json!({"name": "Scout", "permissions": ["invite"]});
+        let made = app.act("POST", "/api/community/ranks", rank.clone()).await;
+        assert_eq!(made["asked"], rank);
+        // What the rank may do that this app doesn't know stays as it is.
+        let path = "/api/community/ranks/r1";
+        let saved = app.act("PUT", path, rank.clone()).await;
+        rank["knows"] = json!([
+            "invite",
+            "remove_members",
+            "assign_ranks",
+            "view_log",
+            "manage_hauls"
+        ]);
+        assert_eq!(saved["asked"], rank);
         for (method, path, body, line) in [
             (
                 "PUT",

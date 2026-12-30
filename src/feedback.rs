@@ -36,10 +36,10 @@ use crate::{
     ApiError, Catalog, LoggedHaul,
     community::{
         Community, refuse_other_sites,
-        reports::{Refusal, Taker},
+        reports::{Offer, Refusal},
     },
     game_log::{self, Recent},
-    map_logged_mission,
+    is_hauling_template, map_logged_mission,
     shared_plan::{Plan, SharedPlan},
     update::REPOSITORY,
 };
@@ -129,8 +129,10 @@ struct Report {
 /// A report as it was shown to the player.
 struct Draft {
     report: Report,
-    /// For which account it may be sent, if a community takes it.
+    /// For which account it may be sent, if a community takes it or might.
     account: Option<String>,
+    /// Whether the community was known to take it.
+    is_offered: bool,
     /// Held while it is sent. True once the server has it.
     sent: AsyncMutex<bool>,
 }
@@ -394,6 +396,19 @@ const SYSTEM: &str = if cfg!(windows) {
 };
 
 impl Shared {
+    /// Whether a paired device is shown this contract anyway, as a mission of the
+    /// plan on this computer or as a haul to import. What the device itself says
+    /// about its plan proves nothing.
+    fn is_shown(&self, recent: &Recent, id: &str) -> bool {
+        let plan = self.plan.plan().unwrap_or_default();
+        let is_open = || {
+            let open = game_log::parse_lines_with(recent.text.lines(), false);
+            let mut open = open.iter();
+            open.any(|it| it.id == id && is_hauling_template(&it.template))
+        };
+        plan::has_contract(&plan, id) || is_open()
+    }
+
     /// Put a report together. Blocks while the game's log is read.
     fn make(
         &self,
@@ -408,6 +423,7 @@ impl Shared {
         let recent = (self.log)().unwrap_or_default();
         words.read(&recent.start);
         words.read(&recent.text);
+        words.add_places(self.catalog.locations.iter().map(|place| &*place.name));
 
         // A page that couldn't load its map has no plan to send along.
         let plan = request.plan.clone().or_else(|| self.plan.plan());
@@ -421,12 +437,14 @@ impl Shared {
             Some((mission, _)) => contract_of(mission),
             None => asked,
         };
+        let contract = contract.filter(|id| side == Side::Computer || self.is_shown(&recent, id));
         let logged = contract.and_then(|id| game_log::read_contract(&recent.text, id));
         let haul = logged.map(|logged| map_logged_mission(&self.catalog, logged));
         let excerpt = contract
             .filter(|_| request.with.log)
             .map(|id| excerpt::excerpt(&recent.text, id, &words));
-        let (lines, is_log_cut) = excerpt.unwrap_or_default();
+        let excerpt = excerpt.unwrap_or_default();
+        let lines = excerpt.lines;
         let log = (!lines.is_empty()).then(|| Excerpt {
             contract: contract.unwrap_or_default().to_owned(),
             lines,
@@ -481,8 +499,12 @@ impl Shared {
                 "The plan is very long, so a part of it is left out.",
             ),
             (
-                is_log_cut,
+                excerpt.is_cut,
                 "The game's log has very much about this contract, so a part of it is left out.",
+            ),
+            (
+                excerpt.is_named,
+                "Some lines of the game's log had names of players in them, which are left out.",
             ),
         ];
         let left_out = left_out.into_iter().filter(|(is_so, _)| *is_so);
@@ -503,7 +525,11 @@ async fn make_draft(
         )
     };
     let shared = desk.feedback.0.clone();
-    let taker = shared.community.takes_reports().await;
+    let (state, taker) = match shared.community.takes_reports().await {
+        Offer::None => ("none", None),
+        Offer::Unknown(taker) => ("unknown", Some(taker)),
+        Offer::Takes(taker) => ("takes", Some(taker)),
+    };
     let turn = MAKING.acquire().await.ok();
     let player = taker.as_ref().filter(|_| request.with.from);
     let player = player.map(|taker| taker.player.clone());
@@ -516,18 +542,19 @@ async fn make_draft(
         .await
         .map_err(|_| failed())??;
     // A paired device has never been told which community it is.
-    let name = |taker: &Taker| match side {
-        Side::Computer => taker.name.clone(),
-        Side::Paired => "your community".into(),
-    };
+    let name = taker.as_ref().map(|taker| match side {
+        Side::Computer => &*taker.name,
+        Side::Paired => "your community",
+    });
     let answer = json!({
         "report": report,
-        "ways": {"community": taker.as_ref().map(name), "public": true},
+        "ways": {"community": name, "state": state, "public": true},
         "left_out": left_out,
     });
     desk.keep(Draft {
         report,
         account: taker.map(|taker| taker.account),
+        is_offered: state == "takes",
         sent: AsyncMutex::new(false),
     });
     Ok(Json(answer))
@@ -617,16 +644,14 @@ async fn send_draft(
     let community = desk.feedback.0.community.clone();
     let work = async move {
         let Some(account) = &draft.account else {
-            return Err(Refusal::new(
-                "not_offered",
-                "Your community doesn't take reports. Save this one as a file, or report it in public.",
-            ));
+            return Err(Refusal::not_offered());
         };
         // Someone who clicks twice waits for the first one, and sends it once.
         let mut sent = draft.sent.lock().await;
         if !*sent {
             let body = json!({"report": draft.report, "screenshot": request.screenshot});
-            community.send_report(account, &body).await?;
+            let is_offered = draft.is_offered;
+            community.send_report(account, is_offered, &body).await?;
             *sent = true;
         }
         Ok(())

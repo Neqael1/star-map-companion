@@ -2081,7 +2081,12 @@ async fn changes_by_others_are_fetched_at_a_pace() {
 async fn a_report_knows_whom_to_leave_out() {
     let app = App::new("hauls-private");
     let known = app.community.private_words();
-    assert!(known.members.is_empty() && known.names.is_empty() && known.secrets.is_empty());
+    assert!(
+        known.members.is_empty()
+            && known.names.is_empty()
+            && known.hosts.is_empty()
+            && known.codes.is_empty()
+    );
 
     let mut haul = haul("h1", &["p1"]);
     haul["title"] = json!("Jo's big one");
@@ -2098,8 +2103,8 @@ async fn a_report_knows_whom_to_leave_out() {
         let known = pilot.app.community.private_words();
         let has = |list: &[String], name: &str| list.iter().any(|it| it == name);
         has(&known.names, "Test Org")
-            && has(&known.secrets, host)
-            && has(&known.secrets, "K7M2QX")
+            && has(&known.hosts, host)
+            && has(&known.codes, "K7M2QX")
             && ["Mira", "Party Zoe", "Poster Jo"]
                 .iter()
                 .all(|it| has(&known.members, it))

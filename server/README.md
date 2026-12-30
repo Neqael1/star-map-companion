@@ -272,8 +272,8 @@ so not even owners can look it up later. Restarting or updating the server ends 
 parties. The apps connect again by themselves, most within seconds and all within a few minutes.
 
 - Somebody stays online for 30 seconds after the connection ends, so that a short
-  break doesn't show. If a PC loses its power or network, it can take several minutes
-  until the server notices.
+  break doesn't show. The app says every minute that it is still there, so a PC that
+  loses its power or network, or goes to sleep, is shown as offline after about three minutes at most.
 - Members can choose to **appear offline**. Only that choice is stored. They are then missing from the
   others' list, except that the members of one party always see each other.
 - Whoever is offline for 15 minutes is out of the party. If its leader leaves, the

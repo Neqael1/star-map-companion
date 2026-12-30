@@ -7,7 +7,7 @@
 //! what tells the others that the player is online.
 use std::{
     sync::{Mutex, MutexGuard, PoisonError},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use axum::{
@@ -17,7 +17,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
+use hyper::{Response, body::Incoming};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -40,12 +40,24 @@ pub const LONGEST_WAIT: Duration = Duration::from_secs(5 * 60);
 pub const SILENCE: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 60_000 });
 /// A connection that held for so long starts the waits from the beginning.
 pub const HEALTHY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 60_000 });
+/// The server closes a stream after 150 seconds without a word from us, because a
+/// reverse proxy can keep it open long after a PC has lost its power.
+pub const HERE_EVERY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 60_000 });
+/// How often to look whether the PC has been asleep.
+pub const LOOK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2_000 });
+/// This much more than that has passed if it has.
+const SLEPT: Duration = Duration::from_secs(10);
+/// After waking up, it can take a while until the network is there. Until then,
+/// the waits stay short.
+const WAKING: Duration = Duration::from_secs(60);
 /// How long the last news is worth showing without a connection. The server
 /// waits as long before it tells others that we are gone.
 pub const KEPT: Duration = Duration::from_secs(30);
 /// After each line, so that a server that never stops can't keep us busy.
 const PACE: Duration = Duration::from_millis(10);
 pub const LINE_LIMIT: usize = 256 * 1024;
+/// Where somebody joins a party.
+pub const JOIN: &str = "/v1/party/join";
 /// Far more than the server lets into a party.
 pub const PARTY_LIMIT: usize = 200;
 
@@ -114,6 +126,9 @@ pub struct Live {
     /// Told when the player would like to see something now.
     hurry: watch::Sender<()>,
     last: Mutex<Option<Last>>,
+    /// How long a test has let the PC sleep.
+    #[cfg(test)]
+    pub slept: Mutex<Duration>,
 }
 
 impl Default for Live {
@@ -122,6 +137,8 @@ impl Default for Live {
             wake: Notify::new(),
             hurry: watch::Sender::new(()),
             last: Mutex::default(),
+            #[cfg(test)]
+            slept: Mutex::default(),
         }
     }
 }
@@ -138,6 +155,28 @@ impl Live {
 
     pub fn last(&self) -> MutexGuard<'_, Option<Last>> {
         self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The time of day, which goes on while the PC sleeps. What waits doesn't
+    /// notice that on every system.
+    fn clock(&self) -> SystemTime {
+        let now = SystemTime::now();
+        #[cfg(test)]
+        let now = now + *self.slept.lock().unwrap();
+        now
+    }
+
+    /// Wait until the PC has been asleep. If only somebody has set its clock, a
+    /// new connection does no harm.
+    async fn woken(&self) {
+        loop {
+            let before = self.clock();
+            sleep(LOOK_EVERY).await;
+            let passed = self.clock().duration_since(before).unwrap_or_default();
+            if passed >= LOOK_EVERY + SLEPT {
+                return;
+            }
+        }
     }
 
     fn forget(&self) {
@@ -238,15 +277,27 @@ pub async fn follow(community: Community) {
 async fn stay_connected(community: &Community, key: &Key) {
     let live = &community.0.live;
     let mut failures = 0;
+    let mut woken: Option<Instant> = None;
     loop {
         let started = Instant::now();
-        let end = connect(community, key).await;
+        // After a sleep the server has long given up on the stream, which the
+        // stream itself might not show for a minute.
+        let end = tokio::select! {
+            end = connect(community, key) => end,
+            () = live.woken() => {
+                woken = Some(Instant::now());
+                End::Broken
+            }
+        };
         live.lose();
         failures = if started.elapsed() >= HEALTHY {
             1
         } else {
             failures + 1
         };
+        if woken.is_some_and(|at| at.elapsed() < WAKING) {
+            failures = failures.min(2);
+        }
         let mut hurried = live.hurry.subscribe();
         match end {
             End::SignedOut => return,
@@ -264,6 +315,10 @@ async fn stay_connected(community: &Community, key: &Key) {
                 tokio::select! {
                     () = sleep(wait) => {}
                     () = hurried => {}
+                    () = live.woken() => {
+                        woken = Some(Instant::now());
+                        failures = 0;
+                    }
                 }
             }
         }
@@ -278,7 +333,7 @@ async fn note(community: &Community, key: &Key, trouble: Trouble) {
     let _ = tokio::spawn(noting).await;
 }
 
-/// Open the stream and pass on what it says until it ends.
+/// Hold one connection until it ends.
 async fn connect(community: &Community, key: &Key) -> End {
     let patience = community.0.patience;
     let path = "/v1/live";
@@ -291,15 +346,9 @@ async fn connect(community: &Community, key: &Key) -> End {
     let status = response.status();
     if status != StatusCode::OK {
         let wait = asked_to_wait(response.headers());
-        let mut answer = Vec::new();
-        let reading = https::read_body(response, ANSWER_LIMIT, |piece| {
-            answer.extend_from_slice(piece);
-            Ok::<_, ()>(())
-        });
-        if !matches!(timeout(patience, reading).await, Ok(Ok(_))) {
+        let Some(answer) = read(response, patience).await else {
             return End::Broken;
-        }
-        let answer = serde_json::from_slice(&answer).unwrap_or(Value::Null);
+        };
         let Some(trouble) = refusal(status, &answer, wait).filter(|_| !status.is_server_error())
         else {
             return End::Broken;
@@ -318,10 +367,58 @@ async fn connect(community: &Community, key: &Key) -> End {
             _ => wait.map_or(End::Broken, End::Wait),
         };
     }
-    let mut lines = Lines {
+    let lines = Lines {
         body: response.into_body(),
         read: Vec::new(),
     };
+    tokio::select! {
+        () = pass_on(community, key, lines) => {}
+        () = stay_known(community, key) => {}
+    }
+    End::Broken
+}
+
+/// A whole answer, or null if it isn't JSON.
+async fn read(response: Response<Incoming>, patience: Duration) -> Option<Value> {
+    let mut answer = Vec::new();
+    let reading = https::read_body(response, ANSWER_LIMIT, |piece| {
+        answer.extend_from_slice(piece);
+        Ok::<_, ()>(())
+    });
+    timeout(patience, reading).await.ok()?.ok()?;
+    Some(serde_json::from_slice(&answer).unwrap_or(Value::Null))
+}
+
+/// Say now and then that we are still here, for as long as the stream is open.
+/// Whatever goes wrong with that is no trouble: the stream itself shows whether
+/// the server is there. Returns when the server has no stream of ours any more.
+async fn stay_known(community: &Community, key: &Key) {
+    loop {
+        sleep(HERE_EVERY).await;
+        let Some((status, answer)) = say_here(community, key).await else {
+            continue;
+        };
+        if status == StatusCode::OK && answer["open"] == false {
+            return;
+        }
+        // A server that doesn't know this doesn't expect it either.
+        if status == StatusCode::NOT_FOUND && answer["error"] == "not_found" {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn say_here(community: &Community, key: &Key) -> Option<(StatusCode, Value)> {
+    let patience = community.0.patience;
+    let path = "/v1/live/here";
+    let (url, request) = request(&key.address, Method::POST, path, Some(key), None)?;
+    let sending = timeout(patience, https::send(&url, request));
+    let response = sending.await.ok()?.ok()?;
+    Some((response.status(), read(response, patience).await?))
+}
+
+/// Pass on what the stream says until it ends.
+async fn pass_on(community: &Community, key: &Key, mut lines: Lines) {
     while let Ok(Some(line)) = timeout(SILENCE, lines.next()).await {
         let Ok(line) = serde_json::from_slice::<Value>(&line) else {
             break;
@@ -345,7 +442,6 @@ async fn connect(community: &Community, key: &Key) -> End {
         }
         sleep(PACE).await;
     }
-    End::Broken
 }
 
 impl Community {
@@ -462,7 +558,7 @@ async fn join_party(
         return Err(refused("That is too long for a party's code.".into()));
     }
     let body = Some(json!(request));
-    change_party(community, Method::POST, "/v1/party/join".into(), body).await
+    change_party(community, Method::POST, JOIN.into(), body).await
 }
 
 async fn remove_from_party(

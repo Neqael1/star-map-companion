@@ -1259,7 +1259,13 @@ impl Community {
     /// Ask something as the signed-in player.
     async fn act(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, String> {
         let key = self.key().await?;
-        let answer = self.ask(&key.address, method, path, Some(&key), body).await;
+        let mut answer = self.ask(&key.address, method, path, Some(&key), body).await;
+        // Too many wrong codes are no reason to leave the server alone otherwise.
+        if path == live::JOIN
+            && let Err(Trouble::Refused { wait, .. }) = &mut answer
+        {
+            *wait = None;
+        }
         self.note(&key, answer.as_ref().err()).await;
         answer.map_err(Trouble::into_message)
     }

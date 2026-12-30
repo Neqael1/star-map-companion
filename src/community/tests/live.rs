@@ -14,6 +14,8 @@ pub struct Script {
     /// The open streams.
     streams: Vec<mpsc::UnboundedSender<Bytes>>,
     opened: usize,
+    /// What it says to an app that is still there, instead of that all is well.
+    here: Option<(u16, Value)>,
 }
 
 struct Lines(mpsc::UnboundedReceiver<Bytes>);
@@ -58,6 +60,10 @@ impl Script {
                 self.streams.push(sender);
                 self.opened += 1;
                 Body::new(Lines(lines)).into_response()
+            }
+            "POST /v1/live/here" => {
+                let (status, answer) = self.here.clone().unwrap_or((200, json!({"open": true})));
+                json_answer(status, answer)
             }
             "PUT /v1/live/visible" | "DELETE /v1/party" => StatusCode::NO_CONTENT.into_response(),
             "POST /v1/party" | "POST /v1/party/join" => json_answer(200, party("a1")),
@@ -390,4 +396,141 @@ async fn parties_are_passed_on_and_shown_at_once() {
     let body = json!({"code": "x".repeat(NAME_LIMIT + 1)});
     app.refused("POST", "/api/community/party/join", body).await;
     assert_eq!(fake.script().sent.len(), before);
+}
+
+const HERE: &str = "POST /v1/live/here";
+
+#[tokio::test]
+async fn the_app_says_that_it_is_here_only_while_it_has_a_stream() {
+    let fake = Fake::live("").await;
+    let app = App::signed_in_live("live-here", &fake).await;
+    let stay = async || {
+        for _ in 0..20 {
+            fake.say("{\"type\":\"ping\"}\n");
+            sleep(HERE_EVERY / 5).await;
+        }
+    };
+    stay().await;
+    let said = fake.seen(HERE);
+    assert!((2..=5).contains(&said), "{said}");
+    assert_eq!(fake.opened(), 1);
+
+    // Not while there is none, nor after signing out.
+    fake.fault(Some(Fault::Status(503, "")));
+    fake.hang_up();
+    eventually("lost", async || fake.open_streams() == 0).await;
+    sleep(HERE_EVERY).await;
+    let said = fake.seen(HERE);
+    sleep(HERE_EVERY * 4).await;
+    assert_eq!(fake.seen(HERE), said);
+    fake.fault(None);
+    eventually("back", async || fake.open_streams() == 1).await;
+    let body = json!({"everywhere": false});
+    app.act("POST", "/api/community/sign-out", body).await;
+    let said = fake.seen(HERE);
+    sleep(HERE_EVERY * 4).await;
+    assert_eq!(fake.seen(HERE), said);
+}
+
+#[tokio::test]
+async fn nothing_that_goes_wrong_with_saying_here_matters() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-here-wrong", &fake).await;
+    app.sees(&["a1"]).await;
+    let refused = |code: &str| json!({"error": code, "message": "No."});
+    for (status, answer, asks_on) in [
+        (500, json!(null), true),
+        (429, refused("rate_limited"), true),
+        (401, refused("signed_out"), true),
+        (426, refused("update_required"), true),
+        (404, json!("404 page not found"), true),
+        (200, json!([]), true),
+        // A server that has streams but doesn't know this.
+        (404, refused("not_found"), false),
+    ] {
+        fake.script().live.here = Some((status, answer.clone()));
+        let before = fake.seen(HERE);
+        for _ in 0..25 {
+            fake.say("{\"type\":\"ping\"}\n");
+            sleep(HERE_EVERY / 5).await;
+        }
+        let said = fake.seen(HERE) - before;
+        assert_eq!(said > 1, asks_on, "{status} {answer}: {said}");
+        assert_eq!(fake.opened(), 1, "{status} {answer}");
+        let live = app.live().await;
+        assert_eq!(live["connected"], true, "{status} {answer}");
+        let status = app.status().await;
+        let expected = (&json!("signed_in"), &Value::Null);
+        assert_eq!((&status["state"], &status["message"]), expected);
+    }
+    // And the next check of the account isn't put off by any of it.
+    let asked = fake.seen("GET /v1/me");
+    later(&app).await;
+    refresh(&app).await;
+    assert_eq!(fake.seen("GET /v1/me"), asked + 1);
+}
+
+#[tokio::test]
+async fn a_stream_that_the_server_has_closed_is_opened_again() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-closed", &fake).await;
+    app.sees(&["a1"]).await;
+    // The proxy still holds it open, and says nothing of it.
+    fake.script().live.here = Some((200, json!({"open": false})));
+    let started = Instant::now();
+    eventually("again", async || fake.opened() == 2).await;
+    assert!(started.elapsed() < SILENCE);
+}
+
+#[tokio::test]
+async fn a_computer_that_wakes_up_connects_again_at_once() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-wake", &fake).await;
+    app.sees(&["a1"]).await;
+    let live = &app.community.0.live;
+    let sleep_for = |seconds| *live.slept.lock().unwrap() += Duration::from_secs(seconds);
+    let started = Instant::now();
+    sleep_for(3600);
+    eventually("again", async || fake.opened() == 2).await;
+    assert!(started.elapsed() < SILENCE / 2, "{:?}", started.elapsed());
+    // A moment is no sleep.
+    sleep_for(5);
+    for _ in 0..10 {
+        fake.say("{\"type\":\"ping\"}\n");
+        sleep(LOOK_EVERY).await;
+    }
+    assert_eq!(fake.opened(), 2);
+}
+
+#[tokio::test]
+async fn waking_up_also_ends_a_long_wait() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-wake-wait", &fake).await;
+    app.sees(&["a1"]).await;
+    fake.fault(Some(Fault::Status(503, "")));
+    fake.hang_up();
+    // By now the next wait can take five seconds.
+    let asked = || fake.seen("GET /v1/live");
+    eventually("many tries", async || asked() >= 8).await;
+    fake.fault(None);
+    *app.community.0.live.slept.lock().unwrap() += Duration::from_secs(3600);
+    let started = Instant::now();
+    eventually("back", async || app.live().await["connected"] == true).await;
+    assert!(started.elapsed() < Duration::from_millis(300));
+}
+
+#[tokio::test]
+async fn a_refused_party_code_slows_nothing_else() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-codes", &fake).await;
+    app.sees(&["a1"]).await;
+    fake.fault(Some(Fault::Busy(60)));
+    let body = json!({"code": "ABC234"});
+    app.refused("POST", "/api/community/party/join", body).await;
+    fake.fault(None);
+    let asked = fake.seen("GET /v1/me");
+    later(&app).await;
+    assert_eq!(refresh(&app).await["state"], "signed_in");
+    assert_eq!(fake.seen("GET /v1/me"), asked + 1);
+    assert_eq!(app.live().await["connected"], true);
 }

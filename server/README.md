@@ -126,6 +126,14 @@ the app out. Players still need an invite and a Discord sign-in. If its connecto
 (Newt) runs in Docker on the same machine, see the note on that
 [below](#which-proxy-to-trust).
 
+The app keeps one request to `/v1/live` open for as long as it runs, to show who is
+online. The proxy must pass on each line of the answer at once and not collect
+("buffer") them, and must not end the request while there is something every 25
+seconds. The examples above do both without further settings: nginx follows the
+`X-Accel-Buffering: no` that the server sends. If you changed `proxy_read_timeout`, keep it
+well above 25 seconds, and don't set `proxy_ignore_headers X-Accel-Buffering`. If the
+proxy gets it wrong, nobody is shown as online for long, and the rest keeps working.
+
 Only the proxy should reach port 30480. Don't forward it in your router, and keep
 the machine's own address in front of it in the `ports:` line: with only
 `30480:8080`, Docker opens the port on every network the machine is in.
@@ -252,6 +260,26 @@ deletes their account or is let back in after a removal, their name disappears f
 all entries. If somebody with a higher rank than the lowest deletes their account, the
 log says which rank they had.
 
+### Who is online, and parties
+
+While the app runs and is signed in, it stays connected to the server. In the app,
+members then see who else is online, and can form a party of up to 50 with a code of six
+characters. A browser never counts as online.
+
+The server knows who is connected, since when, and who is in which party. It holds this in
+memory only: it isn't in the database, the backups, the activity log or the server's log,
+so not even owners can look it up later. Restarting or updating the server ends all
+parties. The apps connect again by themselves, most within seconds and all within a few minutes.
+
+- Somebody stays online for 30 seconds after the connection ends, so that a short
+  break doesn't show. If a PC loses its power or network, it can take several minutes
+  until the server notices.
+- Members can choose to **appear offline**. Only that choice is stored. They are then missing from the
+  others' list, except that the members of one party always see each other.
+- Whoever is offline for 15 minutes is out of the party. If its leader leaves, the
+  member who has been in it longest and is online leads it. Removing somebody gives the
+  party a new code.
+
 ## 7. The page for browsers
 
 At the address of your server, members can sign in with Discord in any browser and do
@@ -350,6 +378,7 @@ After a restore:
 | Discord display name, as of the last sign-in | to show who is in the community | the account is deleted |
 | A random account ID, the rank and whether the player is an owner | to know what they may do | the account is deleted |
 | When the player joined | shown to all members | the account is deleted |
+| Whether the player chose to appear offline | to keep the choice | the account is deleted |
 | The day the player was last seen, without a time | shown to owners and to members who may remove others | the account is deleted |
 | Per signed-in browser: a hash of the secret in its cookie, that it is a browser, the day it was last used and when its session ends | to keep it signed in | signing out, or 7 days after signing in |
 | Per signed-in app: a hash of its key, what kind of device it is (such as "Windows PC") and the day it was last used | to keep it signed in | signing out, or 90 days without use |
@@ -358,7 +387,8 @@ After a restore:
 | Activity log: what was done and when, with the random account IDs of who did it and to whom | shown with names to owners and to members who may see the log | 90 days, or 20,000 newer entries. The ID of a player who deletes their account or is let back in is wiped at once |
 | For deleted accounts: the random account ID, whether the player was removed and whether they were let back in | to delete them again after a restore | you delete `removed-accounts.txt` |
 
-All members see each other's name, rank and when they joined, and who is an owner.
+All members see each other's name, rank and when they joined, and who is an owner. In the
+app they also see who is online, except for members who chose to appear offline.
 
 The page for browsers sets two cookies, both only for signing in: one for the way to
 Discord and back, which lasts 10 minutes, and one that keeps the browser signed in for
@@ -369,8 +399,8 @@ the same as the database, so what is deleted is gone from them after 14 more bac
 which is normally 14 days. Your own snapshots keep it for as long as you keep
 those.
 
-Not stored: email addresses, passwords, IP addresses, messages, or anything from
-the game. IP addresses are held in memory for the limits on requests, for an hour
+Not stored: who is online or was, parties, email addresses, passwords, IP addresses,
+messages, or anything from the game. IP addresses are held in memory for the limits on requests, for an hour
 or two at most. Access to the player's Discord account is
 given back right after reading the ID and name.
 

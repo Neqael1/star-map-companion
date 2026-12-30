@@ -101,6 +101,8 @@ Either way you sign in on Discord's own page, so the app and the server never se
 
 **Members** have a rank, which decides whether they may invite people, remove members, give ranks or read the activity log. Owners may do everything and set up the ranks. All of this works in the app and on the community's web page, at the server's address.
 
+**Online**, in the app, shows which members have the app running right now. Start a **party** there and give its code to those you play with, or join theirs. Whoever leads the party can remove members or make somebody else the leader. If you'd rather not be seen, switch on **Appear offline**: then only the members of your party see that you're online. This needs a community server that has it. The section is missing on older ones. The server doesn't store who is online or in a party.
+
 The server keeps your Discord ID and display name, your rank, the days you joined and were last seen, and what kind of device you use. Other members see your name, rank and when you joined. Owners, and members who may remove others, also see when you were last seen. An activity log keeps for 90 days who joined, was removed or changed something. The server gets nothing from the game. **Delete account** removes it all, also your name from the log. Copies can stay in the server's backups for about 14 days.
 
 The app keeps your sign-in in the system keyring. If the server is down, you stay signed in and the rest of the app works as usual. A browser stays signed in for 7 days.

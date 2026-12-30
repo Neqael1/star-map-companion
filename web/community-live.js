@@ -51,6 +51,7 @@ export function createCommunityLive({ root, opener, call, changed, settled }) {
   const badge = opener.querySelector(".badge");
   let news = null; // The last answer. Null when signed out, or when the community has nothing of the kind.
   let heard = null; // The last one that came over a working connection, to tell what is new.
+  let missed = ""; // What happened to the party while the open window showed something else.
   let account = null;
   let who = null;
   let open = false; // The window, whichever section it shows.
@@ -202,9 +203,10 @@ export function createCommunityLive({ root, opener, call, changed, settled }) {
     const was = Boolean(news);
     news = next;
     if (news?.connected) {
-      const said = heard && !quiet && shown ? partyNews(heard.party, news.party, account?.id) : "";
+      const said = heard && !quiet ? partyNews(heard.party, news.party, account?.id) : "";
       heard = news;
-      if (said) tell(said);
+      if (said && shown) tell(said);
+      else if (said && open) missed = said;
     } else if (!news) heard = null;
     const focused = root.contains(document.activeElement) ? document.activeElement : null;
     if (was !== Boolean(news)) changed();
@@ -280,18 +282,20 @@ export function createCommunityLive({ root, opener, call, changed, settled }) {
     schedule();
   }
 
-  /** `identity` tells one sign-in from another, and is null when signed out. */
+  /** `identity` tells one sign-in from another, and is null while there is none or the community is out of reach. */
   function show(next) {
     account = next.account;
-    if (next.identity !== who) {
+    if (next.identity && next.identity !== who) {
       who = next.identity;
       accounts = asking = heard = null;
       readAt = -Infinity;
       namesFailed = whole = false;
+      missed = "";
       tell("");
     }
     if (next.open !== open) {
       open = next.open;
+      missed = "";
       void poll();
     }
     if (next.shown !== shown) {
@@ -301,7 +305,8 @@ export function createCommunityLive({ root, opener, call, changed, settled }) {
       // Names and ranks may have changed since.
       readAt = -Infinity;
       if (shown) accounts = null;
-      tell("");
+      tell(shown ? missed : "");
+      missed = "";
     }
     draw();
     void readNames();

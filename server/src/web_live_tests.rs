@@ -853,3 +853,99 @@ async fn with_every_seat_taken_other_requests_get_through_and_stopping_is_quick(
     running.serving.await.unwrap();
     assert!(started.elapsed() < SECOND, "{:?}", started.elapsed());
 }
+
+#[tokio::test]
+async fn nothing_that_others_can_ask_for_tells_that_somebody_has_just_connected() {
+    let community = Community::new().await;
+    let people = community.people(4).await;
+    let [ada, bo, cy, _] = &people[..] else {
+        panic!()
+    };
+    community.appear(bo, false).await;
+    let today = || community.app.now() - community.app.now() % DAY;
+    let joined = today();
+    // All that an owner can read, who may read the most.
+    let read = async || {
+        let mut all = Vec::new();
+        for path in ["accounts", "ranks", "log", "invites", "blocked", "status"] {
+            let path = format!("/v1/{path}");
+            all.push(community.api("GET", &path, &ada.token, None).await.text);
+        }
+        all
+    };
+    let days = async || {
+        let answer = community.api("GET", "/v1/accounts", &ada.token, None).await;
+        let accounts = answer.json()["accounts"].as_array().unwrap().clone();
+        let day_of = |person: &Person| {
+            let mut accounts = accounts.iter();
+            let account = accounts.find(|account| account["id"] == *person.id);
+            account.unwrap()["last_seen_at"].as_u64().unwrap()
+        };
+        [day_of(bo), day_of(cy)]
+    };
+    assert_eq!(days().await, [joined; 2]);
+
+    let mut expected = joined;
+    for away in [5, 1, 3] {
+        community.skip(away * DAY);
+        let before = read().await;
+        assert_eq!(days().await, [expected; 2]);
+        for person in [bo, cy] {
+            // Whatever else they do on that day doesn't show either.
+            let stream = community.connect(person).await;
+            community.api("GET", "/v1/me", &person.token, None).await;
+            drop(stream);
+        }
+        tokio::time::resume();
+        community.sign_in(user(1), None).await;
+        tokio::time::pause();
+        assert_eq!(read().await, before);
+        // It does once that day is over, for both alike.
+        expected = today();
+    }
+    community.skip(DAY);
+    assert_eq!(days().await, [expected; 2]);
+}
+
+#[tokio::test]
+async fn switching_back_and_forth_ends_and_leaves_nobody_seen_who_would_not_be() {
+    let community = Community::new().await;
+    let people = community.people(2).await;
+    let [ada, bo] = &people[..] else { panic!() };
+    let mut watcher = community.watch(ada).await;
+    let _bo = community.connect(bo).await;
+    while watcher.online().await.len() != 2 {}
+    let switch = async |visible: bool| {
+        let body = Some(json!({ "visible": visible }));
+        let answer = community.api("PUT", "/v1/live/visible", &bo.token, body);
+        answer.await
+    };
+    let told = community.app.store().live().changes();
+    for _ in 0..10 {
+        assert_eq!(switch(true).await.status, StatusCode::NO_CONTENT);
+    }
+    assert!(!told.has_changed().unwrap(), "nothing was changed");
+
+    let mut shown = 0;
+    let refused = loop {
+        // Appearing offline always works.
+        assert_eq!(switch(false).await.status, StatusCode::NO_CONTENT);
+        let answer = switch(true).await;
+        if answer.status != StatusCode::NO_CONTENT {
+            break answer;
+        }
+        shown += 1;
+        assert!(shown < 100, "there is no limit");
+    };
+    assert_eq!(shown, 5);
+    refused.is_error(403, "not_allowed");
+    assert!(
+        refused.text.contains("still appear offline"),
+        "{}",
+        refused.text
+    );
+    while watcher.online().await.len() != 1 {}
+    watcher.is_quiet(SECOND).await;
+    sleep(SECOND * 60).await;
+    assert_eq!(switch(true).await.status, StatusCode::NO_CONTENT);
+}

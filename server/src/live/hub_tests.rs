@@ -429,10 +429,10 @@ fn guessing_codes_is_hopeless() {
     while clock.join(&app(2), "000000") != Err(Problem::RateLimited(60)) {}
     assert_eq!(clock.join(&app(2), &code), Err(Problem::RateLimited(60)));
     clock.join(&app(3), &code).unwrap();
-    clock.wait(GUESS_EVERY);
+    clock.wait(60 * SECOND);
     clock.join(&app(2), &code).unwrap();
-    clock.wait(GUESS_EVERY * 11);
-    assert!(clock.hub.guesses.is_empty());
+    clock.wait(11 * 60 * SECOND);
+    assert!(clock.hub.guesses.left.is_empty());
 }
 
 #[test]
@@ -572,4 +572,44 @@ fn whoever_does_not_come_back_after_a_new_password_leaves_the_party() {
         (clock.crew(&ada), clock.online(&ada)),
         ("1*".into(), "1".into())
     );
+}
+
+#[test]
+fn an_account_that_is_gone_leaves_at_once_even_after_a_new_password() {
+    let mut clock = Clock::new();
+    let (ada, bo) = (app(1), app(2));
+    let _ada = clock.open(&ada);
+    let _bo = clock.open(&bo);
+    let mut tab = clock.open(&browser(2, 3));
+    let code = clock.make(&bo);
+    clock.join(&ada, &code).unwrap();
+    clock.new_password("a2", &[2]);
+    // It has no session any more whose end could tell.
+    assert_eq!(clock.hub.accounts(), ["a1", "a2"]);
+    clock.change(|hub, now| hub.forget(&["a2".into(), "a9".into()], now));
+    assert_eq!(clock.crew(&ada), "1*");
+    assert_eq!(clock.online(&ada), "1");
+    assert!(is_over(&mut tab));
+    assert!(clock.hub.view("a2").is_none());
+}
+
+#[test]
+fn appearing_online_again_and_again_comes_to_an_end() {
+    let mut clock = Clock::new();
+    let show = |clock: &mut Clock, id: &str| clock.change(|hub, now| hub.show_again(id, now));
+    let mut shown = 0;
+    let started = clock.now;
+    while clock.now < started + 3600 * SECOND {
+        match show(&mut clock, "a1") {
+            Ok(()) => shown += 1,
+            Err(refused) => {
+                assert_eq!(refused.describe().1, "not_allowed");
+                clock.wait(SECOND);
+            }
+        }
+    }
+    assert!((60..=66).contains(&shown), "{shown}");
+    show(&mut clock, "a2").unwrap();
+    clock.wait(6 * 60 * SECOND);
+    assert!(clock.hub.shows.left.is_empty());
 }

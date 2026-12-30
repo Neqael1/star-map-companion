@@ -102,7 +102,7 @@ fn a_community_of_version_2_or_3_goes_on_with_everything_it_had() {
         let mut before = Vec::new();
         {
             // What the server of that version would do with it.
-            let mut database = Database::open_with(&folder.0, NOW, &MIGRATIONS[..old]).unwrap();
+            let database = Database::open_with(&folder.0, NOW, &MIGRATIONS[..old]).unwrap();
             let connection = &database.connection;
             let session = "INSERT INTO sessions (token_hash, account, device, last_used_at)
                            VALUES (?1, 'a1', 'PC', ?2)";
@@ -117,8 +117,11 @@ fn a_community_of_version_2_or_3_goes_on_with_everything_it_had() {
                          INSERT INTO passwords VALUES ('a4', 'cy-3', 'the hash of Cy');"
                     ))
                     .unwrap();
-                let link = database.make_reset("a0", "a4", NOW).unwrap();
-                before.push(link.code);
+                let link = "INSERT INTO password_resets VALUES (?1, 'a4', 'a0', ?2)";
+                connection
+                    .execute(link, params![secrets::hash(LINK), NOW + DAY])
+                    .unwrap();
+                before.push(LINK);
             }
         }
         let rows = |connection: &Connection, table: &str, columns: usize| {

@@ -826,7 +826,8 @@ async fn sessions_end_after_ninety_unused_days() {
         // Using it, for whatever, starts the ninety days again.
         community.skip(90 * DAY);
         let now = community.app.now();
-        assert_eq!(last_seen(&owner).await, now - now % DAY);
+        // Today isn't told before it is over, so this is the time before.
+        assert_eq!(last_seen(&owner).await, now - now % DAY - 90 * DAY);
     }
     community.skip(91 * DAY);
     let me = community.api("GET", "/v1/me", &owner, None).await;

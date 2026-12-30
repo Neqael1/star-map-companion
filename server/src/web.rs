@@ -908,9 +908,10 @@ async fn delete_invite(
 }
 
 async fn accounts(State(app): State<Arc<App>>, caller: Caller) -> Result<Json<Value>, Problem> {
+    let now = app.now();
     let mut accounts = app
-        .signed_in(caller, |database, account, _| {
-            database.accounts(&account.id)
+        .signed_in(caller, move |database, account, _| {
+            database.accounts(&account.id, now)
         })
         .await?;
     if !app.config.private {

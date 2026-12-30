@@ -257,3 +257,67 @@ async fn backups_know_nothing_of_parties_streams_or_links() {
     );
     sleep(SECOND).await;
 }
+
+/// Ways for Bo to get a new password, and to be gone after that.
+#[tokio::test]
+async fn who_is_gone_after_a_new_password_leaves_no_ghost_behind() {
+    for (reset, removed) in [(true, true), (false, true), (false, false)] {
+        let mut scene = scene().await;
+        let community = &scene.community;
+        let (ada, bo) = (&scene.people[0], &scene.people[1]);
+        // As the leader, whom nobody else could remove from the party.
+        let body = json!({ "id": bo.id });
+        let lead = community.party(ada, "PUT", "/leader", body).await;
+        assert_eq!(lead.json()["leader"], *bo.id);
+        tokio::time::resume();
+        if reset {
+            let code = community.reset_code(&ada.token, &bo.id).await;
+            let answer = community.use_reset(&code, OTHER).await;
+            assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+        } else {
+            let body = json!({ "current": SECRET, "new": OTHER });
+            let answer = community.post(PAGES[3], &scene.browsers[1], body).await;
+            assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text);
+        }
+        tokio::time::pause();
+        scene.app.ends_within(SECOND).await;
+        let answer = if removed {
+            let path = format!("/v1/accounts/{}", bo.id);
+            community.api("DELETE", &path, &ada.token, None).await
+        } else {
+            let cookie = format!("{WEB}={}", scene.browsers[1]);
+            let headers = [&OWN[..], &[("cookie", &cookie)]].concat();
+            community.send("DELETE", "/v1/me", &headers, None).await
+        };
+        assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text);
+        let started = Clock::now();
+        let mut state = scene.watcher.state().await;
+        while state["online"].as_array().unwrap().len() != 1 {
+            state = scene.watcher.state().await;
+        }
+        assert!(started.elapsed() < SECOND, "{:?}", started.elapsed());
+        assert_eq!(state["party"]["leader"], *ada.id);
+        assert_eq!(state["party"]["members"].as_array().unwrap().len(), 1);
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn a_party_whose_only_member_is_gone_after_a_new_password_is_over() {
+    let (community, people, _) = three().await;
+    let [ada, bo, _] = &people[..] else { panic!() };
+    let app = community.connect(bo).await;
+    let party = community.new_party(bo).await;
+    let code = community.reset_code(&ada.token, &bo.id).await;
+    tokio::time::resume();
+    let answer = community.use_reset(&code, OTHER).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    tokio::time::pause();
+    // No session is left that the live connection knows of.
+    let path = format!("/v1/accounts/{}", bo.id);
+    let answer = community.api("DELETE", &path, &ada.token, None).await;
+    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text);
+    let joined = community.join(ada, &party).await;
+    joined.is_error(400, "bad_request");
+    drop(app);
+}

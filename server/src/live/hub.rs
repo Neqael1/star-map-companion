@@ -31,8 +31,10 @@ pub const PARTY_SIZE: usize = 50;
 const CODE_LENGTH: usize = 6;
 /// Wrong codes an account may try at once, and how fast that comes back. There
 /// are a billion codes, so this is no way to find a party.
-const GUESSES: f64 = 10.0;
-const GUESS_EVERY: Duration = Duration::from_secs(60);
+type Guesses = Allowance<10, 60>;
+/// How often a member may stop appearing offline. Everybody who is online is
+/// told of it, so this must not go on and on.
+type Shows = Allowance<5, 60>;
 
 type Id = Arc<str>;
 
@@ -68,6 +70,43 @@ struct Device {
     streams: Vec<Stream>,
     /// After its last stream closed.
     online_until: Option<Instant>,
+}
+
+/// What each account may do `MOST` times at once. One time comes back every
+/// `SECONDS`.
+#[derive(Default)]
+struct Allowance<const MOST: u32, const SECONDS: u64> {
+    /// What is left, as of when. Only of those who don't have all of it.
+    left: HashMap<Id, (f64, Instant)>,
+}
+
+impl<const MOST: u32, const SECONDS: u64> Allowance<MOST, SECONDS> {
+    fn left(&self, account: &str, now: Instant) -> f64 {
+        let most = f64::from(MOST);
+        self.left.get(account).map_or(most, |(left, at)| {
+            let passed = now.saturating_duration_since(*at).as_secs_f64();
+            (left + passed / SECONDS as f64).min(most)
+        })
+    }
+
+    /// How many seconds to wait, if there is nothing left.
+    fn wait(&self, account: &str, now: Instant) -> Option<u64> {
+        let missing = 1.0 - self.left(account, now);
+        (missing > 0.0).then(|| (missing * SECONDS as f64).ceil().max(1.0) as u64)
+    }
+
+    fn take(&mut self, account: &str, now: Instant) {
+        let left = self.left(account, now) - 1.0;
+        self.left.insert(account.into(), (left, now));
+    }
+
+    fn settle(&mut self, now: Instant) {
+        let full = |id: &Id| self.left(id, now) >= f64::from(MOST);
+        let full: Vec<_> = self.left.keys().filter(|id| full(id)).cloned().collect();
+        for id in full {
+            self.left.remove(&id);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -169,16 +208,11 @@ pub struct Hub {
     /// Only those who are online, watch or belong to a party.
     members: BTreeMap<Id, Member>,
     parties: HashMap<u64, Party>,
-    /// How many wrong codes an account may still try, as of when.
-    guesses: HashMap<Id, (f64, Instant)>,
+    guesses: Guesses,
+    shows: Shows,
     /// Numbers streams and parties.
     count: u64,
     closed: bool,
-}
-
-fn guesses_left((left, at): (f64, Instant), now: Instant) -> f64 {
-    let back = now.saturating_duration_since(at).as_secs_f64() / GUESS_EVERY.as_secs_f64();
-    (left + back).min(GUESSES)
 }
 
 impl Hub {
@@ -210,8 +244,8 @@ impl Hub {
                 || member.offline_since.is_none()
                 || member.devices.iter().any(watches)
         });
-        self.guesses
-            .retain(|_, guesses| guesses_left(*guesses, now) < GUESSES);
+        self.guesses.settle(now);
+        self.shows.settle(now);
     }
 
     /// When time alone will change something. Only right after `settle`.
@@ -337,6 +371,34 @@ impl Hub {
         }
     }
 
+    /// The accounts of all members known here.
+    pub fn accounts(&self) -> Vec<String> {
+        self.members.keys().map(|id| id.to_string()).collect()
+    }
+
+    /// Forget these accounts, which are gone, also where they were only expected
+    /// back after a new password.
+    pub fn forget(&mut self, accounts: &[String], now: Instant) {
+        for account in accounts {
+            self.leave(account, now);
+            self.members.remove(&**account);
+        }
+    }
+
+    /// Whether this account may stop appearing offline once more. Appearing
+    /// offline needs no leave: it is never refused, and comes no more often.
+    pub fn show_again(&mut self, account: &str, now: Instant) -> Result<(), Problem> {
+        if self.shows.wait(account, now).is_some() {
+            // The app would only say of a limit that it was reached.
+            return Err(Problem::NotAllowed(
+                "You switched this too often, so you still appear offline. Wait a minute and try \
+                 again.",
+            ));
+        }
+        self.shows.take(account, now);
+        Ok(())
+    }
+
     pub fn set_visible(&mut self, account: &str, visible: bool) {
         if let Some(member) = self.members.get_mut(account) {
             member.visible = visible;
@@ -444,19 +506,16 @@ impl Hub {
         code: &str,
         now: Instant,
     ) -> Result<(), Problem> {
-        let guesses = self.guesses.get(&who.account).copied();
-        let left = guesses_left(guesses.unwrap_or((GUESSES, now)), now);
         // Before looking, or right codes would still be told from wrong ones.
-        if left < 1.0 {
-            let wait = (1.0 - left) * GUESS_EVERY.as_secs_f64();
-            return Err(Problem::RateLimited(wait.ceil().max(1.0) as u64));
+        if let Some(wait) = self.guesses.wait(&who.account, now) {
+            return Err(Problem::RateLimited(wait));
         }
         let code = read_code(code.trim(), CODE_LENGTH);
         let mut parties = self.parties.iter();
         let Some((&number, party)) =
             code.and_then(|code| parties.find(|(_, party)| party.code == code))
         else {
-            self.guesses.insert(who.account.clone(), (left - 1.0, now));
+            self.guesses.take(&who.account, now);
             return Err(Problem::BadRequest(
                 "No party has this code. Check it, or ask for a new one.",
             ));

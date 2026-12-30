@@ -71,7 +71,19 @@ test("only a secure page, or one on this computer, is opened to sign in", () => 
 test("invites and members are summed up in words", () => {
   assert.match(inviteSummary({ uses_left: 1, expires_at: 1e12 }), /^1 use left · expires /);
   assert.match(inviteSummary({ uses_left: 3, expires_at: 1e12 }), /^3 uses left/);
-  assert.match(memberSummary({ role: "owner", joined_at: 1e12, last_seen_at: 1e12 }, true), /^You · Owner · joined .* · last seen /);
+});
+
+test("the day a member was last there doesn't read as if they weren't there now", () => {
+  const today = Date.UTC(2026, 11, 28);
+  const member = (last_seen_at) => memberSummary({ role: "owner", joined_at: 1e12, last_seen_at }, true, today + 5e6);
+  // In every time zone the day that the server means.
+  const day = new Date(2026, 11, 27).toLocaleDateString(undefined, { dateStyle: "medium" });
+  assert.ok(member(today - 864e5).endsWith(" · last seen before today: " + day), member(today - 864e5));
+  assert.match(member(today - 864e5), /^You · Owner · joined /);
+  // Older servers name today, and every server does for whoever has just joined.
+  assert.ok(member(today).endsWith(" · seen today"));
+  const page = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+  assert.match(page, /id="community-appear-offline-note">[^<]* can still see on which day you were last there/);
 });
 
 test("a removed player is listed with the day, and the owner is told what letting them back takes", () => {

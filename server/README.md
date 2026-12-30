@@ -235,7 +235,7 @@ ranks, rename and order them, and choose what each allows:
 | Permission | What it allows |
 | --- | --- |
 | Invite people | Make invite links, and see and delete one's own. Owners see all of them. |
-| Remove members | Remove members with a lower rank, at most 20 a day. See removed players, and let those back in whom no owner removed. See on which day members were last there. |
+| Remove members | Remove members with a lower rank, at most 20 a day. See removed players, and let those back in whom no owner removed. See on which day members were last there, once that day is over. |
 | Give ranks | Give members with a lower rank another one, as long as that is also below one's own and allows nothing one's own doesn't. |
 | Read activity | See what was done, by whom and to whom. |
 
@@ -279,7 +279,11 @@ parties. The apps connect again by themselves, most within seconds and all withi
   break doesn't show. The app says every minute that it is still there, so a PC that
   loses its power or network, or goes to sleep, is shown as offline after about three minutes at most.
 - Members can choose to **appear offline**. Only that choice is stored. They are then missing from the
-  others' list, except that the members of one party always see each other.
+  others' list, except that the members of one party always see each other. Owners, and
+  members who may remove others, can still see on which day somebody was last there. For
+  everyone alike, a day is only shown once it is over (at midnight UTC), so it doesn't tell who is there now.
+- Nobody can stop appearing offline more than five times in a row, and then once a
+  minute, because everyone who is online is told each time. Appearing offline always works.
 - Whoever is offline for 15 minutes is out of the party. If its leader leaves, the
   member who has been in it longest and is online leads it. Removing somebody gives the
   party a new code.
@@ -423,6 +427,10 @@ After a restore:
   no longer blocked. They still need an invite, so be careful with new links, and
   remove them again if they turn up. Only an owner can let blocked players back in then,
   also those an officer removed.
+- **Whoever appears offline still does**, and whoever chose to be seen again is seen: the
+  choice is taken over from the database that is replaced. If that one can't be read, or
+  you restore with a version before 0.4.0, the choices made after the backup are lost.
+  Then tell your members, because those who chose to appear offline since are shown as online again.
 - Players who joined after the backup need a new invite.
 - **Ranks and owners are as they were when the backup was made.** Somebody whose rank
   you lowered, or who stepped down as an owner, has the old one again. Look through
@@ -447,7 +455,7 @@ After a restore:
 | A random account ID, the rank and whether the player is an owner | to know what they may do | the account is deleted |
 | When the player joined | shown to all members | the account is deleted |
 | Whether the player chose to appear offline | to keep the choice | the account is deleted |
-| The day the player was last seen, without a time | shown to owners and to members who may remove others | the account is deleted |
+| The last two days on which the player was there, without a time | the latest one that is over is shown to owners and to members who may remove others | the account is deleted |
 | Per signed-in browser: a hash of the secret in its cookie, that it is a browser, the day it was last used and when its session ends | to keep it signed in | signing out, or 7 days after signing in |
 | Per signed-in app: a hash of its key, what kind of device it is (such as "Windows PC") and the day it was last used | to keep it signed in | signing out, or 90 days without use |
 | Invites: the code, how many uses are left, when it ends and who made it | shown to owners and to who made it | it is used up, deleted or has ended, or whoever made it is gone or may no longer invite people |

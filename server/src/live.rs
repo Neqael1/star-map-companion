@@ -128,10 +128,16 @@ impl Live {
     /// stream can open meanwhile with a session that is just ending.
     pub fn follow_changes(&self, database: &mut Database) {
         let new_password = database.take_new_password();
-        let (sessions, has_parties) = {
+        let (accounts, sessions, has_parties) = {
             let hub = self.hub();
-            (hub.sessions(), hub.has_parties())
+            (hub.accounts(), hub.sessions(), hub.has_parties())
         };
+        // First, and by the account: after a new password there is no session
+        // whose end would tell.
+        let gone = database.without_account(accounts).unwrap_or_default();
+        if !gone.is_empty() {
+            self.change(|hub, now| hub.forget(&gone, now));
+        }
         if sessions.is_empty() {
             return;
         }
@@ -336,6 +342,13 @@ async fn set_visible(
     let Visible { visible } = body(request).await?;
     let live = app.store().live().clone();
     app.signed_in(caller, move |database, account, _| {
+        // Then there is nobody to tell, however often this is asked.
+        if database.is_visible(&account.id)? == visible {
+            return Ok(());
+        }
+        if visible {
+            live.hub().show_again(&account.id, Instant::now())?;
+        }
         database.set_visible(&account.id, visible)?;
         live.change(|hub, _| hub.set_visible(&account.id, visible));
         Ok(())

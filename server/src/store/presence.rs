@@ -13,7 +13,7 @@ impl Database {
     }
 
     pub fn set_visible(&mut self, id: &str, visible: bool) -> Result<(), Problem> {
-        let query = "UPDATE accounts SET visible = ?2 WHERE id = ?1 AND visible <> ?2";
+        let query = "UPDATE accounts SET visible = ?2 WHERE id = ?1";
         self.connection
             .execute(query, rusqlite::params![id, visible])?;
         Ok(())
@@ -27,6 +27,20 @@ impl Database {
     /// Whose sessions have just ended for a new password. Told only once.
     pub fn take_new_password(&mut self) -> Option<String> {
         self.new_password.take()
+    }
+
+    /// Those of `accounts` that have been deleted.
+    pub fn without_account(&self, mut accounts: Vec<String>) -> Result<Vec<String>, Problem> {
+        let mut query = self
+            .connection
+            .prepare("SELECT 1 FROM accounts WHERE id = ?1")?;
+        let mut gone = Vec::new();
+        for account in accounts.drain(..) {
+            if !query.exists([&account])? {
+                gone.push(account);
+            }
+        }
+        Ok(gone)
     }
 
     /// Those of `sessions` that have been ended.

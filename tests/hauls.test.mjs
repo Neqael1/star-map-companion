@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { earningId, recordCompleted } from "../web/earnings.js";
 import {
-  answerWhole, coveredContracts, coversTracked, divideDraft, draftProblem, dropPart, enterLoad, followLog, followNews, hasCargoAboard, haulNews, haulRequest, haulsToClose,
+  answerWhole, coveredContracts, coversTracked, divideDraft, draftProblem, dropPart, enterLoad, fitProblem, followLog, followNews, hasCargoAboard, haulNews, haulRequest, haulsToClose,
   isAsSent, isPaidByGame, joinDraft, loadAmount, missingParts, partFits, partNote, partOf, partProgress, postKey, postReason, putParts, restoreWhole, sameContractHauls,
   stopsFromPart, strayCargo, suggestParts, takePart, tidyHauls, unpaidHaul, wholeQuestion, wrongTotals,
 } from "../web/hauls.js";
@@ -604,6 +604,10 @@ test("whether a part fits the ship is told where it can be", () => {
   assert.equal(partFits(ship, part(ship.capacity + 1)), false);
   assert.equal(partFits(ship, part(null)), null);
   assert.equal(partFits(shipById("avenger-titan"), part(32, [{ size: 32, count: 1 }])), false, "too big a box");
+  assert.equal(fitProblem(ship, part(ship.capacity)), null);
+  assert.equal(fitProblem(ship, part(null)), null);
+  assert.deepEqual(fitProblem(ship, part(ship.capacity + 1)), { text: "It doesn't fit your " + ship.name + " in one trip.", trips: true });
+  assert.deepEqual(fitProblem(ship, part(16, [{ size: 16, count: 1 }])), { text: "Your " + ship.name + " can't take its 16 SCU boxes.", trips: false });
 });
 
 test("the state of a part follows its stops", () => {

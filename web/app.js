@@ -17,7 +17,7 @@ import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
 import { createPlanSync } from "/plan-sync.js";
 import { bindCommunity } from "/community.js";
 import {
-  answerWhole, coveredContracts, coversTracked, dropPart, followLog, isPaidByGame, partFits, partNote, partOf, postKey, postReason, tidyHauls, unpaidHaul, wholeQuestion,
+  answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, isPaidByGame, partNote, partOf, postKey, postReason, tidyHauls, unpaidHaul, wholeQuestion,
 } from "/hauls.js";
 
 const $ = (id) => document.getElementById(id);
@@ -1247,6 +1247,8 @@ function giveBackChoice(mission, kind) {
   const close = () => {
     givingBack = null;
     renderMissions();
+    // Back to where the question came from, if the mission is still there.
+    [...document.querySelectorAll('[data-control="trash"]')].find((node) => node.closest(".mission")?.dataset.key === mission.id)?.focus();
   };
   const trips = tripsOfPart(mission);
   const all = trips.length > 1 ? " All " + trips.length + " trips of this part leave your plan together." : "";
@@ -1353,8 +1355,10 @@ function renderMissions() {
     }
     const edit = button(mission.log?.needsReview ? "Review stops" : "Edit stops", () => editMission(mission));
     edit.dataset.control = "edit";
+    const trash = iconButton("trash", "Remove " + mission.title, () => removeMission(mission));
+    trash.dataset.control = "trash";
     actions.append(edit,
-      iconButton("trash", "Remove " + mission.title, () => removeMission(mission)));
+      trash);
     row.append(target, detail, actions);
     return row;
   });
@@ -2350,8 +2354,7 @@ function bind() {
       },
       definition: definitionOf,
       placeName: name,
-      ship: () => ships.get(state.ship)?.name ?? "",
-      fits: (part) => ships.has(state.ship) ? partFits(ships.get(state.ship), part) : null,
+      misfit: (part) => ships.has(state.ship) ? fitProblem(ships.get(state.ship), part) : null,
       announce: toast,
     },
   });

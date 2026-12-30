@@ -335,6 +335,7 @@ dialog::backdrop { background: #080b0ecc; }
 .community-haul-parts, .post-parts { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
 .community-haul-part, .post-part { display: grid; gap: 10px; min-width: 0; padding: 12px 14px; border-radius: 8px; background: var(--raised); overflow-wrap: anywhere; h3, h4 { margin: 0; font-size: 1rem; } .button:not(.primary) { background: var(--hover); } .community-confirm { padding: 12px 0 0; border-top: 1px solid var(--line); border-radius: 0; } .legs { margin-top: 0; } }
 .community-haul-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; > div:first-child { flex: 1 1 160px; } .community-confirm { flex: 1 1 100%; } }
+.post-part .check { min-height: var(--control); }
 .post-loads { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .post-fields { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; .field { flex: 0 1 150px; min-width: 0; } input { width: 100%; } }
 .post-part { fieldset { min-width: 0; legend { font-weight: 500; } } select { width: 100%; min-width: 0; } }
@@ -423,7 +424,7 @@ dialog::backdrop { background: #080b0ecc; }
   #cargo-scene-left, #cargo-scene-right, #cargo-scene-zoom-out, #cargo-scene-zoom-in { display: none; }
   .page { padding: 20px 16px 32px; }
   .mission { grid-template-columns: 18px minmax(0, 1fr); }
-  .mission-actions { grid-column: 2; margin-left: -4px; }
+  .mission-actions { grid-column: 2; margin-left: -4px; flex-wrap: wrap; }
   dialog { width: 100%; max-width: none; max-height: 92dvh; margin-bottom: 0; border-width: 1px 0 0; border-radius: 14px 14px 0 0; }
   .dialog-head { padding: 18px 12px 10px 16px; } .community-tabs { max-width: calc(100% - 4px); } .dialog-body, .dialog-content { padding-inline: 16px; } .dialog-foot { padding: 12px 16px; .button { flex: 1; } p { flex-basis: 100%; } }
   .cargo-diagram-body { grid-template-columns: minmax(0, 1fr); gap: 20px; padding-inline: 16px; }
@@ -438,6 +439,7 @@ dialog::backdrop { background: #080b0ecc; }
   .mission-check { margin: -12px -13px; padding: 12px 11px 12px 13px; }
   .mission-detail h3 label { display: block; min-height: 32px; }
   .segmented button, .chips button, .task-controls .button, .legs .button { min-height: 40px; }
+  .segmented.community-tabs button { min-height: var(--control); }
   .location-option { padding-block: 12px; }
 }
 @media (prefers-reduced-motion: no-preference) {

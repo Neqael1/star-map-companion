@@ -80,7 +80,7 @@ The **Cargo** view shows the selected ship as a translucent 3D hologram around t
 
 ## Split missions into runs
 
-When the cargo on a route doesn't fit the ship, the flight plan offers **Split into runs**. It is also in the menu beside **Add mission**. A run is one load of the ship: collect everything, deliver it, and start the next run. The preview shows what goes in each run before anything changes. A contract that is too big for one load is divided into trips of whole boxes, and **Join trips** puts it back together. The game only reports progress for the whole contract, so mark the stops of each trip complete yourself; when the contract ends in game, all its trips close.
+When the cargo on a route doesn't fit the ship, the flight plan offers **Split into runs**. It is also in the menu beside **Add mission**. A run is one load of the ship: collect everything, deliver it, and start the next run. The preview shows what goes in each run before anything changes. A contract that is too big for one load is divided into trips of whole boxes, and **Join trips** puts it back together. If you can't fly it all yourself, you can also [share it with your community](#hauls). The game only reports progress for the whole contract, so mark the stops of each trip complete yourself; when the contract ends in game, all its trips close.
 
 The flight plan shows one run at a time and moves on when it is finished. **Fly everything in one run** in the same menu plans all missions as a single route again.
 
@@ -104,7 +104,7 @@ Whoever runs the community decides how you can sign in:
 
 Older servers only offer Discord.
 
-**Members** have a rank, which decides whether they may invite people, remove members, give ranks or read the activity log. Owners may do everything and set up the ranks. All of this works in the app and on the community's web page, at the server's address.
+**Members** have a rank, which decides whether they may invite people, remove members, give ranks, manage hauls or read the activity log. Owners may do everything and set up the ranks. All of this works in the app and on the community's web page, at the server's address.
 
 **Online**, in the app, shows which members have the app running right now. Start a **party** there and give its code to those you play with, or join theirs. Whoever leads the party can remove members or make somebody else the leader. If you'd rather not be seen, switch on **Appear offline**: then only the members of your party see that you're online. This needs a community server that has it. The section is missing on older ones. The server doesn't store who is online or in a party.
 
@@ -112,7 +112,23 @@ In a party, you can switch on **Share my ship and location with my party**. Its 
 
 The leader can divide the party into up to 10 **squads**, choose who leads each and move members between them. Everybody else can choose their own squad. Sharing and squads need a community server with version 0.5.0 or newer.
 
-The server keeps your Discord ID and display name, or your username and a hash of your password. It also keeps your rank, the days you joined and were last seen, and what kind of device you use. Other members see your name, rank and when you joined. Owners, and members who may remove others, also see on which day you were last there, once that day is over. That's so even if you appear offline. An activity log keeps for 90 days who joined, was removed or changed something. The server gets nothing from the game, unless you share your ship and location with a party. **Delete account** removes it all, also your name from the log. Copies can stay in the server's backups for about 14 days.
+### Hauls
+
+A mission that is too big for one ship can be flown by several members. Choose **Post to community** on it under **Missions**, on the computer. The app suggests a part for each pickup. You can join parts, divide them by boxes or by SCU, enter amounts that the game's log doesn't tell, and tick the parts you fly yourself. Those stay in your plan and take the place of the whole mission. **Undo** brings the mission back as it was, as long as nobody else has claimed a part.
+
+**Hauls** in the **Community** window lists what members have posted. **Claim** a free part and it is in your plan, where you can route it, load it and split it into runs like any mission. Marking its stops complete there tells the community how far you are. If you can't fly it after all, **Give back** makes it free again. Whoever posted a haul can free a part of somebody who doesn't come back, and close the haul. So can owners, and members whose rank may manage hauls. If you lose a part that way, it stays in your plan with a note until you decide whether to keep or remove it.
+
+The game pays only the player who accepted the contract, so agree among yourselves on how to share the reward. When the game ends that contract, the app of whoever posted it closes the haul. A haul also closes once all its parts are delivered.
+
+- **What is sent when you post:** the mission's title, your note, the places, cargo and boxes of each part, which parts are yours, which stops of those are done, and the game's IDs of the contract, so that apps recognize it. Afterwards, the app sends which parts you claim and which of their stops you complete. All members see it, with your name.
+- **What is never sent:** what the mission pays, your balance and earnings, your ship, where you are, and the rest of your plan.
+- **How long it is kept:** the server stores hauls, and deletes them 30 days after they are closed. The activity log keeps for 90 days who posted a haul, and who closed one or freed a part of somebody else, with the haul's title. If you delete your account, your parts are free again, your open hauls are closed and your name is gone from all of them. The title and note you wrote stay until the haul is deleted.
+
+This needs a community server with version 0.6.0 or newer; on older ones, nothing of it shows. Phones and tablets show your parts in the plan like any mission, but hauls are listed, posted and claimed on the computer.
+
+### What a community knows
+
+The server keeps your Discord ID and display name, or your username and a hash of your password. It also keeps your rank, the days you joined and were last seen, and what kind of device you use. Other members see your name, rank and when you joined. Owners, and members who may remove others, also see on which day you were last there, once that day is over. That's so even if you appear offline. An activity log keeps for 90 days who joined, was removed or changed something. The server gets nothing from the game, unless you share your ship and location with a party or post or claim a [haul](#hauls). **Delete account** removes it all, also your name from the log, except the title and note of hauls you posted. Copies can stay in the server's backups for about 14 days.
 
 The app keeps your sign-in in the system keyring. If the server is down, you stay signed in and the rest of the app works as usual. A browser stays signed in for 7 days.
 

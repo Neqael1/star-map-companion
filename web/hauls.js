@@ -939,6 +939,14 @@ export function partFits(ship, part) {
   return !buildLoadingPlan(ship, lots, [{ number: 1, actions }]).unassigned.length;
 }
 
+/** Why a part doesn't fit a ship: {text, trips} where `trips` says whether several would do. Null if it fits or that isn't known. */
+export function fitProblem(ship, part) {
+  if (partFits(ship, part) !== false) return null;
+  const largest = Math.max(0, ...part.pickups.flatMap(({ boxes }) => boxes).map(({ size }) => size));
+  return ship.bays.every(({ max_container_scu: max }) => max && largest > max) ? { text: "Your " + ship.name + " can't take its " + largest + " SCU boxes.", trips: false } :
+    { text: "It doesn't fit your " + ship.name + " in one trip.", trips: true };
+}
+
 /** How far a part is: "free", "claimed", "picked_up" or "delivered". */
 export function partProgress({ holder, claim, pickups, deliveries }) {
   if ([...pickups, ...deliveries].every(({ done }) => done)) return "delivered";

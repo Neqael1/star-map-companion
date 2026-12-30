@@ -81,7 +81,7 @@ const list = (names) => names.length < 2 ? names.join("") : names.slice(0, -1).j
  * when the section or what can be done with missions comes or goes, `settled` follows a redraw that may have taken
  * the keyboard's place away, and `openWindow` shows this section. `plan` is the player's plan:
  *   read() and write(plan) with {missions, splits, hauls, dismissed}, mission(id), newId(), definition(mission),
- *   postKey(id, fresh), placeName(id), which is empty for a place the map doesn't have, ship() and fits(part),
+ *   postKey(id, fresh), placeName(id), which is empty for a place the map doesn't have, misfit(part) as fitProblem gives it,
  *   follow(change), which writes only what differs, and announce(text, undo) for what is said outside the window.
  */
 export function createCommunityHauls({ root, dialog, call, changed, settled, openWindow, plan }) {
@@ -135,13 +135,13 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     if (inside) (key && keyed(key) || (chosen ? $("community-haul-title") : title())).focus({ preventScroll: true });
   }
 
-  function question({ key, text, answers }) {
+  function question({ key, text, answers, no }) {
     const box = element("div", undefined, "community-confirm");
     box.setAttribute("role", "group");
     box.setAttribute("aria-label", text);
     const buttons = element("div", undefined, "community-row-actions");
     buttons.append(...answers.map(([label, work], index) => button(label, index ? "button" : "button primary", "yes" + index + ":" + key, work)),
-      button("Cancel", "button", "no:" + key, () => {
+      button(no, "button", "no:" + key, () => {
         asking = null;
         draw();
         keyed(key)?.focus();
@@ -151,7 +151,8 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
   }
 
   function ask(key, text, ...answers) {
-    asking = { key, text, answers };
+    // "Cancel" beside "Cancel the haul" would be easy to mix up.
+    asking = { key, text, answers, no: key === "close" ? "Keep it open" : "Cancel" };
     tell("");
     draw();
     // The answer that changes nothing.
@@ -261,7 +262,8 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     const stops = element("ul", undefined, "legs");
     stops.append(...part.pickups.map((stop) => stopLine(stop, "pickup")), ...part.deliveries.map((stop) => stopLine(stop, "delivery")));
     row.append(head, stops);
-    if (keys.some(([, key]) => key.startsWith("claim:")) && plan.fits(part) === false) row.append(element("p", "This doesn't fit your " + plan.ship() + " in one trip.", "warning"));
+    const misfit = keys.some(([, key]) => key.startsWith("claim:")) && plan.misfit(part);
+    if (misfit) row.append(element("p", misfit.text, "warning"));
     return row;
   }
 
@@ -282,7 +284,7 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     const flown = haul && plan.read().missions.map(({ haul: of, kept }) => of ?? kept).filter((of) => of?.id === haul.id);
     if (asking && !haul) asking = null;
     const question_ = asking && [asking.key, asking.text];
-    put("community-haul-parts", [haul?.parts, haul?.closed_at, haul?.poster, news.state, news.manage, news.me, flown, question_, haul?.parts.map(plan.fits), plan.ship()], () =>
+    put("community-haul-parts", [haul?.parts, haul?.closed_at, haul?.poster, news.state, news.manage, news.me, flown, question_, haul?.parts.map(plan.misfit)], () =>
       haul ? haul.parts.map((part, index) => partRow(haul, part, index)) : [element("li", "Loading…", "note")]);
     put("community-haul-actions", [haul && mayClose(haul), haul && canPutBack(haul), question_], () => {
       if (!haul) return [];
@@ -376,8 +378,9 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     const current = plan.read();
     const stray = strayCargo(current, haul, [part.id]);
     const same = sameContractHauls(current, haul);
+    const misfit = plan.misfit(part);
     const doubts = [
-      plan.fits(part) === false && "It doesn't fit your " + plan.ship() + " in one trip. You can split it into runs later.",
+      misfit && misfit.text + (misfit.trips ? " You can split it into runs once it is in your plan." : ""),
       stray.length && "Your plan has the whole contract, with cargo from " + list(stray.map(plan.placeName)) + " aboard. That isn't in this part, and leaves your plan with the rest of the contract.",
       same.length && "Your plan already has a part of the same contract from another haul, " + same[0] + ". It may be the same cargo.",
     ].filter(Boolean);
@@ -617,6 +620,7 @@ function createPostDialog({ dialog, plan, call, known, posted }) {
   let draft = null;
   let editing = null; // {part, kind} of the open "Join" or "Divide".
   let sending = false;
+  let doubted = ""; // What was said about amounts that don't add up, when Post was pressed.
   const say = (text) => write($("post-feedback"), text);
   const keyed = (key) => dialog.querySelector('[data-key="' + CSS.escape(key) + '"]');
   const stopsIn = ({ pickups, deliveries, log }) => JSON.stringify([pickups, deliveries, log?.id, log?.ended]);
@@ -823,6 +827,7 @@ function createPostDialog({ dialog, plan, call, known, posted }) {
   function start() {
     draft = suggestParts(mission);
     editing = null;
+    doubted = "";
     render();
   }
 
@@ -853,7 +858,16 @@ function createPostDialog({ dialog, plan, call, known, posted }) {
       say(problem);
       return;
     }
+    // The line with the totals may be out of sight. The player can know better than the game's log, so once is enough.
+    const totals = $("post-totals").textContent;
+    if (wrongTotals(draft).length && doubted !== totals) {
+      doubted = totals;
+      say(totals + " Check the amounts, or press Post again to post it like this.");
+      return;
+    }
     sending = true;
+    // A button that is switched off loses the focus.
+    const focused = document.activeElement;
     $("post-send").disabled = true;
     dialog.setAttribute("aria-busy", "true");
     say("Posting…");
@@ -877,11 +891,14 @@ function createPostDialog({ dialog, plan, call, known, posted }) {
     sending = false;
     $("post-send").disabled = false;
     dialog.removeAttribute("aria-busy");
+    if (dialog.open && focused === $("post-send")) focused.focus();
   }
 
   $("post-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    void send();
+    // Enter in a field of an open "Divide" is meant for that.
+    if (editing && keyed("divide-yes")?.parentElement.parentElement.contains(document.activeElement)) keyed("divide-yes").click();
+    else void send();
   });
   $("post-again").addEventListener("click", () => {
     start();

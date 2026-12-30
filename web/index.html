@@ -562,7 +562,7 @@
     <div id="feedback-write">
       <div id="feedback-fields" class="dialog-body">
         <div id="feedback-kept" class="community-confirm" hidden>
-          <p>You wrote this before and haven't sent it yet.</p>
+          <p id="feedback-kept-text"></p>
           <div class="community-row-actions"><button type="button" id="feedback-new" class="button">Start again</button></div>
         </div>
         <div class="feedback-about">
@@ -623,6 +623,7 @@
     <div id="feedback-public-step" hidden>
       <div class="dialog-body">
         <p class="warning">Everybody on the internet can read this, and see that it comes from your GitHub account.</p>
+        <p id="feedback-public-name" class="warning" hidden>The report that you save as a file has your name in it. To keep that out of public, go back and untick "Tell the developer who I am" before you save and attach it.</p>
         <p>You need a GitHub account. This text goes to GitHub when you open it, and is public once you submit it there:</p>
         <pre id="feedback-public-text" tabindex="0" aria-label="The public report"></pre>
         <p id="feedback-public-missing" class="note"></p>

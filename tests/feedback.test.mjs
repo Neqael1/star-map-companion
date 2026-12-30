@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test, { mock } from "node:test";
 import {
-  cleanError, createErrorMemory, createFeedback, describeError, fitPicture, kindFor, pictureProblem, pieces, publicAddress, readable, usualPieces, watchErrors, KINDS,
+  cleanError, createErrorMemory, createFeedback, describeError, fitPicture, kindFor, paint, pictureProblem, pieces, publicAddress, readable, updateProblem, usualPieces, watchErrors, KINDS,
 } from "../web/feedback.js";
 import { pageWith } from "./small-dom.mjs";
 
@@ -129,6 +130,26 @@ test("a picture is written anew with at most 1920 px and 1 MB", async () => {
 test("files that aren't pictures are refused before they are read", () => {
   assert.equal(pictureProblem({ type: "image/png", size: 5 }), "");
   for (const [type, size] of [["text/html", 5], ["image/svg+xml", 5], ["", 5], ["image/png", 0], ["image/png", 50_000_000]]) assert.notEqual(pictureProblem({ type, size }), "", type + size);
+});
+
+test("see-through parts of a picture become white, not black", () => {
+  const drawn = [];
+  const context = { fillRect: (...at) => drawn.push(["fill", context.fillStyle, ...at]), drawImage: (...at) => drawn.push(["picture", ...at]) };
+  paint(context, "picture", { width: 30, height: 20 });
+  assert.deepEqual(drawn, [["fill", "#fff", 0, 0, 30, 20], ["picture", "picture", 0, 0, 30, 20]]);
+});
+
+test("a failed update is reported in its own words, and only if the app can be at fault", () => {
+  const failed = (message) => updateProblem({ state: "failed", message });
+  assert.equal(failed("Could not save the new version: no space"), "Updating the app failed: Could not save the new version: no space");
+  assert.equal(failed(null), "The update couldn't be installed.");
+  for (const state of ["current", "available", "off", "installed"]) assert.equal(updateProblem({ state, message: "Could not save" }), "");
+  // Every message of the updater: `Later` is what isn't the app's fault.
+  const source = readFileSync(new URL("../src/update.rs", import.meta.url), "utf8").split("mod tests")[0];
+  const messages = [...source.matchAll(/(?:Failure|Self)::(Later|Refused|Local)\(\s*(?:format!\(\s*)?"([^"]+)"/g)];
+  const kinds = Map.groupBy(messages, ([, kind]) => kind);
+  assert.ok(kinds.get("Later").length >= 4 && kinds.get("Refused").length >= 5 && kinds.get("Local").length >= 3);
+  for (const [, kind, message] of messages) assert.equal(Boolean(failed(message)), kind !== "Later", message);
 });
 
 /* The window */
@@ -449,9 +470,8 @@ screen("typed text stays until it is sent, even if another report is begun or th
   app.open({ mission: "m1", what: "Filled in" });
   await settled();
   app.dialog.close();
-  assert.equal(kept.size, 0, "what the app filled in isn't the player's text");
   app.open({ mission: "m2", what: "Another" });
-  assert.equal(app.$("feedback-what").value, "Another");
+  assert.deepEqual([app.$("feedback-what").value, app.$("feedback-kept").hidden], ["Another", true], "nobody has touched the first one");
   app.write("My own words");
   app.dialog.close();
   app.open({ mission: "m1", what: "Third" });
@@ -568,4 +588,204 @@ screen("a window that was closed while sending tells how it went", async () => {
     assert.equal(app.dialog.open, Boolean(fail), "it can be opened again to try once more");
     assert.equal(app.$("feedback-what").value, fail ? "Bye" : "");
   }
+});
+
+const store = () => {
+  const kept = new Map();
+  return { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value), removeItem: (key) => kept.delete(key), size: () => kept.size };
+};
+const note = (app) => app.$("feedback-kept").hidden ? null : app.$("feedback-kept-text").textContent;
+
+screen("what a button filled in stays too, until the player comes from another one", async () => {
+  const storage = store();
+  const app = reporter({ storage });
+  const first = { kind: "mission", mission: "m2", what: "Couldn't place 1 pickup." };
+  const shown = (it = app) => [it.$("feedback-what").value, it.$("feedback-mission").value];
+  app.open(first);
+  await settled();
+  app.dialog.close();
+  app.open();
+  await settled();
+  assert.deepEqual(shown(), [first.what, "m2"], "closed by accident");
+  assert.match(note(app), /haven't sent this report yet/);
+  const loaded = reporter({ storage });
+  loaded.open();
+  assert.deepEqual(shown(loaded), [first.what, "m2"], "the page was loaded again");
+  app.dialog.close();
+  app.open({ ...first });
+  assert.deepEqual([...shown(), note(app)], [first.what, "m2", null], "the same button, nothing to explain");
+  app.dialog.close();
+  // Once it was tried, another button doesn't take it away without a word.
+  app.open(first);
+  await settled();
+  const hold = app.hold = waiting();
+  app.fail = refusal("No.", "unreachable");
+  void app.press("feedback-send");
+  app.dialog.close();
+  hold.resolve();
+  await settled();
+  app.said.at(-1)[1]();
+  assert.deepEqual(shown(), [first.what, "m2"], "through Open it");
+  app.dialog.close();
+  app.open({ mission: "m1", what: "Another" });
+  assert.deepEqual(shown(), [first.what, "m2"]);
+  assert.match(note(app), /earlier report/);
+  assert.equal(app.dialog.getAttribute("aria-describedby"), "feedback-kept-text", "a screen reader says it with the window");
+  assert.equal(app.$("feedback-new").textContent, "Begin the new report instead");
+  app.fail = app.hold = null;
+  await app.press("feedback-new");
+  assert.deepEqual([...shown(), note(app), app.dialog.getAttribute("aria-describedby")], ["Another", "m1", null, null]);
+});
+
+screen("the report goes on from where it was after the page is loaded again", async () => {
+  const storage = store();
+  const app = reporter({ storage });
+  app.errors = [{ at: 1, text: "Oh" }];
+  app.open({ mission: "m1" });
+  app.write("Mine");
+  await app.pause();
+  for (const [piece, is] of [["plan", false], ["log", false], ["from", true]]) await app.choose("feedback-with-" + piece, is);
+  await app.paste({ type: "image/png", name: "shot" });
+  const loaded = reporter({ storage });
+  loaded.errors = app.errors;
+  loaded.open();
+  await settled();
+  assert.deepEqual(["plan", "log", "errors", "from"].map((piece) => loaded.$("feedback-with-" + piece).checked), [false, false, true, true]);
+  assert.deepEqual([loaded.shown().plan, loaded.shown().log, loaded.shown().from], [null, null, "Ada"]);
+  assert.match(note(loaded), /picture is gone.*Add it again/);
+  assert.doesNotMatch(note(loaded), /may have arrived/);
+  // What was unticked stays so, whatever it is about.
+  await loaded.choose("feedback-kind", "route");
+  assert.equal(loaded.$("feedback-with-plan").checked, false);
+  loaded.dialog.close();
+  loaded.open();
+  assert.match(note(loaded), /picture is gone/, "until there is one");
+  await loaded.paste({ type: "image/png", name: "shot" });
+  assert.doesNotMatch(note(loaded), /picture/);
+  loaded.fail = refusal("No.", "too_slow");
+  await loaded.press("feedback-send");
+  const third = reporter({ storage });
+  third.open();
+  assert.match(note(third), /may have arrived already.*picture is gone/);
+  third.fail = null;
+  await settled();
+  await third.press("feedback-send");
+  assert.equal(storage.size(), 0);
+});
+
+screen("a community that can't be reached is still the first way", async () => {
+  const app = reporter();
+  app.ways = { community: "Hauliers", state: "unknown", public: true };
+  app.open({ what: "Down" });
+  await settled();
+  assert.match(app.$("feedback-who").textContent, /can't be reached right now.*is kept.*try again/);
+  assert.deepEqual([app.$("feedback-send").hidden, app.$("feedback-send").textContent, app.$("feedback-public").className], [false, "Send privately", "button"]);
+  assert.equal(app.$("feedback-others").contains(app.$("feedback-public")), true);
+  app.fail = refusal("Your community can't be reached.", "unreachable");
+  await app.press("feedback-send");
+  assert.match(app.status(), /Press the button to try again/);
+  app.fail = null;
+  await app.press("feedback-send");
+  assert.equal(app.sent.length, 2);
+  assert.equal(app.$("feedback-sent").hidden, false);
+});
+
+screen("a window that is opened again asks again for the community, unless the report may have arrived", async () => {
+  for (const before of [{ community: null, state: "none", public: true }, { community: "Hauliers", state: "unknown", public: true }]) {
+    const app = reporter();
+    app.ways = before;
+    app.open();
+    app.write("Later");
+    await app.pause();
+    app.dialog.close();
+    app.ways = { community: "Hauliers", state: "takes", public: true };
+    app.open();
+    assert.equal(app.$("feedback-public").getAttribute("aria-disabled"), "true", "not while the ways can change");
+    await settled();
+    assert.match(app.$("feedback-who").textContent, /Only the people who look after/);
+    await app.press("feedback-send");
+    assert.equal(app.sent.length, 1);
+  }
+  const app = reporter();
+  app.ways = { community: "Hauliers", state: "unknown", public: true };
+  app.open({ what: "Tried" });
+  await settled();
+  const { id } = app.shown();
+  app.fail = refusal("No answer.", "too_slow");
+  await app.press("feedback-send");
+  app.dialog.close();
+  app.fail = null;
+  app.open();
+  await settled();
+  assert.equal(app.shown().id, id);
+});
+
+screen("the player is told why a report can't be sent privately any more", async () => {
+  const app = reporter();
+  app.open({ what: "Gone" });
+  await settled();
+  app.restart();
+  app.ways = { community: null, state: "none", public: true };
+  await app.press("feedback-send");
+  await settled();
+  assert.equal(app.$("feedback-send").hidden, true);
+  assert.match(app.status(), /^This can't be sent privately any more, because you aren't signed in to a community that takes reports now\. Save it as a file, or report it in public\.$/);
+  // The button that was pressed is still there.
+  app.restart();
+  await app.press("feedback-file");
+  await settled();
+  assert.match(app.status(), /press the button again/);
+  assert.equal(app.saved.length, 0);
+  // The same when the text was changed right before.
+  const other = reporter();
+  other.open({ what: "One" });
+  await settled();
+  other.ways = { community: null, state: "none", public: false };
+  other.write("Two");
+  await other.press("feedback-send");
+  await settled();
+  assert.match(other.status(), /can't be sent privately any more.*Save it as a file\.$/);
+});
+
+screen("a closed window also tells of a report that has to be made again", async () => {
+  const app = reporter();
+  app.open({ what: "Bye" });
+  await settled();
+  app.restart();
+  void app.press("feedback-send");
+  app.dialog.close();
+  await settled();
+  await settled();
+  assert.deepEqual(app.said.map(([text]) => text), ["Your report wasn't sent yet."]);
+});
+
+screen("the game changes the plan, but not a report about it", async () => {
+  const missions = [{ id: "m1", title: "Junior", log: {} }, { id: "m2", title: "Senior", log: {} }];
+  const plan = { start: "north", missions };
+  const app = reporter({ missions, planner: () => ({ plan, missions, ship: "Hermes", placeName: () => "" }) });
+  app.open({ mission: "m1", what: "Wrong order" });
+  await settled();
+  app.fail = refusal("No answer.", "too_slow");
+  await app.press("feedback-send");
+  // The follower of the log writes into the same objects.
+  missions[0].log.ended = "complete";
+  plan.start = "south";
+  app.fail = null;
+  await app.press("feedback-send");
+  assert.equal(app.sent.length, 2, "without another check, as nothing was changed by the player");
+  assert.equal(app.sent[1].report.id, app.sent[0].report.id);
+});
+
+screen("the public way says when the file to attach has the player's name", async () => {
+  const app = reporter();
+  app.open({ what: "Who" });
+  await settled();
+  await app.press("feedback-public");
+  assert.match(app.$("feedback-public-missing").textContent, /save the report as a file, and attach that/);
+  assert.equal(app.$("feedback-public-name").hidden, true);
+  await app.press("feedback-back");
+  await app.choose("feedback-with-from", true);
+  await app.press("feedback-public");
+  assert.equal(app.$("feedback-public-name").hidden, false);
+  assert.match(app.$("feedback-public-name").textContent, /has your name in it/);
 });

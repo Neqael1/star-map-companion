@@ -121,6 +121,14 @@ export function pictureProblem({ type, size }) {
   return size > MAX_FILE ? "That picture is too big. Choose one below 40 MB." : "";
 }
 
+/** Draws a picture on white, as a JPEG has no see-through parts and would show them black. */
+export function paint(context, picture, { width, height }) {
+  context.imageSmoothingQuality = "high";
+  context.fillStyle = "#fff";
+  context.fillRect(0, 0, width, height);
+  context.drawImage(picture, 0, 0, width, height);
+}
+
 async function shrinkPicture(file) {
   const problem = pictureProblem(file);
   if (problem) throw new Error(problem);
@@ -143,9 +151,8 @@ async function shrinkPicture(file) {
     return await fitPicture({ width, height }, (size, quality) => {
       if (canvas.width !== size.width || canvas.height !== size.height) {
         Object.assign(canvas, size);
-        context.imageSmoothingQuality = "high";
         try {
-          context.drawImage(picture, 0, 0, size.width, size.height);
+          paint(context, picture, size);
         } catch {
           throw new Error("That picture can't be read. It may be broken.");
         }
@@ -200,6 +207,15 @@ export function readable(report, placeName = () => "") {
   ].filter(Boolean).map(([name, lines]) => [name, lines.filter(Boolean).map(String)]);
 }
 
+/**
+ * What to report about an update that failed, or "" when the app can't be at fault: GitHub couldn't be reached or
+ * asked, or another copy of the app was busy with it.
+ */
+export function updateProblem({ state, message }) {
+  if (state !== "failed" || /^(?:Could not reach |GitHub |Another copy )/.test(message ?? "")) return "";
+  return message ? "Updating the app failed: " + message : "The update couldn't be installed.";
+}
+
 /** What goes along, in one line. */
 export function pieces({ mission, plan, errors, log, from }, picture = null) {
   return list([
@@ -234,6 +250,7 @@ const write = (node, text) => {
 };
 
 const CHECK = "This is what will be sent. Check it, then press the button again.";
+const NOT_PRIVATELY = "This can't be sent privately any more, because you aren't signed in to a community that takes reports now.";
 /** Refusals that say nothing against the report itself. */
 const AGAIN = [undefined, "", "unreachable", "too_slow", "feedback_unavailable"];
 
@@ -258,9 +275,13 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
   let sending = false;
   let step = "write";
   let next = null; // What "Start again" begins with.
+  let kept = {}; // About the note above an earlier report: {now, isOther}.
   let held; // The draft that was on the screen when a button was pressed down.
-  let checkNext = false; // The player tried to send something they hadn't seen.
+  let checkNext = ""; // The button with which the player tried to send something they hadn't seen.
   let failed = ""; // Why the app couldn't make the report.
+
+  /** Whether the community takes reports: "takes", "none", or "unknown" while it can't be asked. */
+  const offer = () => ways && (ways.state ?? (ways.community === null ? "none" : "takes"));
 
   /* What is asked for */
 
@@ -283,7 +304,7 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
    * Whether what is shown is what the fields say. A report that may have arrived already keeps its picture, since the
    * community takes each report once.
    */
-  const isFresh = () => Boolean(draft && text() && draft.signature === signature() && (!draft.tried || draft.picture === picture));
+  const isFresh = () => Boolean(draft && !draft.isOld && text() && draft.signature === signature() && (!draft.tried || draft.picture === picture));
 
   async function make() {
     clearTimeout(timer);
@@ -308,17 +329,18 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
     }
     render();
     if (problem) say(problem);
-    else if (checkNext) say(CHECK);
+    else if (checkNext) say(checkNext === "feedback-send" && offer() === "none" ? NOT_PRIVATELY + " Save it as a file" + (ways.public ? ", or report it in public." : ".") : CHECK);
     else if (failed) say("");
     failed = problem;
-    checkNext = false;
+    checkNext = "";
   }
 
-  /** After every change. Nothing is asked while the player is typing. */
+  /** After every change by the player. Nothing is asked while they are typing. */
   function changed({ now = false } = {}) {
+    form.touched = true;
     keep();
     clearTimeout(timer);
-    checkNext = false;
+    checkNext = "";
     if (!failed) say("");
     if (!text()) {
       latest++;
@@ -332,11 +354,13 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
 
   /* What is kept until it is sent */
 
-  const isTyped = () => Boolean(form?.typed && (text() || form.expected.trim()) || picture);
+  const hasContent = () => Boolean(form && (text() || form.expected.trim() || picture || form.lostPicture));
 
+  /** All but the picture, which is too big, so only that there was one. */
   function keep() {
+    if (!hasContent()) return forget();
     try {
-      if (form.typed) storage?.setItem(REPORT_KEY, JSON.stringify({ kind: form.kind, what: form.what, expected: form.expected, mission: form.mission }));
+      storage?.setItem(REPORT_KEY, JSON.stringify({ ...form, chosen: [...form.chosen], lostPicture: Boolean(picture) || form.lostPicture }));
     } catch { /* It is still kept while the page stays open. */ }
   }
 
@@ -346,10 +370,10 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
     } catch { /* There was nothing to remove. */ }
   }
 
-  function kept() {
+  function readKept() {
     try {
       const saved = JSON.parse(storage?.getItem(REPORT_KEY) ?? "null");
-      return saved && typeof saved.what === "string" && (saved.what.trim() || String(saved.expected ?? "").trim()) ? saved : null;
+      return saved && typeof saved.what === "string" ? saved : null;
     } catch {
       return null;
     }
@@ -359,20 +383,29 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
 
   function look() {
     const { plan = null, missions = [], ship = null, placeName = () => "" } = planner() ?? {};
-    about = { plan, missions, ship, placeName, screen: cut(screen(), 40), errors: memory.list() };
+    // A copy, since the planner goes on with its own: the game's log changes missions at any time.
+    about = { ...JSON.parse(JSON.stringify({ plan, missions, ship })), placeName, screen: cut(screen(), 40), errors: memory.list() };
   }
 
   /** With one mission, a report about missions is about that one. */
   const usualMission = (kind) => ["mission", "cargo"].includes(kind) && about.missions.length === 1 ? about.missions[0].id : "";
 
-  function begin({ kind = null, mission: id = null, what = "" } = {}, saved = null) {
+  /** `context` is what a button fills in. `saved` is what the player had changed before the page was loaded again. */
+  function begin(context = {}, saved = null) {
     look();
+    const { kind = null, mission: id = null, what = "" } = context;
     const of = saved && saved.kind in KINDS ? saved.kind : kind ?? kindFor(about.screen);
     const known = (it) => about.missions.some((each) => each.id === it) ? it : "";
+    const usual = usualPieces(of);
     form = {
-      kind: of, what: saved?.what ?? what, expected: String(saved?.expected ?? ""),
+      context, kind: of, what: saved?.what ?? what, expected: String(saved?.expected ?? ""),
       mission: saved ? known(saved.mission) : known(id) || usualMission(of),
-      pieces: usualPieces(of), typed: Boolean(saved), chosen: new Set(id || saved ? ["mission"] : []),
+      pieces: Object.fromEntries(Object.entries(usual).map(([piece, is]) => [piece, typeof saved?.pieces?.[piece] === "boolean" ? saved.pieces[piece] : is])),
+      chosen: new Set(saved ? ["mission", ...asList(saved.chosen)] : id ? ["mission"] : []),
+      // Whether the player changed something, tried to send it, and whether it may have arrived, also before the page was
+      // loaded again.
+      touched: Boolean(saved), tried: Boolean(saved?.tried), unsure: Boolean(saved?.unsure), wasUnsure: Boolean(saved?.unsure),
+      lostPicture: Boolean(saved?.lostPicture),
     };
     latest++;
     asked = draft = null;
@@ -381,6 +414,7 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
     failed = "";
     say("");
     fill();
+    keep();
   }
 
   /** Puts the form into the fields. */
@@ -425,25 +459,31 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
     }) : []);
   }
 
-  /** The community is the first way where there is one. The others are apart from it, so that they aren't mixed up. */
+  /**
+   * The community is the first way where there is one, also while it can't be reached. The others are apart from it, so
+   * that they aren't mixed up.
+   */
   function drawWays() {
-    const community = ways?.community ?? null;
     const known = ways !== null;
+    const isAlone = offer() === "none"; // Without a community
     const isPublic = Boolean(ways?.public);
-    const first = known && community === null ? $("feedback-actions") : $("feedback-others");
+    const first = isAlone ? $("feedback-actions") : $("feedback-others");
     const focused = document.activeElement;
     for (const id of ["feedback-file", "feedback-public"]) if (!first.contains($(id))) first.append($(id));
     if (["feedback-file", "feedback-public"].includes(focused?.id)) focused.focus();
-    if (focused?.id === "feedback-send" && known && community === null) $("feedback-title").focus();
-    $("feedback-send").hidden = known && community === null;
-    write($("feedback-send"), community === null ? "Send" : "Send privately");
+    if (focused?.id === "feedback-send" && isAlone) $("feedback-title").focus();
+    $("feedback-send").hidden = isAlone;
+    write($("feedback-send"), known ? "Send privately" : "Send");
     $("feedback-public").hidden = !isPublic;
     $("feedback-file").hidden = !known;
-    $("feedback-public").className = known && community === null ? "button primary" : "button";
-    $("feedback-other-ways").hidden = !known || community === null;
-    write($("feedback-who"), !known ? "" : community !== null ? "Only the people who look after Star Map Companion for " + community + " can read it." :
-      isPublic ? "You aren't in a community that takes reports, so this goes to a public page on GitHub, or into a file." : "You aren't in a community that takes reports, so this can only be saved as a file.");
-    $("feedback-with-from-row").hidden = community === null && !form.pieces.from;
+    $("feedback-public").className = isAlone ? "button primary" : "button";
+    $("feedback-other-ways").hidden = !known || isAlone;
+    write($("feedback-who"), {
+      takes: "Only the people who look after Star Map Companion for " + ways?.community + " can read it.",
+      unknown: "Your community can't be reached right now. Your report is kept: press the button to try again, or use another way.",
+      none: isPublic ? "You aren't in a community that takes reports, so this goes to a public page on GitHub, or into a file." : "You aren't in a community that takes reports, so this can only be saved as a file.",
+    }[offer()] ?? "");
+    $("feedback-with-from-row").hidden = (!known || isAlone) && !form.pieces.from;
   }
 
   function render() {
@@ -460,14 +500,14 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
     write($("feedback-with-errors-count"), plural(about.errors.length, "error") + " that this page had");
     drawReport();
     drawWays();
-    write($("feedback-shown-title"), ways && ways.community === null ? "What's in the report" : "What will be sent");
+    write($("feedback-shown-title"), offer() === "none" ? "What's in the report" : "What will be sent");
     const waiting = Boolean(text()) && !fresh;
     $("feedback-shown").setAttribute("data-old", String(waiting));
     write($("feedback-shown-note"), !text() ? "Write what happened, and everything that will be sent shows up here." : waiting ? "Bringing this up to date…" : ["This is the whole report. Untick above what you'd rather leave out.", ...draft.cut].join(" "));
     $("feedback-raw").hidden = !draft || !text();
     $("feedback-report").hidden = !draft || !text();
     $("feedback-picture").hidden = !picture;
-    write($("feedback-pieces"), fresh && draft.ways.community ? "Goes along: " + pieces(draft.report, picture) + "." : "");
+    write($("feedback-pieces"), fresh && offer() !== "none" ? "Goes along: " + pieces(draft.report, picture) + "." : "");
     for (const id of ["feedback-send", "feedback-file", "feedback-public"]) $(id).setAttribute("aria-disabled", String(!fresh || sending || reading > 0));
   }
 
@@ -501,6 +541,8 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
       const made = await shrink(file);
       if (turn !== turnOfPicture || report !== form) return;
       setPicture(made);
+      form.lostPicture = false;
+      drawKept();
     } catch (error) {
       if (turn !== turnOfPicture || report !== form) return;
       said = error.message;
@@ -539,7 +581,7 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
    * Whether the report on the screen can go out now. One that was made after the button was pressed down hasn't been
    * seen, so it takes another press.
    */
-  function isReady() {
+  function isReady(button) {
     const seen = held === undefined ? draft : held;
     held = undefined;
     if (sending) return false;
@@ -553,7 +595,7 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
       return false;
     }
     if (!isFresh()) {
-      checkNext = true;
+      checkNext = button;
       say("One moment, the report is still being made.");
       void make();
       return false;
@@ -573,7 +615,7 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
   }
 
   /** Runs one way at a time while the fields stand still, and says what went wrong. */
-  async function busy(said, work) {
+  async function busy(button, said, work) {
     sending = true;
     clearTimeout(timer);
     $("feedback-fields").inert = true;
@@ -592,7 +634,7 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
     if (problem?.status === 404) {
       // The app was started again and doesn't know this report, or the community stopped taking them. Both show in a new one.
       draft = null;
-      checkNext = true;
+      checkNext = button;
       render();
       say("The report has to be made again…");
       await make();
@@ -603,13 +645,16 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
   }
 
   async function send() {
-    if (!isReady() || !draft.ways.community) return;
+    if (!isReady("feedback-send") || offer() === "none") return;
     const { report } = draft;
     const { community } = draft.ways;
     // From here on it may have arrived, whatever the answer is.
+    const { unsure } = form;
     Object.assign(draft, { tried: true, picture });
+    Object.assign(form, { tried: true, unsure: true });
+    keep();
     let done = false;
-    const problem = await busy("Sending…", async () => {
+    const problem = await busy("feedback-send", "Sending…", async () => {
       const screenshot = picture && { type: "image/jpeg", data: await encode(picture.blob) };
       const answer = await call("/send", "POST", { id: report.id, screenshot });
       if (answer?.sent !== true) throw new Error("The app didn't say whether the report was sent.");
@@ -622,11 +667,15 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
       finished();
       show("sent");
       if (!dialog.open) planner()?.announce?.("Your report was sent. Thank you.");
-    } else if (problem) {
-      const said = problem.message + (AGAIN.includes(problem.code) ? " Press the button to try again. It can't arrive twice. You can also save it as a file." : "");
-      say(said);
-      if (!dialog.open) planner()?.announce?.("Your report wasn't sent yet.", () => open(), "Open it");
+      return;
     }
+    const again = Boolean(problem) && AGAIN.includes(problem.code);
+    form.unsure = unsure || again;
+    keep();
+    // Some of the server's own words say what to do already.
+    const advice = /save it as a file/.test(problem?.message) ? " It can't arrive twice." : " Press the button to try again. It can't arrive twice. You can also save it as a file.";
+    if (problem) say(problem.message + (again ? advice : ""));
+    if (!dialog.open) planner()?.announce?.("Your report wasn't sent yet.", () => open(), "Open it");
   }
 
   /** Nothing of a report stays once it was sent. */
@@ -636,24 +685,28 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
     clearTimeout(timer);
     asked = draft = null;
     setPicture(null);
-    Object.assign(form, { what: "", expected: "", typed: false });
+    Object.assign(form, { what: "", expected: "", lostPicture: false });
     fill();
   }
 
   async function toFile() {
-    if (!isReady()) return;
+    if (!isReady("feedback-file")) return;
     const { id } = draft.report;
-    const problem = await busy("Saving…", () => save(id));
+    let done = false;
+    const problem = await busy("feedback-file", "Saving…", async () => {
+      await save(id);
+      done = true;
+    });
     if (problem) say(problem.message);
-    else if (draft) say("The report is saved as a file, where your browser keeps downloads." + (picture ? " The picture isn't in it." : ""));
+    else if (done) say("The report is saved as a file, where your browser keeps downloads." + (picture ? " The picture isn't in it." : ""));
   }
 
   /** Only shows what would be public, and the warning. Going there takes another press. */
   async function toPublic() {
-    if (!isReady()) return;
-    const { id } = draft.report;
+    if (!isReady("feedback-public")) return;
+    const { id, from } = draft.report;
     let address = null;
-    const problem = await busy("One moment…", async () => {
+    const problem = await busy("feedback-public", "One moment…", async () => {
       address = publicAddress((await call("/" + encodeURIComponent(id) + "/public")).url);
       if (!address) throw new Error("The app gave an address that isn't a new report on GitHub, so it isn't opened.");
     });
@@ -663,6 +716,7 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
     const { title, body, ...others } = Object.fromEntries(address.searchParams);
     write($("feedback-public-text"), [title, body, ...Object.entries(others).map(([name, value]) => name + ": " + value)].filter(Boolean).join("\n\n"));
     write($("feedback-public-missing"), "Your plan, the game's log" + (picture ? " and the picture aren't in it. To add them" : " and the errors may not be in it. To add them") + ", go back, save the report as a file, and attach that" + (picture ? " and your picture" : "") + " on GitHub.");
+    $("feedback-public-name").hidden = !from;
     write($("feedback-public-said"), "");
     $("feedback-public-link").setAttribute("href", address.href);
     show("public");
@@ -674,16 +728,40 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
     $("feedback-public").focus();
   }
 
+  /** Says that the window shows an earlier report, and what of it is missing. */
+  function drawKept() {
+    const box = $("feedback-kept");
+    box.hidden = !kept.now;
+    if (box.hidden) dialog.removeAttribute("aria-describedby");
+    else dialog.setAttribute("aria-describedby", "feedback-kept-text");
+    write($("feedback-kept-text"), [
+      form.wasUnsure ? "You tried to send this report before the page was loaded again, so it may have arrived already." :
+        kept.isOther ? "This is an earlier report that you haven't sent yet." : "You haven't sent this report yet.",
+      form.lostPicture && "Its picture is gone, because pictures aren't kept when the page is loaded again. Add it again if you need it.",
+    ].filter(Boolean).join(" "));
+    write($("feedback-new"), kept.isOther ? "Begin the new report instead" : "Start again");
+  }
+
+  /**
+   * What the player changed or tried to send stays, also if they come from another button. What a button filled in stays
+   * until they come from another one, and is filled in anew, so that it is about the plan as it is now.
+   */
   function open(context) {
     if (dialog.open) return;
     if (!sending) {
       if (step !== "write") $("feedback-public-link").removeAttribute("href");
-      const again = step === "sent" ? null : isTyped() ? form : null;
-      const saved = again ? null : kept();
+      const here = step !== "sent" && hasContent();
+      const earlier = here ? form : readKept();
+      const mine = earlier && (earlier.touched || earlier.tried);
+      const isOther = Boolean(context && earlier) && JSON.stringify(context) !== JSON.stringify(earlier.context);
       step = "write";
       next = context ?? null;
-      if (!again) begin(context, saved);
-      $("feedback-kept").hidden = !again && !saved;
+      if (!mine) begin(context ?? earlier?.context);
+      else if (!here) begin(earlier.context ?? {}, earlier);
+      kept = { now: Boolean(mine || earlier && !context && text()), isOther };
+      drawKept();
+      // The community may be there by now. What may have arrived stays the same report.
+      if (draft && !draft.tried && offer() !== "takes") draft.isOld = true;
       say("");
       render();
       if (!isFresh()) void make();
@@ -709,7 +787,8 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
   press("feedback-new", () => {
     forget();
     begin(next ?? {});
-    $("feedback-kept").hidden = true;
+    kept = {};
+    drawKept();
     render();
     void make();
     $("feedback-what").focus();
@@ -727,13 +806,12 @@ export function createFeedback({ dialog, call, planner, screen, memory, save, sh
   });
   dialog.addEventListener("keydown", (event) => {
     // A key that is held down since the window was opened isn't meant for it.
-    const writes = event.target.tagName.toLowerCase() === "textarea" && form.typed;
+    const writes = event.target.tagName.toLowerCase() === "textarea" && form.touched;
     if (event.repeat && event.key === "Enter" && !writes) event.preventDefault();
   });
   for (const name of ["what", "expected"]) {
     $("feedback-" + name).addEventListener("input", () => {
       form[name] = $("feedback-" + name).value;
-      form.typed = true;
       changed();
     });
     // The player is done with the field.

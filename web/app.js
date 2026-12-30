@@ -17,7 +17,7 @@ import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
 import { createPlanSync } from "/plan-sync.js";
 import { bindCommunity } from "/community.js";
 import { ignoreHeldKeys } from "/community-hauls.js";
-import { describePlanner, rememberError, reportProblem } from "/feedback.js";
+import { describePlanner, rememberError, reportProblem, updateProblem } from "/feedback.js";
 import {
   answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, partNote, partOf, payDelivered, payEnded, payFinished, postKey, postReason, rewardText, tidyHauls, wholeQuestion,
 } from "/hauls.js";
@@ -2211,6 +2211,7 @@ function renderEarnings() {
 
 let runningVersion = null;
 let updateTimer;
+let reportedUpdate = ""; // What failed about the update, if the app can be at fault.
 
 function renderUpdate(status) {
   const { version, state: phase, latest, url, message, automatic, can_install: canInstall } = status;
@@ -2225,7 +2226,9 @@ function renderUpdate(status) {
   $("update-label").textContent = ready ? "Restart to update" : available ? "Update available" : "";
   $("open-update").classList.toggle("quiet", !ready && !available);
   $("open-update").setAttribute("aria-label", $("update-label").textContent || "App updates");
-  if (phase === "failed" && $("update-status").dataset.phase !== phase) rememberError("Update: it couldn't be installed. " + (message ?? ""));
+  const problem = updateProblem(status);
+  if (problem && problem !== reportedUpdate) rememberError(problem);
+  reportedUpdate = problem;
   $("update-status").dataset.phase = phase;
   $("update-status").textContent = message ?? {
     off: "You have version " + version + ". Update checks are turned off.",
@@ -2238,7 +2241,7 @@ function renderUpdate(status) {
   $("restart-update").hidden = $("restart-note").hidden = !ready;
   $("install-update").hidden = !available || !canInstall;
   $("check-update").hidden = ready || phase === "downloading" || phase === "off";
-  $("update-report").hidden = phase !== "failed";
+  $("update-report").hidden = !problem;
   $("update-link").hidden = !url;
   if (url) $("update-link").href = url;
   $("auto-update").checked = automatic;
@@ -2293,6 +2296,7 @@ function bindUpdates() {
   $("close-update").addEventListener("click", () => dialog.close());
   $("check-update").addEventListener("click", () => {
     $("update-status").textContent = "Checking…";
+    $("update-report").hidden = true;
     void updateRequest("/check", { method: "POST" });
   });
   $("install-update").addEventListener("click", () => void updateRequest("/install", { method: "POST" }));
@@ -2353,7 +2357,7 @@ function bind() {
   ignoreHeldKeys($("mission-list"));
   $("runs-report").addEventListener("click", () =>
     reportProblem({ kind: "route", what: "The missions couldn't be split into runs: " + $("runs-feedback").textContent }));
-  $("update-report").addEventListener("click", () => reportProblem({ kind: "other", what: "The update couldn't be installed." }));
+  $("update-report").addEventListener("click", () => reportProblem({ kind: "other", what: reportedUpdate }));
   describePlanner(() => {
     const { earnings, ...plan } = planData();
     return { plan, missions: state.missions.map(({ id, title }) => ({ id, title })), ship: ships.get(state.ship)?.name ?? null, placeName: name, announce: toast };

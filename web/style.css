@@ -109,7 +109,7 @@ progress {
 .appbar { display: flex; align-items: center; gap: 24px; padding: 8px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
 .brand { display: flex; flex: none; align-items: center; gap: 10px; font: 600 1.3rem/1 var(--sign); white-space: nowrap; svg { width: 24px; height: 24px; } }
 .tabs {
-  display: flex; gap: 4px;
+  display: flex; flex: none; gap: 4px;
   a {
     display: flex; flex: none; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px; border-radius: 6px; color: var(--muted); text-decoration: none; font-weight: 500;
     &:hover { color: var(--ink); }
@@ -117,8 +117,10 @@ progress {
   }
 }
 .badge { min-width: 20px; padding: 1px 6px; border-radius: 10px; background: var(--hover); color: var(--ink); font-size: .87rem; text-align: center; font-variant-numeric: tabular-nums; }
-.app-actions { display: flex; gap: 4px; margin-left: auto; }
+.app-actions { display: flex; gap: 4px; min-width: 0; margin-left: auto; }
 .connection {
+  /* Where the bar is full this label gives way, and its colour tells what a cut one can't. */
+  flex: 0 1 auto; span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   i { width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--muted); }
   &[data-phase=connected] i { background: var(--ink); border-color: var(--ink); }
   &:is([data-phase=blocked], [data-phase=offline], [data-phase=ended]) { color: var(--danger); i { border-color: var(--danger); } }
@@ -412,10 +414,13 @@ dialog::backdrop { background: #080b0ecc; }
   .plan-scroll > * { max-width: 640px; margin-inline: auto; }
   .sign { padding-inline: max(20px, calc((100% - 600px) / 2)); }
 }
-@media (max-width: 1299px) { #open-feedback span { display: none; } }
-@media (max-width: 1199px) { .brand span, #open-mobile span { display: none; } .appbar { gap: 12px; } }
-@media (max-width: 999px) { #update-label { display: none; } }
-@media (min-width: 700px) and (max-width: 799px) { .tabs .icon { display: none; } }
+/* The app bar has room for the longest labels at every width. No button is ever left out, only its words. */
+@media (max-width: 1399px) { #open-feedback span { display: none; } }
+@media (max-width: 1239px) { .brand span, #open-mobile span { display: none; } .appbar { gap: 12px; } }
+@media (max-width: 1119px) { .tabs a { padding-inline: 8px; } }
+@media (max-width: 1059px) { #update-label { display: none; } }
+@media (min-width: 700px) and (max-width: 939px) { .appbar { gap: 8px; padding-inline: 10px; } .tabs, .app-actions { gap: 0; } .tabs a { padding-inline: 6px; } .tabs .icon { display: none; } }
+@media (max-width: 429px), (min-width: 700px) and (max-width: 719px) { #open-community { position: relative; } #community-online { position: absolute; top: 0; left: calc(50% + 2px); min-width: 16px; padding: 0 4px; font-size: .75rem; line-height: 16px; } }
 /* Phones: the views move to a bar within reach of the thumb */
 @media (max-width: 699px) {
   :root { --tabbar: calc(58px + env(safe-area-inset-bottom, 0px)); }
@@ -424,13 +429,11 @@ dialog::backdrop { background: #080b0ecc; }
   .brand { font-size: 1.2rem; }
   @media (min-width: 350px) { .brand span { display: inline; } }
   .app-actions { gap: 0; #open-mobile span { display: none; } }
-  /* Its colour tells what a cut label can't. */
-  .connection { flex: 0 1 auto; span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }
   /* There is only room for the update button when it has something to say. */
   #open-update.quiet { display: none; }
   .appbar:has(#open-update:not(.quiet, [hidden])) .brand span { display: none; }
   /* On the narrowest phones the name gives way to the Community button. */
-  @media (max-width: 429px) { .appbar:has(#open-community:not([hidden])) .brand span { display: none; } }
+  @media (max-width: 459px) { .appbar:has(#open-community:not([hidden])) .brand span { display: none; } }
   .tabs {
     position: fixed; z-index: 10; inset: auto 0 0; height: var(--tabbar); padding: 4px 8px env(safe-area-inset-bottom, 0px); background: var(--panel); border-top: 1px solid var(--line);
     a { position: relative; flex: 1 1 0; flex-direction: column; justify-content: center; gap: 2px; padding: 0; font-size: .87rem; line-height: 1.1; }
@@ -463,7 +466,8 @@ dialog::backdrop { background: #080b0ecc; }
   :root { --control: 44px; }
   input:not([type=checkbox], [type=radio]), select, textarea { min-height: 44px; font-size: 16px; }
   input[type=checkbox]:not([role=switch]) { width: 22px; height: 22px; }
-  #open-feedback { min-width: var(--control); }
+  .app-actions .button { min-width: var(--control); }
+  .tabs a { min-width: var(--control); min-height: var(--control); justify-content: center; }
   .mission-check { margin: -12px -13px; padding: 12px 11px 12px 13px; }
   .mission-detail h3 label { display: block; min-height: 32px; }
   .segmented button, .chips button, .task-controls .button, .legs .button { min-height: 40px; }

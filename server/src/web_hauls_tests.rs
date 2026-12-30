@@ -750,6 +750,55 @@ async fn a_browser_flies_hauls_like_an_app_but_posts_none() {
 }
 
 #[tokio::test]
+async fn whoever_says_what_they_looked_at_undoes_nothing_newer() {
+    let community = Community::new().await;
+    let people = community.people(3).await;
+    let [ada, bo, cy] = &people[..] else { panic!() };
+    let mut two_stops = part(false);
+    two_stops["pickups"] = json!([
+        stop("area18", "Area18", quartz(json!(8))),
+        stop("orison", "Orison", quartz(json!(8))),
+    ]);
+    let haul = community
+        .post_haul(ada, posted("k", vec![two_stops, part(false)]))
+        .await;
+    let old = community.claim(bo, &haul, 0).await;
+    let claim = &old["parts"][0]["claim"];
+    let path = part_of(&haul, 0, "progress");
+    let seen = |haul: &Value, pickups: &[bool]| {
+        let mut sent = progress(claim, pickups, &[false]);
+        sent["version"] = haul["version"].clone();
+        sent
+    };
+    // The app marks one stop, without saying what it goes by.
+    let marked = progress(claim, &[true, false], &[false]);
+    let now = community.done(bo, "PUT", &path, marked).await;
+    // A page that hasn't seen that marks the other.
+    let sent = seen(&old, &[false, true]);
+    let answer = community.ask(bo, "PUT", &path, sent).await;
+    answer.is_error(409, "haul_changed");
+    assert_eq!(community.see(bo, &haul).await, now);
+    let sent = seen(&now, &[true, true]);
+    let both = community.done(bo, "PUT", &path, sent.clone()).await;
+    assert_eq!(both["parts"][0]["pickups"][0]["done"], json!(true));
+    assert_eq!(both["parts"][0]["pickups"][1]["done"], json!(true));
+    // Sent again after a lost answer: that is how it is, so nothing is wrong.
+    assert_eq!(community.done(bo, "PUT", &path, sent).await, both);
+
+    // Meanwhile somebody else has the part that was to be freed.
+    let claimed = community.claim(bo, &haul, 1).await;
+    let path = part_of(&haul, 1, "claim");
+    community.done(bo, "DELETE", &path, Value::Null).await;
+    let taken = community.claim(cy, &haul, 1).await;
+    let freeing = |haul: &Value| json!({ "version": haul["version"] });
+    let answer = community.ask(ada, "DELETE", &path, freeing(&claimed)).await;
+    answer.is_error(409, "haul_changed");
+    assert_eq!(community.see(cy, &haul).await, taken);
+    let freed = community.done(ada, "DELETE", &path, freeing(&taken)).await;
+    assert_eq!(freed["parts"][1]["holder"], Value::Null);
+}
+
+#[tokio::test]
 async fn hauls_are_only_changed_from_our_own_page() {
     let community = Community::new().await;
     let people = community.people(1).await;

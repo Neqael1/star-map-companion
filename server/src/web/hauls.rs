@@ -134,6 +134,7 @@ async fn claim(
 #[derive(Default, Deserialize)]
 struct Freeing {
     claim: Option<String>,
+    version: Option<u64>,
 }
 
 /// What came with a request that may also come with nothing.
@@ -155,9 +156,9 @@ async fn free(
     request: Request,
 ) -> Result<Json<Haul>, Problem> {
     may_change(&app, caller).await?;
-    let Freeing { claim } = body_if_any(request).await?;
+    let Freeing { claim, version } = body_if_any(request).await?;
     change(&app, caller, move |database, by, now| {
-        database.free_part(by, &id, &part, claim.as_deref(), now)
+        database.free_part(by, &id, &part, claim.as_deref(), version, now)
     })
     .await
     .map(Json)

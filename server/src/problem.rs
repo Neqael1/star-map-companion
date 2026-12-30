@@ -17,6 +17,7 @@ pub enum Problem {
     UsernameTaken,
     PartTaken,
     HaulClosed,
+    HaulChanged,
     WrongPassword,
     ResetInvalid,
     SignedOut,
@@ -83,6 +84,11 @@ impl Problem {
                 StatusCode::CONFLICT,
                 "haul_closed",
                 "This haul is closed, so it can't be changed any more.",
+            ),
+            Self::HaulChanged => (
+                StatusCode::CONFLICT,
+                "haul_changed",
+                "This haul has just been changed. Look at it again first.",
             ),
             // The same whether or not there is such a username.
             Self::WrongPassword => (

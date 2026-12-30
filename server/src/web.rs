@@ -103,6 +103,7 @@ pub struct App {
     sign_in_limit: Limiter,
     other_limit: Limiter,
     here_limit: Limiter,
+    status_limit: Limiter,
     discord_limit: Shared,
     guesses: Guesses,
     hashing: Hashing,
@@ -124,6 +125,9 @@ impl App {
             sign_in_limit: Limiter::new(SIGN_IN_CLIENT, SIGN_IN_NETWORK),
             other_limit: Limiter::new(OTHER_CLIENT, OTHER_NETWORK),
             here_limit: Limiter::new(HERE_CLIENT, HERE_NETWORK),
+            // The same apps, just as many, and again apart: one may tell of a new
+            // place every few seconds. What an account may do is limited too.
+            status_limit: Limiter::new(HERE_CLIENT, HERE_NETWORK),
             discord_limit: Shared::new(DISCORD),
             guesses: Guesses::new(),
             hashing: Hashing::new(),
@@ -148,7 +152,12 @@ impl App {
         let now = self.now();
         self.attempts.tidy(now);
         self.tickets.tidy(now);
-        for limit in [&self.sign_in_limit, &self.other_limit, &self.here_limit] {
+        for limit in [
+            &self.sign_in_limit,
+            &self.other_limit,
+            &self.here_limit,
+            &self.status_limit,
+        ] {
             limit.tidy(Instant::now());
         }
         self.guesses.tidy(Instant::now());
@@ -295,6 +304,8 @@ async fn guard(
         &app.sign_in_limit
     } else if still_here {
         &app.here_limit
+    } else if path == live::STATUS {
+        &app.status_limit
     } else {
         &app.other_limit
     };

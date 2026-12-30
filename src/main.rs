@@ -1312,7 +1312,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = desktop_app(
         address.to_string(),
         catalog,
-        telemetry,
+        telemetry.clone(),
         &shared_plan,
         sharing,
         &updater,
@@ -1322,6 +1322,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Star Map Companion → {url}");
     updater.start();
     community.start();
+    community.share(&telemetry);
     let quit = async {
         if no_tray {
             std::future::pending::<()>().await;
@@ -1333,6 +1334,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             () = quit => false,
             () = updater.restart_requested() => true,
         };
+        // The party shouldn't see for longer where the player was.
+        community.close().await;
         // Answer the devices that wait for a change to the plan.
         shared_plan.close();
         restart

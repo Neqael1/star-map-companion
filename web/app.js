@@ -334,6 +334,10 @@ function routeRequest(missions, extra = {}) {
   };
 }
 
+/** Where the others in the player's party are, as far as they share it. */
+let partyMembers = [];
+const knownPlaces = new Map();
+
 const draw = createMap($("star-map"), (id) => {
   state.selected = id;
   renderMap();
@@ -348,6 +352,9 @@ function renderMap() {
   $("selection").hidden = !state.selected;
   $("selected-name").textContent = name(state.selected);
   $("selected-system").textContent = locations.get(state.selected)?.system ?? "";
+  const there = partyMembers.filter(({ location }) => location === state.selected).map(({ name }) => name);
+  $("selected-party").hidden = !there.length;
+  $("selected-party").textContent = "Party: " + there.join(", ");
   $("finish-selected").hidden = !cargoLocations.some(({ id }) => id === state.selected);
   draw({
     view: state.view,
@@ -357,7 +364,35 @@ function renderMap() {
     stops: state.plan?.visits.map(({ location, number, mapPath }) => ({ location, number, path: mapPath })) ?? [],
     nextVisit: nextDisplayVisit(state.plan?.visits ?? [])?.number,
     selected: state.selected,
+    members: partyMembers,
   });
+}
+
+/** Go to a place on the map, in the chart of its system. */
+function showOnMap(id) {
+  viewChosen = true;
+  state.view = locations.get(id).system;
+  state.selected = id;
+  location.hash = "map";
+  showView();
+  renderMap();
+  draw.focus(id);
+}
+
+/** The place on the map for the names the game gave. It is asked for again with every check, so answers are kept. */
+function placeOnMap(names) {
+  const key = names.join("\n");
+  if (!knownPlaces.has(key)) {
+    if (knownPlaces.size > 500) knownPlaces.clear();
+    knownPlaces.set(key, locations.get(resolveGameLocation(names, catalog.locations)) ?? null);
+  }
+  return knownPlaces.get(key);
+}
+
+function showPartyMembers(members) {
+  if (JSON.stringify(members) === JSON.stringify(partyMembers)) return;
+  partyMembers = members;
+  renderMap();
 }
 
 /** Open the chart of the route's system, or all systems when it crosses between them. */
@@ -903,15 +938,7 @@ function renderStop(visit, first, loading, navigation) {
       renderTask(visit, action, loading, visit === first && !navigation && visit.actions.length > 1)));
     body.append(tasks);
   }
-  const show = button("Show on map", () => {
-    viewChosen = true;
-    state.view = site.system;
-    state.selected = visit.location;
-    location.hash = "map";
-    showView();
-    renderMap();
-    draw.focus(visit.location);
-  }, "quiet");
+  const show = button("Show on map", () => showOnMap(visit.location), "quiet");
   show.setAttribute("aria-label", "Show " + site.name + " on the map");
   body.append(show);
   details.append(summary, body);
@@ -2099,7 +2126,12 @@ function bind() {
   bindMoves();
   bindRuns();
   bindUpdates();
-  bindCommunity({ hidden: pairedView || replayView });
+  bindCommunity({
+    hidden: pairedView || replayView,
+    locate: placeOnMap,
+    showPlace: showOnMap,
+    onMap: showPartyMembers,
+  });
   $("choose-ship").addEventListener("click", () => {
     $("cargo-ship").focus();
     try {

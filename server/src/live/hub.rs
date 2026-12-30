@@ -1,6 +1,9 @@
 //! Who is online and who is in which party. Nothing here waits or reads the
 //! clock: every step is told what time it is.
 
+mod squads;
+mod status;
+
 use std::{
     collections::{BTreeMap, HashMap},
     convert::Infallible,
@@ -9,8 +12,13 @@ use std::{
 };
 
 use serde::Serialize;
-use tokio::{sync::oneshot, time::Instant};
+use tokio::{
+    sync::{Notify, oneshot},
+    time::Instant,
+};
 
+use self::squads::Squad;
+pub use self::status::Status;
 use crate::{
     problem::Problem,
     secrets::Hash,
@@ -35,6 +43,12 @@ type Guesses = Allowance<10, 60>;
 /// How often a member may stop appearing offline. Everybody who is online is
 /// told of it, so this must not go on and on.
 type Shows = Allowance<5, 60>;
+/// How often a member may tell their party of another ship or place.
+type Statuses = Allowance<10, 3>;
+/// How often somebody may change squads. To make ten, name who leads each and
+/// sort fifty members takes 70, so there is room to change one's mind. Whoever
+/// goes on and on is slowed down to what the streams of a party hardly notice.
+type SquadChanges = Allowance<120, 5>;
 
 type Id = Arc<str>;
 
@@ -52,12 +66,15 @@ pub struct Who {
 pub struct Opened {
     pub number: u64,
     pub ended: oneshot::Receiver<Infallible>,
+    /// Told when only the reader's party has something new.
+    pub news: Arc<Notify>,
 }
 
 struct Stream {
     number: u64,
     /// When its app last said that it is there. Browsers aren't asked to.
     heard: Option<Instant>,
+    news: Arc<Notify>,
     /// Dropped to end the stream.
     _open: oneshot::Sender<Infallible>,
 }
@@ -70,6 +87,15 @@ struct Device {
     streams: Vec<Stream>,
     /// After its last stream closed.
     online_until: Option<Instant>,
+    /// What it shares with the party.
+    status: Option<Arc<Status>>,
+}
+
+impl Device {
+    /// When it counts as gone, if it has no stream.
+    fn gone_at(&self) -> Option<Instant> {
+        self.online_until.filter(|_| self.streams.is_empty())
+    }
 }
 
 /// What each account may do `MOST` times at once. One time comes back every
@@ -143,6 +169,7 @@ impl Member {
                 web: who.web,
                 streams: Vec::new(),
                 online_until: None,
+                status: None,
             });
             self.devices.len() - 1
         });
@@ -168,13 +195,37 @@ impl Member {
             !(was_last && device.web)
         });
     }
+
+    fn forget_status(&mut self) {
+        for device in &mut self.devices {
+            device.status = None;
+        }
+    }
+}
+
+struct InParty {
+    id: Id,
+    name: String,
+    squad: Option<Id>,
+}
+
+impl InParty {
+    fn new(id: Id, name: String) -> Self {
+        Self {
+            id,
+            name,
+            squad: None,
+        }
+    }
 }
 
 struct Party {
     code: String,
     leader: Id,
     /// The one who has been there longest comes first.
-    members: Vec<(Id, String)>,
+    members: Vec<InParty>,
+    /// In the order they were made.
+    squads: Vec<Squad>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -182,6 +233,8 @@ pub struct ShownMember {
     id: Id,
     name: String,
     online: bool,
+    squad: Option<Id>,
+    status: Option<Arc<Status>>,
 }
 
 /// A party as its members see it.
@@ -189,6 +242,7 @@ pub struct ShownMember {
 pub struct ShownParty {
     code: String,
     leader: Id,
+    squads: Vec<Squad>,
     members: Vec<ShownMember>,
 }
 
@@ -203,6 +257,22 @@ pub struct State {
     party: Option<ShownParty>,
 }
 
+impl State {
+    /// Whether all that is new since `told` is where members of the party are
+    /// and in which ship. That somebody shares it no longer can't wait.
+    pub fn may_wait(&self, told: &Self) -> bool {
+        let mut expected = told.clone();
+        if let (Some(old), Some(new)) = (&mut expected.party, &self.party) {
+            for (old, new) in old.members.iter_mut().zip(&new.members) {
+                if new.status.is_some() {
+                    old.status = new.status.clone();
+                }
+            }
+        }
+        expected == *self
+    }
+}
+
 #[derive(Default)]
 pub struct Hub {
     /// Only those who are online, watch or belong to a party.
@@ -210,6 +280,8 @@ pub struct Hub {
     parties: HashMap<u64, Party>,
     guesses: Guesses,
     shows: Shows,
+    statuses: Statuses,
+    squad_changes: SquadChanges,
     /// Numbers streams and parties.
     count: u64,
     closed: bool,
@@ -222,6 +294,12 @@ impl Hub {
         for (id, member) in &mut self.members {
             for number in member.silent(now) {
                 member.close(number, now);
+            }
+            for device in &mut member.devices {
+                // Another device may keep the member online, but not this.
+                if device.gone_at().is_some_and(|at| at <= now) {
+                    device.status = None;
+                }
             }
             member.offline_since = if member.is_online(now) {
                 None
@@ -246,14 +324,18 @@ impl Hub {
         });
         self.guesses.settle(now);
         self.shows.settle(now);
+        self.statuses.settle(now);
+        self.squad_changes.settle(now);
     }
 
     /// When time alone will change something. Only right after `settle`.
     pub fn next(&self) -> Option<Instant> {
-        let devices = self.members.values().flat_map(|member| &member.devices);
-        let heard = devices.flat_map(|device| device.streams.iter().filter_map(|it| it.heard));
+        let devices = || self.members.values().flat_map(|member| &member.devices);
+        let heard = devices().flat_map(|device| device.streams.iter().filter_map(|it| it.heard));
         let silent = heard.map(|at| at + SILENCE);
-        silent.chain(self.next_to_leave()).min()
+        let sharing = devices().filter(|device| device.status.is_some());
+        let gone = sharing.filter_map(Device::gone_at);
+        silent.chain(gone).chain(self.next_to_leave()).min()
     }
 
     /// When the next one goes offline or leaves their party without a stream.
@@ -311,13 +393,19 @@ impl Hub {
             member.close(*oldest, now);
         }
         let (open, ended) = oneshot::channel();
+        let news = Arc::new(Notify::new());
         let stream = Stream {
             number,
             heard: (!who.web).then_some(now),
+            news: news.clone(),
             _open: open,
         };
         member.device(who).streams.push(stream);
-        Ok(Opened { number, ended })
+        Ok(Opened {
+            number,
+            ended,
+            news,
+        })
     }
 
     pub fn close(&mut self, account: &str, number: u64, now: Instant) {
@@ -349,6 +437,7 @@ impl Hub {
                     .retain(|device| !(device.web && has_ended(device)));
                 for device in member.devices.iter_mut().filter(|device| has_ended(device)) {
                     device.session = None;
+                    device.status = None;
                     if !device.streams.is_empty() {
                         device.streams.clear();
                         device.online_until = Some(now + GRACE);
@@ -428,14 +517,18 @@ impl Hub {
             let member = self.members.get(id);
             member.is_some_and(|member| member.offline_since.is_none())
         };
-        let members = party.members.iter().map(|(id, name)| ShownMember {
-            id: id.clone(),
-            name: name.clone(),
-            online: online(id),
+        let status = |id: &Id| self.members.get(id)?.status().cloned();
+        let members = party.members.iter().map(|member| ShownMember {
+            id: member.id.clone(),
+            name: member.name.clone(),
+            online: online(&member.id),
+            squad: member.squad.clone(),
+            status: status(&member.id),
         });
         ShownParty {
             code: party.code.clone(),
             leader: party.leader.clone(),
+            squads: party.squads.clone(),
             members: members.collect(),
         }
     }
@@ -491,7 +584,8 @@ impl Hub {
         let party = Party {
             code: self.unused_code(),
             leader: who.account.clone(),
-            members: vec![(who.account.clone(), name)],
+            members: vec![InParty::new(who.account.clone(), name)],
+            squads: Vec::new(),
         };
         self.parties.insert(number, party);
         self.enter(who, number);
@@ -530,7 +624,7 @@ impl Hub {
         }
         self.leave(&who.account, now);
         if let Some(party) = self.parties.get_mut(&number) {
-            party.members.push((who.account.clone(), name));
+            party.members.push(InParty::new(who.account.clone(), name));
             self.enter(who, number);
         }
         Ok(())
@@ -539,21 +633,27 @@ impl Hub {
     /// Leave the party, if there is one. It ends with its last member.
     pub fn leave(&mut self, account: &str, now: Instant) {
         let member = self.members.get_mut(account);
-        let Some(number) = member.and_then(|member| member.party.take()) else {
+        let left = member.and_then(|member| {
+            // It was only meant for this party.
+            member.forget_status();
+            member.party.take()
+        });
+        let Some(number) = left else {
             return;
         };
         let Some(party) = self.parties.get_mut(&number) else {
             return;
         };
-        party.members.retain(|(id, _)| **id != *account);
-        let Some((longest, _)) = party.members.first() else {
+        party.members.retain(|member| *member.id != *account);
+        party.check_leads();
+        let Some(longest) = party.members.first() else {
             self.parties.remove(&number);
             return;
         };
         if *party.leader == *account {
             let online = |id: &Id| self.members.get(id).is_some_and(|it| it.is_online(now));
-            let mut ids = party.members.iter().map(|(id, _)| id);
-            party.leader = ids.find(|id| online(id)).unwrap_or(longest).clone();
+            let mut ids = party.members.iter().map(|member| &member.id);
+            party.leader = ids.find(|id| online(id)).unwrap_or(&longest.id).clone();
         }
     }
 
@@ -567,7 +667,7 @@ impl Hub {
             ));
         }
         // The same for everybody else, whether or not there is such an account.
-        if !party.members.iter().any(|(member, _)| **member == *id) {
+        if !party.members.iter().any(|member| *member.id == *id) {
             return Err(Problem::NotFound);
         }
         self.leave(id, now);
@@ -578,7 +678,7 @@ impl Hub {
 
     pub fn lead(&mut self, by: &str, id: &str) -> Result<(), Problem> {
         let party = self.led_by(by)?;
-        let mut ids = party.members.iter().map(|(id, _)| id);
+        let mut ids = party.members.iter().map(|member| &member.id);
         let next = ids.find(|member| ***member == *id);
         party.leader = next.ok_or(Problem::NotFound)?.clone();
         Ok(())
@@ -591,9 +691,9 @@ impl Hub {
     /// Somebody may have a new name, or one that looks like another's.
     pub fn rename(&mut self, names: &HashMap<String, String>) {
         let members = self.parties.values_mut().flat_map(|it| &mut it.members);
-        for (id, name) in members {
-            if let Some(new) = names.get(&**id) {
-                *name = new.clone();
+        for member in members {
+            if let Some(new) = names.get(&*member.id) {
+                member.name = new.clone();
             }
         }
     }

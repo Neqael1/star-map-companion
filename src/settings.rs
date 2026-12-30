@@ -17,6 +17,10 @@ static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 struct Settings {
     game_log: Option<PathBuf>,
     auto_update: bool,
+    /// For which account of which community the player's party may see their ship
+    /// and where they are, in a form that doesn't tell which one it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shares_as: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     community: Option<Community>,
     /// Kept as found, so going back a version does not lose newer settings.
@@ -51,6 +55,7 @@ impl Default for Settings {
         Self {
             game_log: None,
             auto_update: true,
+            shares_as: None,
             community: None,
             other: serde_json::Map::new(),
         }
@@ -124,6 +129,23 @@ pub fn set_auto_update(file: &Path, automatic: bool) -> Result<(), String> {
         .map_err(|_| "Could not access the update setting.")?;
     let mut settings = load_from(file)?;
     settings.auto_update = automatic;
+    save_to(file, &settings)
+}
+
+/// Only what the player has switched on, so a file that can't be read is a "no".
+pub fn shares_as(file: &Path) -> Option<String> {
+    load_from(file).ok()?.shares_as
+}
+
+pub fn set_shares_as(file: &Path, account: Option<String>) -> Result<(), String> {
+    let _lock = SETTINGS_LOCK
+        .lock()
+        .map_err(|_| "Could not access the community setting.")?;
+    let mut settings = load_from(file)?;
+    if settings.shares_as == account {
+        return Ok(());
+    }
+    settings.shares_as = account;
     save_to(file, &settings)
 }
 
@@ -351,6 +373,28 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_shared_until_the_player_says_so() {
+        let file = file("share");
+        let (nobody, mira) = (None, Some("mira".to_owned()));
+        assert_eq!(shares_as(&file), nobody, "no file yet");
+        // As 0.9.0 leaves it.
+        let before = r#"{"game_log": null, "auto_update": false, "community": {
+            "address": "https://community.example", "name": "Example", "account": null}}"#;
+        fs::write(&file, before).unwrap();
+        assert_eq!(shares_as(&file), nobody);
+        set_auto_update(&file, true).unwrap();
+        assert_eq!(shares_as(&file), nobody);
+        set_shares_as(&file, mira.clone()).unwrap();
+        assert_eq!(shares_as(&file), mira);
+        set_community(&file, None).unwrap();
+        assert_eq!(shares_as(&file), mira);
+        set_shares_as(&file, None).unwrap();
+        assert_eq!(shares_as(&file), nobody);
+        assert!(!fs::read_to_string(&file).unwrap().contains("shares_as"));
+        assert!(auto_update(&file));
+    }
+
+    #[test]
     fn a_sign_in_remembered_by_0_7_0_still_loads() {
         let file = file("before-ranks");
         fs::write(
@@ -374,7 +418,10 @@ mod tests {
         assert!(set_auto_update(&file, true).is_err());
         assert_eq!(community(&file), None);
         assert!(set_community(&file, None).is_err());
-        assert!(!load_or_replace(&file).auto_update, "replacing it");
+        assert_eq!(shares_as(&file), None);
+        assert!(set_shares_as(&file, Some("mira".into())).is_err());
+        let replacing = load_or_replace(&file);
+        assert!(!replacing.auto_update && replacing.shares_as.is_none());
         assert_eq!(fs::read_to_string(&file).unwrap(), "{");
     }
 }

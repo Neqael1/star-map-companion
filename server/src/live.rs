@@ -26,15 +26,15 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use hyper::body::{Bytes, Frame};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tokio::{
     select,
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant, sleep, sleep_until, timeout},
 };
 
-use self::hub::{Hub, Opened, ShownParty, Who};
+use self::hub::{Hub, Opened, ShownParty, State as Told, Status, Who};
 use crate::{
     caller::Caller,
     problem::Problem,
@@ -50,6 +50,9 @@ const STREAMS: usize = if cfg!(test) { 40 } else { 400 };
 const PING: Duration = Duration::from_secs(25);
 /// What changes within this time is told together.
 const TOGETHER: Duration = Duration::from_millis(300);
+/// The same for ships and places alone. They change often, and each time the
+/// whole party is told everything, over a connection that may be somebody's home.
+const STATUSES_TOGETHER: Duration = Duration::from_secs(2);
 /// How often to see for certain that the session hasn't ended.
 const RECHECK: Duration = Duration::from_secs(5 * 60);
 /// For a reader to take the next line. Nothing piles up meanwhile.
@@ -57,7 +60,8 @@ const STALLED: Duration = Duration::from_secs(30);
 
 pub struct Live {
     hub: Mutex<Hub>,
-    /// Told after every change, whoever it concerns.
+    /// Told after every change, whoever it concerns. Only what members share with
+    /// their party is told to the streams of that party alone.
     changed: watch::Sender<()>,
     seats: Arc<Semaphore>,
 }
@@ -160,17 +164,26 @@ impl Live {
 
 /// Where an app says that it is still there.
 pub const HERE: &str = "/v1/live/here";
+/// Where an app says which ship the player controls and where they are.
+pub const STATUS: &str = "/v1/live/status";
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         // Or asking for nothing but the headers would open a stream too.
         .route("/v1/live", get(watch_live).head(async || Problem::NotFound))
         .route(HERE, post(still_here))
+        .route(STATUS, put(set_status))
         .route("/v1/live/visible", put(set_visible))
         .route("/v1/party", post(make_party).delete(leave_party))
         .route("/v1/party/join", post(join_party))
         .route("/v1/party/members/{id}", delete(remove_from_party))
+        .route("/v1/party/members/{id}/squad", put(put_in_squad))
         .route("/v1/party/leader", put(make_leader))
+        .route("/v1/party/squads", post(make_squad))
+        .route(
+            "/v1/party/squads/{id}",
+            put(change_squad).delete(delete_squad),
+        )
 }
 
 /// Closes its stream when it is dropped, whatever the reason.
@@ -261,28 +274,60 @@ async fn watch_live(
 /// Write to a stream until it ends, from here or from the other side.
 async fn follow(app: Arc<App>, caller: Caller, mut watching: Watching, lines: mpsc::Sender<Bytes>) {
     let (live, who) = (watching.live.clone(), watching.who.clone());
+    let news = watching.stream.news.clone();
     select! {
         _ = &mut watching.stream.ended => {}
         () = lines.closed() => {}
-        () = write(&app, caller, &live, &who, &lines) => {}
+        () = write(&app, caller, &live, &who, &news, &lines) => {}
     }
 }
 
-async fn write(app: &App, caller: Caller, live: &Live, who: &Who, lines: &mpsc::Sender<Bytes>) {
+/// Something is new since the reader was told: wait for what else is. Not for
+/// long, unless it is only about where others are.
+async fn gather(
+    live: &Live,
+    account: &str,
+    told: &Told,
+    changed: &mut watch::Receiver<()>,
+    news: &Notify,
+) {
+    let latest = Instant::now() + STATUSES_TOGETHER;
+    let may_wait = || {
+        let state = live.hub().view(account);
+        state.is_some_and(|state| state.may_wait(told))
+    };
+    while may_wait() {
+        select! {
+            _ = changed.changed() => {}
+            () = news.notified() => {}
+            () = sleep_until(latest) => return,
+        }
+    }
+    sleep(TOGETHER).await;
+}
+
+async fn write(
+    app: &App,
+    caller: Caller,
+    live: &Live,
+    who: &Who,
+    news: &Notify,
+    lines: &mpsc::Sender<Bytes>,
+) {
     let (account, session) = (&*who.account, who.session);
     let send = async |line: Vec<u8>| {
         let sent = timeout(STALLED, lines.send(line.into())).await;
         matches!(sent, Ok(Ok(())))
     };
     let mut changed = live.changed.subscribe();
-    let mut told = None;
+    let mut told: Option<Told> = None;
     let mut ping = Instant::now() + PING;
     let mut check = Instant::now() + RECHECK;
     loop {
         changed.borrow_and_update();
         let mut state = live.hub().view(account);
-        if told.is_some() && state != told {
-            sleep(TOGETHER).await;
+        if let Some(told) = told.as_ref().filter(|told| state.as_ref() != Some(told)) {
+            gather(live, account, told, &mut changed, news).await;
             changed.borrow_and_update();
             state = live.hub().view(account);
         }
@@ -300,6 +345,7 @@ async fn write(app: &App, caller: Caller, live: &Live, who: &Who, lines: &mpsc::
         }
         select! {
             _ = changed.changed() => {}
+            () = news.notified() => {}
             () = sleep_until(ping) => {
                 if !send(b"{\"type\":\"ping\"}\n".to_vec()).await {
                     return;
@@ -357,6 +403,43 @@ async fn set_visible(
     Ok(StatusCode::NO_CONTENT)
 }
 
+const NOT_FOR_BROWSERS: Problem =
+    Problem::NotAllowed("Parties are only for Star Map Companion, not for the browser.");
+
+/// For what may be null but not left out.
+fn given<'de, T: Deserialize<'de>, D: Deserializer<'de>>(from: D) -> Result<T, D::Error> {
+    T::deserialize(from)
+}
+
+#[derive(Deserialize)]
+struct NewStatus {
+    #[serde(deserialize_with = "given")]
+    status: Option<Status>,
+}
+
+/// Never written down anywhere, neither in the database nor in the log.
+async fn set_status(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    request: Request,
+) -> Result<StatusCode, Problem> {
+    let account = app
+        .signed_in(caller, |_, account, _| Ok(account.id))
+        .await?;
+    let Caller::App(session) = caller else {
+        return Err(NOT_FOR_BROWSERS);
+    };
+    let NewStatus { status } = body(request).await?;
+    let status = status.map(Status::checked).transpose()?;
+    // If the session has ended meanwhile, the hub doesn't know it any more.
+    let mut hub = app.store().live().hub();
+    match status {
+        Some(status) => hub.share(&account, &session, status, Instant::now())?,
+        None => hub.stop_sharing(&account, &session),
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Do `work` with the caller's party. It is told their name as others see it.
 async fn in_party<T: Send + 'static>(
     app: &App,
@@ -367,9 +450,7 @@ async fn in_party<T: Send + 'static>(
     let web = matches!(caller, Caller::Web(_));
     app.signed_in(caller, move |database, account, session| {
         if web {
-            return Err(Problem::NotAllowed(
-                "Parties are only for Star Map Companion, not for the browser.",
-            ));
+            return Err(NOT_FOR_BROWSERS);
         }
         let who = who(database, &account, session, web)?;
         let names = database.shown_names()?;
@@ -454,6 +535,87 @@ async fn make_leader(
     let NewLeader { id } = body(request).await?;
     change_party(&app, caller, move |hub, who, _, _| {
         hub.lead(&who.account, &id)
+    })
+    .await
+}
+
+async fn change_squads(
+    app: &App,
+    caller: Caller,
+    work: impl FnOnce(&mut Hub, &str) -> Result<(), Problem> + Send + 'static,
+) -> Result<Json<ShownParty>, Problem> {
+    change_party(app, caller, |hub, who, _, now| {
+        hub.change_squads(&who.account, now, work)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct NewSquad {
+    name: String,
+}
+
+async fn make_squad(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    request: Request,
+) -> Result<Json<ShownParty>, Problem> {
+    app.may_ask(caller, |_| Ok(())).await?;
+    let NewSquad { name } = body(request).await?;
+    change_squads(&app, caller, move |hub, by| hub.make_squad(by, &name)).await
+}
+
+#[derive(Deserialize)]
+struct SquadChange {
+    name: Option<String>,
+    /// Nobody leads it with null, and nothing changes if it is left out.
+    #[serde(default, deserialize_with = "some")]
+    lead: Option<Option<String>>,
+}
+
+fn some<'de, T: Deserialize<'de>, D: Deserializer<'de>>(from: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(from).map(Some)
+}
+
+async fn change_squad(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Id(id): Id,
+    request: Request,
+) -> Result<Json<ShownParty>, Problem> {
+    app.may_ask(caller, |_| Ok(())).await?;
+    let SquadChange { name, lead } = body(request).await?;
+    change_squads(&app, caller, move |hub, by| {
+        let lead = lead.as_ref().map(Option::as_deref);
+        hub.change_squad(by, &id, name.as_deref(), lead)
+    })
+    .await
+}
+
+async fn delete_squad(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Id(id): Id,
+) -> Result<Json<ShownParty>, Problem> {
+    change_squads(&app, caller, move |hub, by| hub.delete_squad(by, &id)).await
+}
+
+#[derive(Deserialize)]
+struct ToSquad {
+    #[serde(deserialize_with = "given")]
+    squad: Option<String>,
+}
+
+async fn put_in_squad(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Id(id): Id,
+    request: Request,
+) -> Result<Json<ShownParty>, Problem> {
+    app.may_ask(caller, |_| Ok(())).await?;
+    let ToSquad { squad } = body(request).await?;
+    change_squads(&app, caller, move |hub, by| {
+        hub.put_in_squad(by, &id, squad.as_deref())
     })
     .await
 }

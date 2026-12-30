@@ -7,6 +7,7 @@
 //! page, a paired phone, a log or an error. It is kept in the system keyring.
 //! Everything else in the companion works without any of this.
 mod live;
+mod share;
 
 use std::{
     path::PathBuf,
@@ -258,6 +259,7 @@ struct Inner {
     /// Told when the background check has something new to wait for.
     wake: Notify,
     live: live::Live,
+    share: share::Share,
 }
 
 #[derive(Serialize)]
@@ -291,6 +293,14 @@ impl Trouble {
     fn into_message(self) -> String {
         match self {
             Self::Unreachable(message) | Self::Refused { message, .. } => message,
+        }
+    }
+
+    /// For how long the server asked to be left alone.
+    fn wait(&self) -> Option<Duration> {
+        match self {
+            Self::Unreachable(_) => None,
+            Self::Refused { wait, .. } => *wait,
         }
     }
 
@@ -510,6 +520,7 @@ impl Community {
                 }
             });
         }
+        let share = share::Share::new(settings.as_deref());
         Self(Arc::new(Inner {
             port,
             settings,
@@ -520,6 +531,7 @@ impl Community {
             asked: AsyncMutex::new(None),
             wake: Notify::new(),
             live: live::Live::default(),
+            share,
         }))
     }
 
@@ -1198,6 +1210,7 @@ impl Community {
     async fn sign_out(&self, everywhere: bool) {
         // Just after the start, the key to tell it with may be moments away.
         let _ = self.key().await;
+        let seen = self.0.share.may_be_seen();
         let (session, turn) = {
             let mut state = self.state();
             let Some(session) = state.session.take() else {
@@ -1223,6 +1236,7 @@ impl Community {
             }
             None => Err(Trouble::Unreachable(String::new())),
         };
+        let unheard = (told.as_ref()).is_err_and(|trouble| trouble.code() != "signed_out");
         let message = match told {
             Ok(()) => kept.err(),
             Err(trouble) if trouble.code() == "signed_out" => kept.err().or(everywhere.then_some(
@@ -1235,9 +1249,16 @@ impl Community {
                 "You're signed out on this computer, but the server couldn't be told. To end this sign-in there too, sign in again later and sign out everywhere.",
             ),
         };
+        let mut message = message.map(str::to_owned);
+        if unheard
+            && seen
+            && let Some(message) = &mut message
+        {
+            *message = format!("{message} {}", share::STILL_SEEN);
+        }
         let mut state = self.state();
         if state.turn == turn {
-            state.message = message.map(str::to_owned);
+            state.message = message;
         }
     }
 
@@ -1295,6 +1316,9 @@ impl Community {
     }
 }
 
+/// Up to here, a wait is a few seconds.
+const A_MOMENT: Duration = Duration::from_secs(10);
+
 /// `None` if this isn't an answer from a community server, but for example a
 /// login page in front of it.
 fn refusal(status: StatusCode, answer: &Value, wait: Option<Duration>) -> Option<Trouble> {
@@ -1315,6 +1339,9 @@ fn refusal(status: StatusCode, answer: &Value, wait: Option<Duration>) -> Option
         "blocked" => "You were removed from this community, so you can't join it again.",
         "code_invalid" => TOO_LATE,
         "signed_out" => "Your sign-in has ended. Sign in again.",
+        "rate_limited" if wait.is_some_and(|wait| wait <= A_MOMENT) => {
+            "That was too often for the server. Wait a few seconds and try again."
+        }
         "rate_limited" => "That was too often for the server. Wait a minute and try again.",
         _ if theirs.is_empty() => "The community server refused this.",
         _ => &theirs,
@@ -1750,6 +1777,7 @@ async fn read_log(
 #[cfg(test)]
 mod tests {
     mod live;
+    mod share;
 
     use super::*;
     use crate::{
@@ -2547,7 +2575,7 @@ mod tests {
         assert_eq!(app.keyring.uses.load(Ordering::SeqCst), 0);
     }
 
-    const ROUTES: [(&str, &str); 31] = [
+    const ROUTES: [(&str, &str); 36] = [
         ("GET", "/api/community"),
         ("DELETE", "/api/community"),
         ("POST", "/api/community/sign-in"),
@@ -2573,6 +2601,11 @@ mod tests {
         ("GET", "/api/community/log?before=41"),
         ("GET", "/api/community/live"),
         ("PUT", "/api/community/live/visible"),
+        ("PUT", "/api/community/live/share"),
+        ("POST", "/api/community/party/squads"),
+        ("PUT", "/api/community/party/squads/s1"),
+        ("DELETE", "/api/community/party/squads/s1"),
+        ("PUT", "/api/community/party/members/a2/squad"),
         ("POST", "/api/community/party"),
         ("DELETE", "/api/community/party"),
         ("POST", "/api/community/party/join"),

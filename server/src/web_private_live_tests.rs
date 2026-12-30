@@ -321,3 +321,31 @@ async fn a_party_whose_only_member_is_gone_after_a_new_password_is_over() {
     joined.is_error(400, "bad_request");
     drop(app);
 }
+
+#[tokio::test]
+async fn a_new_password_ends_at_once_what_the_app_has_shared() {
+    let mut scene = scene().await;
+    let Scene {
+        community,
+        people,
+        browsers,
+        watcher,
+        ..
+    } = &mut scene;
+    let status = json!({ "ship": null, "place": ["Lorville"] });
+    community.share(&people[1], status.clone()).await;
+    let shares = |party: &Value| party["members"][1]["status"] == status;
+    watcher.party_until(shares).await;
+    // Hashing takes real time, in which the clock would run away.
+    tokio::time::resume();
+    let body = json!({ "current": SECRET, "new": OTHER });
+    let answer = community.post(PAGES[3], &browsers[1], body).await;
+    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text);
+    tokio::time::pause();
+    let started = Clock::now();
+    let party = watcher.party_until(|party| !shares(party)).await;
+    assert!(started.elapsed() < SECOND);
+    // Only that: they still have their place, and the grace to come back.
+    assert_eq!(party["members"][1]["status"], Value::Null);
+    assert_eq!(party["members"][1]["online"], true);
+}

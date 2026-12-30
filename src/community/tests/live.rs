@@ -16,6 +16,8 @@ pub struct Script {
     opened: usize,
     /// What it says to an app that is still there, instead of that all is well.
     here: Option<(u16, Value)>,
+    /// What it answers to a ship and a place, instead of accepting them.
+    pub status: Option<Fault>,
 }
 
 struct Lines(mpsc::UnboundedReceiver<Bytes>);
@@ -37,6 +39,27 @@ fn party(leader: &str) -> Value {
         {"id": "a1", "name": "Mira", "online": true},
         {"id": "a2", "name": "B\u{202e}o", "online": false},
     ]})
+}
+
+/// The party on a server that knows squads, with what it shows of the player.
+pub fn squads(status: Value) -> Value {
+    json!({"code": "7KQ2MX", "leader": "a1",
+    "squads": [{"id": "s1", "name": "Al\u{202e}pha", "lead": "a2"}, {"id": "s2", "name": "Bravo", "lead": null}],
+    "members": [
+        {"id": "a1", "name": "Mira", "online": true, "squad": null, "status": status},
+        {"id": "a2", "name": "Bo", "online": true, "squad": "s1",
+            "status": {"ship": null, "place": ["Stanton", "Lor\u{7}ville"]}},
+    ]})
+}
+
+/// What the page is told of sharing while it is off.
+pub fn off(state: &str) -> Value {
+    json!({"on": false, "state": state, "lingering": false, "elsewhere": false})
+}
+
+pub fn state_with(party: Value) -> String {
+    let state = json!({"type": "state", "online": ["a1", "a2"], "visible": true, "party": party});
+    format!("{state}\n")
 }
 
 fn state(online: &[&str]) -> String {
@@ -65,6 +88,24 @@ impl Script {
                 let (status, answer) = self.here.clone().unwrap_or((200, json!({"open": true})));
                 json_answer(status, answer)
             }
+            "PUT /v1/live/status" => match &self.status {
+                None => StatusCode::NO_CONTENT.into_response(),
+                Some(Fault::Busy(seconds)) => {
+                    let wait = [(header::RETRY_AFTER, seconds.to_string())];
+                    let body = Json(json!({"error": "rate_limited", "message": "x"}));
+                    (StatusCode::TOO_MANY_REQUESTS, wait, body).into_response()
+                }
+                Some(Fault::Status(status, body)) => {
+                    (StatusCode::from_u16(*status).unwrap(), *body).into_response()
+                }
+                Some(_) => unreachable!("not scripted"),
+            },
+            "POST /v1/party/squads" | "DELETE /v1/party/squads/s1" => {
+                json_answer(200, squads(json!(null)))
+            }
+            "PUT /v1/party/squads/s1" | "PUT /v1/party/members/a2/squad" => {
+                json_answer(200, squads(json!(null)))
+            }
             "PUT /v1/live/visible" | "DELETE /v1/party" => StatusCode::NO_CONTENT.into_response(),
             "POST /v1/party" | "POST /v1/party/join" => json_answer(200, party("a1")),
             "PUT /v1/party/leader" => json_answer(200, party("a2")),
@@ -77,41 +118,41 @@ impl Script {
 
 impl Fake {
     /// A server that has the live connection and greets with this.
-    async fn live(greeting: &str) -> Self {
+    pub async fn live(greeting: &str) -> Self {
         let fake = Self::start().await;
         fake.greet(greeting);
         fake
     }
 
-    fn greet(&self, greeting: &str) {
+    pub fn greet(&self, greeting: &str) {
         let mut script = self.script();
         script.live.known = true;
         script.live.greeting = greeting.into();
     }
 
-    fn say(&self, line: &str) {
+    pub fn say(&self, line: &str) {
         for stream in &self.script().live.streams {
             let _ = stream.send(line.to_owned().into());
         }
     }
 
-    fn hang_up(&self) {
+    pub fn hang_up(&self) {
         self.script().live.streams.clear();
     }
 
     /// Streams that the companion hasn't closed.
-    fn open_streams(&self) -> usize {
+    pub fn open_streams(&self) -> usize {
         let script = self.script();
         let streams = script.live.streams.iter();
         streams.filter(|stream| !stream.is_closed()).count()
     }
 
-    fn opened(&self) -> usize {
+    pub fn opened(&self) -> usize {
         self.script().live.opened
     }
 }
 
-async fn eventually(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
+pub async fn eventually(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
     let waiting = async {
         while !is_so().await {
             sleep(Duration::from_millis(5)).await;
@@ -122,7 +163,7 @@ async fn eventually(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
 }
 
 impl App {
-    async fn live(&self) -> Value {
+    pub async fn live(&self) -> Value {
         self.act("GET", "/api/community/live", Value::Null).await
     }
 
@@ -135,7 +176,7 @@ impl App {
         eventually("online", async || self.online().await == expected).await;
     }
 
-    async fn signed_in_live(name: &str, fake: &Fake) -> Self {
+    pub async fn signed_in_live(name: &str, fake: &Fake) -> Self {
         let app = Self::new(name);
         app.community.start();
         app.sign_in(fake).await;
@@ -151,7 +192,8 @@ async fn what_the_server_says_reaches_the_page() {
     assert_eq!(app.live().await, Value::Null);
     app.sign_in(&fake).await;
     app.sees(&["a1"]).await;
-    let expected = json!({"connected": true, "online": ["a1"], "visible": true, "party": null});
+    let expected = json!({"connected": true, "online": ["a1"], "visible": true, "party": null,
+        "me": "a1", "share": off("off")});
     assert_eq!(app.live().await, expected);
 
     // In pieces, two at once, and with what only later versions understand.
@@ -165,8 +207,10 @@ async fn what_the_server_says_reaches_the_page() {
     app.sees(&["a1", "a2"]).await;
     let live = app.live().await;
     assert_eq!(live["visible"], false);
-    assert_eq!(live["party"]["members"][1]["name"], "Bo");
-    assert!(live["ships"].is_null());
+    // Just as a server without squads says it.
+    let bo = json!({"id": "a2", "name": "Bo", "online": false});
+    assert_eq!(live["party"]["members"][1], bo);
+    assert!(live["party"].get("squads").is_none() && live["ships"].is_null());
     assert_eq!(fake.opened(), 1);
 }
 
@@ -267,6 +311,12 @@ async fn nonsense_never_reaches_the_page() {
     app.sees(&["a1"]).await;
     let mut long = party("a1");
     long["members"] = json!(vec![party("a1")["members"][0].clone(); PARTY_LIMIT + 1]);
+    let (mut many_squads, mut same_squad, mut odd_squad) = (party("a1"), party("a1"), party("a1"));
+    let squad = |id: String| json!({"id": id, "name": "x", "lead": null});
+    let many = (0..=SQUAD_LIMIT).map(|number| squad(format!("s{number}")));
+    many_squads["squads"] = many.collect();
+    same_squad["squads"] = json!([squad("s1".into()), squad("s1".into())]);
+    odd_squad["squads"] = json!([squad("../me".into())]);
     let with_party = |party: Value| {
         json!({"type": "state", "online": ["bad"], "visible": true, "party": party}).to_string()
     };
@@ -280,6 +330,9 @@ async fn nonsense_never_reaches_the_page() {
         with_party(json!({"code": "a b", "leader": "a1", "members": []})),
         with_party(json!({"code": "7KQ2MX", "leader": "../me", "members": []})),
         with_party(long),
+        with_party(many_squads),
+        with_party(same_squad),
+        with_party(odd_squad),
         state(&vec!["a1"; ONLINE_LIMIT + 1]),
         "x".repeat(LINE_LIMIT + 100_000),
     ] {

@@ -21,6 +21,8 @@ pub enum Problem {
     NotAllowed(&'static str),
     /// With the seconds to wait.
     RateLimited(u64),
+    /// The same, saying what was too often.
+    TooOften(&'static str, u64),
     NotFound,
     BadRequest(&'static str),
     Unavailable,
@@ -93,6 +95,7 @@ impl Problem {
                 "rate_limited",
                 "That was too often. Wait a moment and try again.",
             ),
+            Self::TooOften(message, _) => (StatusCode::TOO_MANY_REQUESTS, "rate_limited", message),
             Self::NotFound => (
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -110,7 +113,7 @@ impl Problem {
     /// Finish an answer that has the right status and body.
     pub fn answer(self, body: impl IntoResponse) -> Response {
         let mut response = (self.describe().0, body).into_response();
-        if let Self::RateLimited(seconds) = self {
+        if let Self::RateLimited(seconds) | Self::TooOften(_, seconds) = self {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, seconds.into());

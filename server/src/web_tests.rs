@@ -845,6 +845,7 @@ impl Community {
         let app = Arc::get_mut(&mut self.app).unwrap();
         app.other_limit = Limiter::new(slow(OTHER_CLIENT), slow(OTHER_NETWORK));
         app.here_limit = Limiter::new(slow(HERE_CLIENT), slow(HERE_NETWORK));
+        app.status_limit = Limiter::new(slow(HERE_CLIENT), slow(HERE_NETWORK));
     }
 }
 
@@ -1183,6 +1184,8 @@ async fn nothing_secret_is_written_down() {
 
 #[path = "web_live_tests.rs"]
 mod live;
+#[path = "web_party_tests.rs"]
+mod party;
 #[path = "web_portal_tests.rs"]
 mod portal;
 #[path = "web_private_tests.rs"]

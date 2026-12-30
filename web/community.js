@@ -136,7 +136,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap }) {
     say("community-name", view?.account?.name ?? "");
     say("community-server", view?.account?.server ?? "");
     say("community-role", view?.account?.role ?? "");
-    say("community-role-label", tabbed && status.account.role !== "owner" ? "Rank" : "Role");
+    say("community-role-label", view?.sections.length && status.account.role !== "owner" ? "Rank" : "Role");
     $("community-session-note").hidden = !view?.sessionNote;
     $("community-sign-out").hidden = !view?.signOut;
     $("community-sign-out-all").hidden = !view?.signOutEverywhere;
@@ -148,7 +148,9 @@ export function bindCommunity({ hidden, locate, showPlace, onMap }) {
     const signedIn = view?.account && status.state === "signed_in" ? status.account : null;
     const lists = tabbed ? !["online", "account"].includes(section) && section : view?.owner && "all";
     const identity = signedIn ? status.server.host + " " + signedIn.id : null;
-    live.show({ account: signedIn, identity, open: dialog.open, shown: dialog.open && tabbed && section === "online" });
+    // Sharing can be switched off even while the server is out of reach.
+    const own = view?.account ? status.account : null;
+    live.show({ account: own, identity: own && status.server.host + " " + own.id, open: dialog.open, shown: dialog.open && tabbed && section === "online" });
     panel.show({
       account: signedIn,
       identity,

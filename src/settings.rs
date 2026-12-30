@@ -17,8 +17,10 @@ static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 struct Settings {
     game_log: Option<PathBuf>,
     auto_update: bool,
-    /// Whether the player's party may see their ship and where they are.
-    share_with_party: bool,
+    /// For which account of which community the player's party may see their ship
+    /// and where they are, in a form that doesn't tell which one it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shares_as: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     community: Option<Community>,
     /// Kept as found, so going back a version does not lose newer settings.
@@ -53,7 +55,7 @@ impl Default for Settings {
         Self {
             game_log: None,
             auto_update: true,
-            share_with_party: false,
+            shares_as: None,
             community: None,
             other: serde_json::Map::new(),
         }
@@ -131,16 +133,19 @@ pub fn set_auto_update(file: &Path, automatic: bool) -> Result<(), String> {
 }
 
 /// Only what the player has switched on, so a file that can't be read is a "no".
-pub fn share_with_party(file: &Path) -> bool {
-    load_from(file).is_ok_and(|settings| settings.share_with_party)
+pub fn shares_as(file: &Path) -> Option<String> {
+    load_from(file).ok()?.shares_as
 }
 
-pub fn set_share_with_party(file: &Path, share: bool) -> Result<(), String> {
+pub fn set_shares_as(file: &Path, account: Option<String>) -> Result<(), String> {
     let _lock = SETTINGS_LOCK
         .lock()
         .map_err(|_| "Could not access the community setting.")?;
     let mut settings = load_from(file)?;
-    settings.share_with_party = share;
+    if settings.shares_as == account {
+        return Ok(());
+    }
+    settings.shares_as = account;
     save_to(file, &settings)
 }
 
@@ -370,20 +375,23 @@ mod tests {
     #[test]
     fn nothing_is_shared_until_the_player_says_so() {
         let file = file("share");
-        assert!(!share_with_party(&file), "no file yet");
+        let (nobody, mira) = (None, Some("mira".to_owned()));
+        assert_eq!(shares_as(&file), nobody, "no file yet");
         // As 0.9.0 leaves it.
         let before = r#"{"game_log": null, "auto_update": false, "community": {
             "address": "https://community.example", "name": "Example", "account": null}}"#;
         fs::write(&file, before).unwrap();
-        assert!(!share_with_party(&file));
+        assert_eq!(shares_as(&file), nobody);
         set_auto_update(&file, true).unwrap();
-        assert!(!share_with_party(&file));
-        set_share_with_party(&file, true).unwrap();
-        assert!(share_with_party(&file));
+        assert_eq!(shares_as(&file), nobody);
+        set_shares_as(&file, mira.clone()).unwrap();
+        assert_eq!(shares_as(&file), mira);
         set_community(&file, None).unwrap();
-        assert!(share_with_party(&file));
-        set_share_with_party(&file, false).unwrap();
-        assert!(!share_with_party(&file) && auto_update(&file));
+        assert_eq!(shares_as(&file), mira);
+        set_shares_as(&file, None).unwrap();
+        assert_eq!(shares_as(&file), nobody);
+        assert!(!fs::read_to_string(&file).unwrap().contains("shares_as"));
+        assert!(auto_update(&file));
     }
 
     #[test]
@@ -410,10 +418,10 @@ mod tests {
         assert!(set_auto_update(&file, true).is_err());
         assert_eq!(community(&file), None);
         assert!(set_community(&file, None).is_err());
-        assert!(!share_with_party(&file));
-        assert!(set_share_with_party(&file, true).is_err());
+        assert_eq!(shares_as(&file), None);
+        assert!(set_shares_as(&file, Some("mira".into())).is_err());
         let replacing = load_or_replace(&file);
-        assert!(!replacing.auto_update && !replacing.share_with_party);
+        assert!(!replacing.auto_update && replacing.shares_as.is_none());
         assert_eq!(fs::read_to_string(&file).unwrap(), "{");
     }
 }

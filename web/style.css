@@ -307,7 +307,7 @@ dialog::backdrop { background: #080b0ecc; }
 .community-block { display: grid; gap: 14px; &:not(:has(> :not([hidden]))) { display: none; } }
 .community-account { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 16px; margin: 0; dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; } }
 .community-confirm { display: grid; gap: 10px; padding: 12px 14px; border-radius: 8px; background: var(--raised); .button:not(.primary) { background: var(--hover); } }
-.community-row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.community-row-actions { display: flex; flex-wrap: wrap; gap: 8px; .note { align-self: center; margin: 0; } }
 .community-invite-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; input { width: 96px; } }
 /* As wide as the content below, which has more space at its right than the close button. */
 .community-tabs { flex: 1 0 100%; max-width: calc(100% - 8px); flex-wrap: wrap; order: 3; background: var(--ground); button { flex: 1 0 auto; padding-inline: 8px; } }

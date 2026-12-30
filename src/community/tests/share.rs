@@ -1,6 +1,6 @@
 //! What the party is told about the ship and the place, and when.
 
-use super::live::{eventually, squads, state_with};
+use super::live::{eventually, off, squads, state_with};
 use super::*;
 use crate::{
     community::share::*,
@@ -108,10 +108,7 @@ async fn nothing_is_sent_before_the_player_wants_it() {
     say(at_lorville("Mule"), Duration::ZERO);
     app.shares("off").await;
     sleep(A_WHILE).await;
-    assert_eq!(
-        app.live().await["share"],
-        json!({"on": false, "state": "off"})
-    );
+    assert_eq!(app.live().await["share"], off("off"));
     assert_eq!(fake.seen(STATUS), 0);
 }
 
@@ -346,7 +343,7 @@ async fn switching_it_off_takes_it_back_at_once() {
     let answer = app.share(false).await;
     // Not a moment later: the player has been told that it is off.
     assert_eq!(fake.statuses().last(), Some(&nothing()));
-    assert_eq!(answer["share"], json!({"on": false, "state": "off"}));
+    assert_eq!(answer["share"], off("off"));
     assert_eq!(answer["party"]["members"][0].get("status"), None);
     let sent = fake.statuses().len();
     say(at_lorville("Raft"), Duration::ZERO);
@@ -381,18 +378,25 @@ async fn whoever_could_not_stop_sharing_is_told_so_and_the_stream_is_closed() {
     fake.refuse_status(Some(Fault::Status(500, "oops")));
     let started = Instant::now();
     let problem = app.refused("PUT", SHARE, json!({"on": false})).await;
-    let truth = "your party may still see your ship and location for up to 30 more seconds.";
-    assert!(problem.ends_with(truth), "{problem}");
-    assert_eq!(app.live().await["share"]["on"], false);
-    // Without a stream, the server gives up on this device.
+    let truth = "Your party may still see your ship and location for up to 3 more minutes.";
+    assert!(problem.starts_with("Sharing is off now. ") && problem.ends_with(truth));
+    let share = app.live().await["share"].clone();
+    assert_eq!(
+        (&share["on"], &share["lingering"]),
+        (&json!(false), &json!(true))
+    );
+    // Without a stream, the server gives up on this device, even if it doesn't
+    // hear that the stream is closed.
     eventually("closed", async || fake.open_streams() == 0).await;
     let opened = fake.opened();
     eventually("opened", async || fake.opened() > opened).await;
-    assert!(started.elapsed() >= GONE, "{:?}", started.elapsed());
-    // It is still asked to show nothing, and never anything else.
-    fake.refuse_status(None);
-    let tried = fake.statuses().len();
-    eventually("told", async || fake.statuses().len() > tried).await;
+    assert!(started.elapsed() >= FORGOTTEN, "{:?}", started.elapsed());
+    eventually("over", async || {
+        app.live().await["share"]["lingering"] == false
+    })
+    .await;
+    // It has been asked again and again to show nothing, and never anything else.
+    assert!(fake.statuses().len() > 3);
     assert!(fake.statuses()[1..].iter().all(|it| *it == nothing()));
     let sent = fake.statuses().len();
     sleep(A_WHILE).await;
@@ -417,50 +421,110 @@ async fn the_stream_comes_back_as_soon_as_the_server_has_been_told_after_all() {
 }
 
 #[tokio::test]
-async fn the_choice_is_kept_on_this_computer() {
+async fn the_choice_is_kept_for_one_account_of_one_community() {
     let fake = Fake::live(&state_with(squads(json!(null)))).await;
     let mut app = App::new("share-kept");
+    // It belongs to an account, so without one there is no choice.
+    app.refused("PUT", SHARE, json!({"on": true})).await;
+    app.sign_in(&fake).await;
     app.share(true).await;
+    let kept = fs::read_to_string(&app.file).unwrap();
+    let kept: Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(kept["shares_as"].as_str().unwrap().len(), 43, "no names");
+
     app.restart();
     app.community.start();
     let (game, say) = TelemetryService::scripted();
     app.community.share(&game);
     say(at_lorville("Mule"), Duration::ZERO);
-    app.sign_in(&fake).await;
     fake.is_told(told("Mule")).await;
+    let out = json!({"everywhere": false});
+    let sign_out = async || {
+        app.act("POST", "/api/community/sign-out", out.clone())
+            .await
+    };
+
+    // Somebody else in the same community, and the same ID in another one.
+    sign_out().await;
+    fake.script().account = Some(json!({"id": "a2", "name": "Bo", "role": "member"}));
+    let elsewhere = Fake::live(&state_with(squads(json!(null)))).await;
+    let sent = fake.statuses().len();
+    for fake in [&fake, &elsewhere] {
+        if app.status().await["state"] == "signed_out" {
+            app.act("DELETE", "/api/community", Value::Null).await;
+        }
+        app.sign_in(fake).await;
+        app.shares("off").await;
+        // Off there says nothing about the other.
+        app.share(false).await;
+        sleep(A_WHILE).await;
+        sign_out().await;
+    }
+    // Bo hasn't shared what this server shows of him, so at most he takes it back.
+    assert!(fake.statuses()[sent..].iter().all(|it| *it == nothing()));
+    assert_eq!(elsewhere.statuses().len(), 0);
+
+    // The same account again.
+    fake.script().account = None;
+    app.act("DELETE", "/api/community", Value::Null).await;
+    app.sign_in(&fake).await;
+    app.shares("sharing").await;
+    assert_eq!(fake.statuses().last(), Some(&told("Mule")));
     app.share(false).await;
-    app.restart();
-    assert!(!settings::share_with_party(&app.file));
+    assert_eq!(settings::shares_as(&app.file), None);
 
     // What can't be kept isn't switched on, but always off.
+    app.share(true).await;
     fs::write(&app.file, "{").unwrap();
-    app.refused("PUT", SHARE, json!({"on": true})).await;
-    assert!(!app.community.0.share.is_on());
     let problem = app.refused("PUT", SHARE, json!({"on": false})).await;
-    assert!(problem.contains("Sharing is off now"), "{problem}");
+    assert!(problem.contains("Sharing is off now, but may be on again"));
+    assert_eq!(app.live().await["share"]["on"], false);
+    app.refused("PUT", SHARE, json!({"on": true})).await;
+    assert_eq!(app.live().await["share"]["on"], false);
 }
 
 #[tokio::test]
-async fn what_a_crash_left_behind_is_taken_back_once() {
+async fn the_last_choice_stands_whatever_came_in_between() {
+    let fake = Fake::live(&state_with(squads(json!(null)))).await;
+    let (app, _say) = App::sharing("share-choices", &fake).await;
+    for _ in 0..20 {
+        // Off comes while on is still being saved.
+        let body = |on: bool| json!({"on": on});
+        let (on, off) = tokio::join!(app.act("PUT", SHARE, body(true)), async {
+            tokio::task::yield_now().await;
+            app.act("PUT", SHARE, body(false)).await
+        });
+        drop((on, off));
+        assert_eq!(app.live().await["share"]["on"], false);
+        assert_eq!(settings::shares_as(&app.file), None);
+        assert_eq!(fake.statuses().last(), Some(&nothing()));
+    }
+}
+
+#[tokio::test]
+async fn what_was_left_behind_is_taken_back_whether_it_is_on_or_off_now() {
     let seen = squads(told("Mule")["status"].clone());
     for on in [true, false] {
         let fake = Fake::live(&state_with(seen.clone())).await;
         let mut app = App::new(&format!("share-crash-{on}"));
+        app.sign_in(&fake).await;
         app.share(on).await;
+        let before = fake.seen(STATUS);
         app.restart();
         app.community.start();
         let (game, _say) = TelemetryService::scripted();
         app.community.share(&game);
-        app.sign_in(&fake).await;
-        if on {
-            fake.is_told(nothing()).await;
-        }
-        // If another computer of the player shows something, it is that one's.
-        fake.shows(seen.clone());
+        eventually("told", async || fake.seen(STATUS) > before).await;
+        assert_eq!(fake.statuses().last(), Some(&nothing()));
+        assert_eq!(app.live().await["share"]["on"], on);
+        // If the server goes on showing something, it is from another computer.
+        eventually("elsewhere", async || {
+            fake.shows(seen.clone());
+            app.live().await["share"]["elsewhere"] == true
+        })
+        .await;
         sleep(A_WHILE).await;
-        fake.shows(seen.clone());
-        sleep(A_WHILE).await;
-        assert_eq!(fake.seen(STATUS), usize::from(on));
+        assert_eq!(fake.seen(STATUS), before + 1);
     }
 }
 
@@ -474,7 +538,10 @@ async fn closing_the_app_and_signing_out_end_it() {
     say(at_lorville("Raft"), Duration::ZERO);
     sleep(A_WHILE).await;
     assert_eq!(fake.statuses().len(), sent);
-    assert!(settings::share_with_party(&app.file), "for the next start");
+    assert!(
+        settings::shares_as(&app.file).is_some(),
+        "for the next start"
+    );
 
     // The server ends it with the sign-in, and hears no more.
     let (app, say) = App::sharing("share-out", &fake).await;
@@ -484,6 +551,92 @@ async fn closing_the_app_and_signing_out_end_it() {
     say(at_lorville("Raft"), Duration::ZERO);
     sleep(A_WHILE).await;
     assert_eq!(fake.seen(STATUS), asked);
+}
+
+#[tokio::test]
+async fn what_another_computer_shares_is_not_hidden_from_the_player() {
+    let fake = Fake::live(&state_with(squads(json!(null)))).await;
+    let (app, say) = App::sharing("share-two", &fake).await;
+    let other = told("Raft")["status"].clone();
+    fake.shows(squads(other.clone()));
+    let own = async || app.live().await["party"]["members"][0]["status"].clone();
+    eventually("the other's", async || own().await == other).await;
+    // This one tells the party something new, which the server hasn't said yet.
+    say(at_lorville("Hull"), Duration::ZERO);
+    eventually("this one's", async || own().await == told("Hull")["status"]).await;
+    let answer = app.share(false).await;
+    assert_eq!(fake.statuses().last(), Some(&nothing()));
+    assert_eq!(answer["party"]["members"][0]["status"], other);
+    assert_eq!(answer["share"]["lingering"], false);
+    eventually("said", async || {
+        app.live().await["share"]["elsewhere"] == true
+    })
+    .await;
+    // Once that one stops too, nothing is left.
+    fake.shows(squads(json!(null)));
+    eventually("nothing", async || own().await == Value::Null).await;
+    assert_eq!(app.live().await["share"], off("off"));
+}
+
+#[tokio::test]
+async fn a_new_connection_is_told_at_once_to_show_nothing() {
+    let fake = Fake::live(&state_with(squads(json!(null)))).await;
+    let (app, say) = App::sharing("share-again", &fake).await;
+    // The server wants to be left alone, for longer than this test takes.
+    fake.refuse_status(Some(Fault::Busy(300)));
+    say(None, Duration::ZERO);
+    fake.is_told(nothing()).await;
+    fake.refuse_status(None);
+    let tried = fake.statuses().len();
+    // As after the time it takes the server to forget this device.
+    app.community.0.share.mend();
+    eventually("told", async || fake.statuses().len() > tried).await;
+    assert_eq!(fake.statuses().last(), Some(&nothing()));
+}
+
+#[tokio::test]
+async fn it_can_be_switched_off_without_a_connection() {
+    // The server is gone from the start, so nothing is known but the choice.
+    let fake = Fake::live(&state_with(squads(json!(null)))).await;
+    let mut app = App::new("share-offline");
+    app.sign_in(&fake).await;
+    app.share(true).await;
+    fake.fault(Some(Fault::Status(502, "gone")));
+    app.restart();
+    app.community.start();
+    let (game, _say) = TelemetryService::scripted();
+    app.community.share(&game);
+    let asked = fake.seen("GET /v1/live");
+    eventually("tried", async || fake.seen("GET /v1/live") > asked).await;
+    let live = app.live().await;
+    assert_eq!(
+        (&live["connected"], &live["visible"]),
+        (&json!(false), &Value::Null)
+    );
+    let problem = app.refused("PUT", SHARE, json!({"on": false})).await;
+    assert!(problem.starts_with("Sharing is off now. "), "{problem}");
+    // It may be from before the start, so the player still sees this.
+    let share = app.live().await["share"].clone();
+    assert_eq!(
+        (&share["on"], &share["lingering"]),
+        (&json!(false), &json!(true))
+    );
+    eventually("over", async || app.live().await == Value::Null).await;
+}
+
+#[tokio::test]
+async fn who_could_not_sign_out_there_is_told_what_the_party_may_see() {
+    let fake = Fake::live(&state_with(squads(json!(null)))).await;
+    for on in [true, false] {
+        let (app, _say) = App::sharing(&format!("share-leaves-{on}"), &fake).await;
+        app.share(on).await;
+        fake.fault(Some(Fault::Status(502, "gone")));
+        let out = json!({"everywhere": false});
+        let out = app.act("POST", "/api/community/sign-out", out).await;
+        let message = out["message"].as_str().unwrap();
+        assert_eq!(message.contains("3 more minutes"), on, "{message}");
+        fake.fault(None);
+    }
 }
 
 #[tokio::test]
@@ -612,6 +765,7 @@ async fn squads_are_passed_on() {
 #[tokio::test]
 async fn neither_a_phone_nor_another_site_can_share() {
     let app = App::new("share-desktop");
+    app.sign_in(&Fake::start().await).await;
     let (phone, desktop) = phone_and_desktop(&app.community);
     for (router, site, expected) in [
         (&phone, "same-origin", StatusCode::NOT_FOUND),
@@ -627,6 +781,6 @@ async fn neither_a_phone_nor_another_site_can_share() {
         let response = router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), expected, "{site}");
         let on = expected == StatusCode::OK;
-        assert_eq!(settings::share_with_party(&app.file), on);
+        assert_eq!(settings::shares_as(&app.file).is_some(), on);
     }
 }

@@ -8,8 +8,14 @@ const LONG_LIST = 10;
 /** When to ask the app for news again, or null while nobody can see it. */
 export const pollDelay = ({ hidden, open, party = false }) => hidden ? null : open ? OPEN_EVERY : party ? PARTY_EVERY : CLOSED_EVERY;
 
+/** Whether the player has to be able to see this, even without a connection: it is on, or was until just now. */
+const sharingMatters = (news) => Boolean(news?.share?.on || news?.share?.lingering);
+
 /** The window's sections, with the one for who is online first where the community has it. */
-export const withOnline = (sections, news) => news && sections.length ? ["online", ...sections] : sections;
+export const withOnline = (sections, news) => {
+  if (!sections.length && sharingMatters(news)) return ["online", "account"];
+  return news && sections.length ? ["online", ...sections] : sections;
+};
 
 export const countOnline = (number) => number + (number === 1 ? " member online" : " members online");
 
@@ -73,15 +79,24 @@ export function statusText(status, locate) {
   return ship ? ship + ", " + at : at[0].toUpperCase() + at.slice(1);
 }
 
-/** Whether the player's ship and location are being shared right now. `own` is what the party sees of the player. */
-export function shareText({ on, state }, own, connected, locate) {
-  const seen = statusText(own, locate);
-  if (!on) return seen ? "Off on this computer, but your party still sees: " + seen + "." : "Your party doesn't see your ship or location.";
+/** Whether the player's ship and location are being shared right now. `own` is what the server shows of the player. */
+export function shareText({ on, state, lingering = false, elsewhere = false }, own, connected, locate) {
+  const seen = connected ? statusText(own, locate) : "";
+  if (elsewhere && (!on || state === "no_game")) {
+    return "This computer shares nothing right now, but another sign-in of yours does, such as on another computer. Your party sees: " + (seen || "neither ship nor location") + ".";
+  }
+  if (!on) {
+    if (seen) return "Off on this computer, but your party still sees: " + seen + ".";
+    if (lingering) return "Off on this computer, but your party may still see your ship and location for up to 3 more minutes.";
+    return connected ? "Your party doesn't see your ship or location." : "This computer doesn't share your ship or location.";
+  }
+  if (state === "unsupported") return "This community's server doesn't have this yet, so your party sees neither.";
+  if (!connected) return "There is no connection to the community. Your party stops seeing your ship and location within 3 minutes of losing it. Trying again…";
   if (state === "no_party") return "You're not in a party, so nobody sees them. The members of the next one will.";
-  if (!connected) return "The connection was lost, so your party soon sees nothing of you. Trying again…";
-  if (state === "no_game") return seen ? "The game isn't connected any more. Your party still sees: " + seen + "." : "Connect the game to share. Until then, your party sees nothing.";
-  if (state === "sharing") return seen ? "Your party sees: " + seen + "." : "The game doesn't say which ship you're in or where you are, so your party sees neither.";
-  return seen ? "Your party sees: " + seen + ". Trying to update it…" : "Your party doesn't see them yet. Trying…";
+  if (state === "no_game") return own ? "The game isn't connected any more. Your party still sees: " + (seen || "neither ship nor location") + "." : "Connect the game to share. Until then, your party sees nothing.";
+  if (state !== "sharing") return seen ? "Your party sees: " + seen + ". Trying to update it…" : "Your party doesn't see them yet. Trying…";
+  if (!own) return "Your party doesn't see them yet. Trying…";
+  return seen ? "Your party sees: " + seen + "." : "The game doesn't say which ship you're in or where you are, so your party sees neither.";
 }
 
 /** The party's members by squad, and last those without one. Without squads there is one group. */
@@ -124,6 +139,8 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
   let naming = null; // What the open form names: "new", or a squad's ID.
   let working = false;
   let stopFailed = null; // What was said when the server couldn't be told to stop showing the ship and place.
+  let count = 0; // Goes up with everything that is asked of the app, to tell which answer knows of what.
+  let asOf = 0; // What `count` was when the news on show was asked for.
   let latest = 0; // Only the newest answer is shown, so a slow one can't undo an action.
   let timer;
   const drawn = new Map();
@@ -194,7 +211,7 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     return box;
   }
 
-  const leads = (party) => party?.leader === account?.id;
+  const leads = (party) => Boolean(party && account) && party.leader === account.id;
   const partyTitle = () => $("community-party-title");
 
   /** Whether the open question can still be answered. */
@@ -213,17 +230,18 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     keyed("no:" + key)?.focus();
   }
 
-  /** The squads to choose from, and below them what else the leader can do with this member. */
-  function squadChoice(member, party, others) {
+  /** What can be done with this member: the squads to choose from, and what else the leader can do. */
+  function memberChoices(member, party, others) {
     const you = member.id === account?.id;
-    const box = question(asking, you ? "Which squad do you want to be in?" : "Which squad should " + member.name + " be in?");
+    const box = question(asking, you ? "You" : member.name);
     const choices = [...party.squads, { id: null, name: "No squad" }].filter(({ id }) => id !== (member.squad ?? null));
     const squads = element("div", undefined, "community-row-actions");
-    squads.append(...choices.map(({ id, name }) => button(name, "button", "to:" + id + ":" + member.id, () => {
+    const label = element("span", "Move to squad", "note");
+    squads.append(label, ...choices.map(({ id, name }) => button(name, "button", "to:" + id + ":" + member.id, () => {
       void act(() => call("/party/members/" + encodeURIComponent(member.id) + "/squad", "PUT", { squad: id }),
         () => (you ? "You are" : member.name + " is") + (id ? " in " + name + " now." : " in no squad now."),
         () => keyed("move:" + member.id) ?? partyTitle());
-    })));
+    }, id ? "Move " + (you ? "yourself" : member.name) + " to the squad " + name : "Take " + (you ? "yourself" : member.name) + " out of the squad")));
     box.lastChild.before(squads);
     box.lastChild.prepend(...others);
     return box;
@@ -265,7 +283,7 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     });
     const move = "move:" + member.id;
     if (asking === move) {
-      item.append(squadChoice(member, party, [...squad && leads(party) ? [leadButton(member, squad)] : [], ...asks("button")]));
+      item.append(memberChoices(member, party, [...squad && leads(party) ? [leadButton(member, squad)] : [], ...asks("button")]));
       return item;
     }
     const controls = element("div", undefined, "community-controls");
@@ -344,14 +362,14 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
 
   function drawShare() {
     const { connected, party, share, me } = news;
-    // Also before joining a party, for who has it on already.
-    $("community-share").hidden = !(party ? party.squads : connected && share.on);
-    if (!working) $("community-share-on").checked = share.on;
+    // Whoever has it on can always switch it off.
+    $("community-share").hidden = !party?.squads && !sharingMatters(news);
+    $("community-share-on").checked = sharing.position(share.on);
     const own = party?.members.find(({ id }) => id === me)?.status;
     say("community-share-state", shareText(share, own, connected, locate));
-    if (stopFailed && !share.on && connected && !own) {
+    if (stopFailed && asOf > stopFailed.count && !share.lingering) {
       // It said that they may still see it, which isn't so any more.
-      if ($("community-live-status").textContent === stopFailed) tell("Your party doesn't see your ship or location any more.");
+      if ($("community-live-status").textContent === stopFailed.text) tell(shareText(share, own, connected, locate));
       stopFailed = null;
     }
     $("community-share-connect").hidden = !connected || share.state !== "no_game";
@@ -396,7 +414,7 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     root.hidden = !shown || !news;
     if (root.hidden) return;
     const { connected, online, visible, party } = news;
-    say("community-online-count", connected ? countOnline(online.length) : "The connection was lost. Reconnecting…");
+    say("community-online-count", connected ? countOnline(online.length) : visible === null ? "There is no connection. Trying again…" : "The connection was lost. Reconnecting…");
     const rows = onlineRows(news, accounts ?? [], account?.id);
     const cut = !whole && rows.length > LONG_LIST;
     put("community-online-list", [rows, whole, namesFailed, accounts === null], () => {
@@ -405,11 +423,13 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     });
     $("community-online-all").hidden = !accounts || rows.length <= LONG_LIST;
     say("community-online-all", whole ? "Show fewer" : "Show all " + rows.length);
-    if (!working) $("community-appear-offline").checked = !visible;
+    $("community-appear-offline").checked = hiding.position(!visible);
+    // It isn't known before the server has said anything.
+    $("community-appear-offline").parentElement.hidden = $("community-appear-offline-note").hidden = visible === null;
 
     // Without a connection it isn't known whether there still is a party.
-    $("community-party-section").hidden = !connected && !party;
-    $("community-party-none").hidden = Boolean(party);
+    $("community-party-section").hidden = !connected && !party && !sharingMatters(news);
+    $("community-party-none").hidden = Boolean(party) || !connected;
     $("community-party").hidden = $("community-party-team").hidden = !party;
     drawShare();
     drawNaming(party);
@@ -420,10 +440,14 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     drawWhereabouts(party);
   }
 
-  /** `quiet` when the player did it, who is told in other words. */
-  function take(next, quiet = false) {
-    const was = Boolean(news);
-    news = next;
+  /** `asked` is what `count` was then. `quiet` when the player did it, who is told in other words. */
+  function take(next, asked, quiet = false) {
+    const place = () => Boolean(news) + sharingMatters(news); // Whether the window has a section for this.
+    const was = place();
+    // A slow action's answer may have been asked for before the switches were used.
+    news = next && news && asked < asOf ? { ...next, share: news.share, visible: news.visible } : next;
+    asOf = Math.max(asOf, asked);
+    for (const it of [sharing, hiding]) it.heard();
     if (news?.connected) {
       const said = heard && !quiet ? partyNews(heard.party, news.party, account?.id) : "";
       heard = news;
@@ -431,11 +455,13 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
       else if (said && open) missed = said;
     } else if (!news) heard = null;
     const focused = root.contains(document.activeElement) ? document.activeElement : null;
-    if (was !== Boolean(news)) changed();
+    if (was !== place()) changed();
     draw();
     void readNames();
-    // Only when this took the control away: a player who is reading isn't moved every second.
-    if (!focused || focused.getClientRects().length) return;
+    // Only when this took the control away: a player who is reading isn't moved every second. One that was
+    // drawn anew has the keyboard's place already.
+    const now = document.activeElement;
+    if (!focused || root.contains(now) && now.getClientRects().length) return;
     if ($("community-party-title").getClientRects().length) $("community-party-title").focus();
     else settled();
   }
@@ -460,14 +486,16 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
 
   async function poll() {
     clearTimeout(timer);
-    if (document.hidden || working) return; // An action asks again when it is done.
+    if (document.hidden) return;
     const request = ++latest;
+    const asked = ++count;
     let next = null; // Without the app itself there is nothing to show either.
     try {
       next = await call("/live");
     } catch { /* The rest of the page says when the app is gone. */ }
     if (request !== latest) return;
-    take(next);
+    // While an action runs, what changes is likely to be its doing.
+    take(next, asked, working);
     schedule();
   }
 
@@ -482,17 +510,19 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     if (working) return;
     working = true;
     latest += 1; // An answer from before would undo it.
-    clearTimeout(timer);
+    schedule();
     root.setAttribute("aria-busy", "true");
     tell("");
     const whose = who;
+    const asked = ++count;
     let failed = false;
     try {
       const next = await work();
+      latest += 1; // So would one that is still on its way now.
       if (whose === who) {
         asking = null;
         working = false;
-        take(next, true);
+        take(next, asked, true);
         tell(done());
         if (shown) focus()?.focus();
       }
@@ -508,6 +538,64 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     else schedule();
   }
 
+  /**
+   * A switch that neither waits for another action nor is undone by one: what the player chose last counts, and
+   * stays on show until an answer knows of it. `urgent` is the position that is sent at once, even while the
+   * other one is still on its way.
+   */
+  function keepSwitch(id, { urgent, send, done, failed = () => {} }) {
+    let chosen = null;
+    let sent = null;
+    let open = 0;
+    let crossed = false; // Two were on their way together, so it isn't known which came last.
+    let settled = 0;
+    let turn = 0; // Another sign-in has nothing to do with what was chosen before.
+
+    async function go() {
+      const position = sent = chosen;
+      const mine = turn;
+      open += 1;
+      if (open > 1) crossed = true;
+      let problem = null;
+      try {
+        await send(position);
+      } catch (error) {
+        problem = error.message;
+      }
+      if (mine !== turn) return;
+      open -= 1;
+      if (open) return;
+      if (crossed || chosen !== sent) {
+        crossed = false;
+        void go();
+        return;
+      }
+      settled = ++count;
+      if (problem !== null) failed(position, problem);
+      tell(problem ?? done(position));
+      latest += 1; // An answer from before doesn't know of this.
+      void poll();
+    }
+
+    $(id).addEventListener("change", (event) => {
+      chosen = event.target.checked;
+      tell("");
+      if (!open || chosen === urgent) void go();
+    });
+    return {
+      position: (known) => chosen ?? known,
+      heard() {
+        if (!open && asOf > settled) chosen = null;
+      },
+      forget() {
+        turn += 1;
+        chosen = null;
+        open = 0;
+        crossed = false;
+      },
+    };
+  }
+
   /** `identity` tells one sign-in from another, and is null while there is none or the community is out of reach. */
   function show(next) {
     account = next.account;
@@ -517,6 +605,9 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
       readAt = -Infinity;
       namesFailed = whole = false;
       missed = "";
+      stopFailed = null;
+      sharing.forget();
+      hiding.forget();
       tell("");
     }
     if (next.open !== open) {
@@ -541,17 +632,21 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
   /** The switch may have been on since the last party. */
   const sharedToo = () => news?.share?.on && news.party?.squads ? " Its members see your ship and location while you play." : "";
 
-  $("community-share-on").addEventListener("change", (event) => {
-    const on = event.target.checked;
-    stopFailed = null;
-    void act(async () => {
-      try {
-        return await call("/live/share", "PUT", { on });
-      } catch (error) {
-        if (!on) stopFailed = error.message;
-        throw error;
-      }
-    }, () => on ? "Sharing is on." : "Sharing is off.", () => null);
+  const sharing = keepSwitch("community-share-on", {
+    urgent: false,
+    send(on) {
+      stopFailed = null;
+      return call("/live/share", "PUT", { on });
+    },
+    done: (on) => on ? "Sharing is on." : "Sharing is off on this computer.",
+    failed(on, text) {
+      if (!on) stopFailed = { text, count };
+    },
+  });
+  const hiding = keepSwitch("community-appear-offline", {
+    urgent: true,
+    send: (hidden) => call("/live/visible", "PUT", { visible: !hidden }),
+    done: (hidden) => hidden ? "You appear offline." : "Others can see when you're online.",
   });
   $("community-share-connect").addEventListener("click", () => connectGame());
   $("community-squad-new").addEventListener("click", () => openNaming("new"));
@@ -582,10 +677,6 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
   $("community-online-all").addEventListener("click", () => {
     whole = !whole;
     draw();
-  });
-  $("community-appear-offline").addEventListener("change", (event) => {
-    const visible = !event.target.checked;
-    void act(() => call("/live/visible", "PUT", { visible }), () => visible ? "Others can see when you're online." : "You appear offline.", () => null);
   });
   $("community-party-start").addEventListener("click", () => {
     void act(() => call("/party", "POST", {}), () => "Party started. Give the code to those who should join." + sharedToo(), () => $("community-party-copy"));

@@ -148,7 +148,8 @@ pub struct News {
     #[serde(skip_deserializing)]
     connected: bool,
     online: Vec<String>,
-    visible: bool,
+    /// Only `None` when nothing has come from the server yet.
+    visible: Option<bool>,
     party: Option<Party>,
 }
 
@@ -161,7 +162,28 @@ impl News {
             None => None,
         };
         let fits = news.online.len() <= ONLINE_LIMIT;
+        let fits = fits && news.visible.is_some();
         (fits && news.online.iter().all(|id| is_id(id))).then_some(news)
+    }
+
+    fn member(&self, id: &str) -> Option<&PartyMember> {
+        let party = self.party.as_ref()?;
+        party.members.iter().find(|member| member.id == id)
+    }
+
+    fn member_mut(&mut self, id: &str) -> Option<&mut PartyMember> {
+        let party = self.party.as_mut()?;
+        party.members.iter_mut().find(|member| member.id == id)
+    }
+
+    /// What is known without a word from the server.
+    fn none() -> Self {
+        Self {
+            connected: false,
+            online: Vec::new(),
+            visible: None,
+            party: None,
+        }
     }
 }
 
@@ -181,6 +203,9 @@ pub struct Last {
     /// Over which connection it came. They are counted from 1.
     stream: u64,
     news: News,
+    /// What the server itself last said about the player, while `news` already
+    /// has what it accepted since.
+    said: Option<Option<Whereabouts>>,
     pub lost: Option<Instant>,
 }
 
@@ -188,6 +213,8 @@ pub struct Last {
 pub struct View {
     pub stream: u64,
     pub connected: bool,
+    /// For how long there has been no connection.
+    pub lost: Duration,
     /// The player is in a party on a server that knows squads.
     pub party: bool,
     /// The party sees something of the player.
@@ -279,19 +306,34 @@ impl Live {
         Some(View {
             stream: last.stream,
             connected: last.lost.is_none(),
+            lost: last.lost.map(|at| at.elapsed()).unwrap_or_default(),
             party: member.is_some(),
             shown: member.is_some_and(|it| it.status.is_some()),
         })
     }
 
     /// The server has accepted what to show of `me`. For `asked`, see `correct`.
-    pub fn show_status(&self, key: &Key, asked: u64, me: &str, status: Option<Whereabouts>) {
-        self.correct(key, asked, |news| {
-            let members = news.party.iter_mut().flat_map(|party| &mut party.members);
-            for member in members.filter(|member| member.id == me) {
-                member.status.clone_from(&status);
+    pub fn show_status(&self, key: &Key, asked: u64, me: &str, status: Whereabouts) {
+        self.correct(key, asked, |last| {
+            if let Some(member) = last.news.member_mut(me) {
+                let before = member.status.replace(status);
+                last.said.get_or_insert(before);
             }
         });
+    }
+
+    /// The server shows nothing from here any more. If it has said that it does,
+    /// it is about to say otherwise, or it is from another device. If it hasn't,
+    /// it may never mention it.
+    pub fn hide_status(&self, key: &Key, me: &str) {
+        let mut last = self.last();
+        if let Some(last) = last.as_mut().filter(|last| last.key == *key)
+            && let Some(said) = last.said.take()
+            && let Some(member) = last.news.member_mut(me)
+        {
+            member.status = said;
+            self.changed.send_replace(());
+        }
     }
 
     fn forget(&self) {
@@ -321,13 +363,13 @@ impl Live {
     /// stream to say so too. `asked` is what `states` was before. If one has
     /// come since, the answer may be older than that. Should it be the other way
     /// round, the stream is about to say so.
-    fn correct(&self, key: &Key, asked: u64, change: impl FnOnce(&mut News)) {
+    fn correct(&self, key: &Key, asked: u64, change: impl FnOnce(&mut Last)) {
         let mut last = self.last();
         if self.states() != asked {
             return;
         }
         if let Some(last) = last.as_mut().filter(|last| last.key == *key) {
-            change(&mut last.news);
+            change(last);
             self.changed.send_replace(());
         }
     }
@@ -585,6 +627,7 @@ async fn pass_on(community: &Community, key: &Key, stream: u64, mut lines: Lines
                     key: key.clone(),
                     stream,
                     news,
+                    said: None,
                     lost: None,
                 });
             }
@@ -602,15 +645,22 @@ impl Community {
     }
 
     /// The last news for whoever is signed in now. `None` if there is nothing
-    /// to show, as with a server that has no live connection.
+    /// to show, as with a server that has no live connection. But whoever shares
+    /// their ship can always see that, and stop it.
     pub fn news(&self) -> Option<Told> {
         let (key, me) = {
             let state = self.state();
             let session = state.session.as_ref().filter(|_| state.attempt.is_none())?;
-            (session.key.clone()?, session.account.id.clone())
+            (session.key.clone(), session.account.id.clone())
         };
+        let account = self.account()?;
         let last = self.0.live.last();
-        let last = last.as_ref().filter(|last| last.key == key)?;
+        let last = last.as_ref().filter(|last| Some(&last.key) == key.as_ref());
+        let Some(last) = last else {
+            let share = self.0.share.shown(&account, None, None, false);
+            let news = News::none();
+            return (share.matters()).then_some(Told { news, me, share });
+        };
         let mut news = last.news.clone();
         news.connected = last.lost.is_none();
         if last.lost.is_some_and(|lost| lost.elapsed() >= KEPT) {
@@ -618,7 +668,9 @@ impl Community {
             news.party = None;
         }
         let squads = news.party.as_ref().map(|party| party.squads.is_some());
-        let share = (self.0.share).shown(last.stream, news.connected, squads);
+        let seen = news.member(&me).is_some_and(|it| it.status.is_some());
+        let connection = Some((last.stream, last.lost.map(|at| at.elapsed())));
+        let share = self.0.share.shown(&account, connection, squads, seen);
         Some(Told { news, me, share })
     }
 }
@@ -676,7 +728,9 @@ async fn set_visible(
                 format!("{message} Others may still see that you're online.")
             }
         })?;
-        live.correct(&key, asked, |news| news.visible = request.visible);
+        live.correct(&key, asked, |last| {
+            last.news.visible = Some(request.visible);
+        });
         Ok(())
     })
     .await?;
@@ -705,7 +759,10 @@ async fn change_party(
             }
         };
         let live = &work.0.live;
-        live.correct(&key, asked, |news| news.party = party);
+        live.correct(&key, asked, |last| {
+            last.news.party = party;
+            last.said = None;
+        });
         Ok(())
     })
     .await?;

@@ -302,8 +302,8 @@ party. Nobody else is, whatever their rank, and nothing shows them that somethin
   plenty for sorting a full party.
 - The server forgets a player's ship and place as soon as they stop sharing them, leave the
   party or are removed from it, sign out or get a new password. When the connection of the
-  PC that shared them ends, they go with it after the same 30 seconds, even if the player
-  is still online with another PC.
+  PC that shared them ends, they go with it after the same 30 seconds, or about three
+  minutes if the PC has lost its network, even if the player is still online with another PC.
 - Signing out, being removed and deleting the account end all of it at once. After a new
   password the player has to sign in again, and keeps the place in the party meanwhile.
 

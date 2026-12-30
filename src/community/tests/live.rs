@@ -52,6 +52,11 @@ pub fn squads(status: Value) -> Value {
     ]})
 }
 
+/// What the page is told of sharing while it is off.
+pub fn off(state: &str) -> Value {
+    json!({"on": false, "state": state, "lingering": false, "elsewhere": false})
+}
+
 pub fn state_with(party: Value) -> String {
     let state = json!({"type": "state", "online": ["a1", "a2"], "visible": true, "party": party});
     format!("{state}\n")
@@ -188,7 +193,7 @@ async fn what_the_server_says_reaches_the_page() {
     app.sign_in(&fake).await;
     app.sees(&["a1"]).await;
     let expected = json!({"connected": true, "online": ["a1"], "visible": true, "party": null,
-        "me": "a1", "share": {"on": false, "state": "off"}});
+        "me": "a1", "share": off("off")});
     assert_eq!(app.live().await, expected);
 
     // In pieces, two at once, and with what only later versions understand.

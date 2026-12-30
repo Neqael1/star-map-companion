@@ -1210,6 +1210,7 @@ impl Community {
     async fn sign_out(&self, everywhere: bool) {
         // Just after the start, the key to tell it with may be moments away.
         let _ = self.key().await;
+        let seen = self.0.share.may_be_seen();
         let (session, turn) = {
             let mut state = self.state();
             let Some(session) = state.session.take() else {
@@ -1235,6 +1236,7 @@ impl Community {
             }
             None => Err(Trouble::Unreachable(String::new())),
         };
+        let unheard = (told.as_ref()).is_err_and(|trouble| trouble.code() != "signed_out");
         let message = match told {
             Ok(()) => kept.err(),
             Err(trouble) if trouble.code() == "signed_out" => kept.err().or(everywhere.then_some(
@@ -1247,9 +1249,16 @@ impl Community {
                 "You're signed out on this computer, but the server couldn't be told. To end this sign-in there too, sign in again later and sign out everywhere.",
             ),
         };
+        let mut message = message.map(str::to_owned);
+        if unheard
+            && seen
+            && let Some(message) = &mut message
+        {
+            *message = format!("{message} {}", share::STILL_SEEN);
+        }
         let mut state = self.state();
         if state.turn == turn {
-            state.message = message.map(str::to_owned);
+            state.message = message;
         }
     }
 

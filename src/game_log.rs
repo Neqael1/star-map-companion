@@ -23,6 +23,8 @@ pub struct LoggedMission {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Marker {
     pub position: [f64; 3],
+    /// The game's name for what the position is measured from, if the log gives it.
+    pub zone: Option<String>,
     pub completed: bool,
     pub objective: Option<String>,
 }
@@ -195,8 +197,12 @@ fn parse_lines_with<'a>(
     let mut ended = HashSet::new();
     let mut accepted_order = Vec::new();
     let mut accepted_without_id = 0usize;
+    let mut zone_names = HashMap::<String, String>::new();
 
     for line in lines {
+        if let Some((id, name)) = named_zone(line) {
+            zone_names.insert(id, name);
+        }
         if include_ended
             && line.contains("<SHUDEvent_OnNotification>")
             && let Some(title) = notification_title(line, "Contract Accepted:")
@@ -268,6 +274,7 @@ fn parse_lines_with<'a>(
         if pickup {
             mission.pickups.push(Marker {
                 position,
+                zone: field(line, "zoneHostId"),
                 completed: mission.completed_objectives.contains(&objective_id),
                 objective: None,
             });
@@ -275,6 +282,7 @@ fn parse_lines_with<'a>(
         } else {
             mission.deliveries.push(Marker {
                 position,
+                zone: field(line, "zoneHostId"),
                 completed: mission.completed_objectives.contains(&objective_id),
                 objective: None,
             });
@@ -295,6 +303,13 @@ fn parse_lines_with<'a>(
         .map(|(id, mission)| {
             let mut pickups = mission.pickups;
             let mut deliveries = mission.deliveries;
+            for marker in pickups.iter_mut().chain(&mut deliveries) {
+                // Its number changes with every server, so only the name is of use.
+                marker.zone = marker
+                    .zone
+                    .take()
+                    .and_then(|id| zone_names.get(&id).cloned());
+            }
             for (marker, objective_id) in pickups.iter_mut().zip(&mission.pickup_objective_ids) {
                 marker.objective = mission.named_objectives.get(objective_id).cloned();
                 marker.completed =
@@ -343,6 +358,16 @@ fn field(line: &str, name: &str) -> Option<String> {
     let end = value.find(']')?;
     let value = value[..end].trim_matches(['[', ']', ' ']);
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Read the number and name of a zone from a line that happens to mention both, as
+/// `zone host id = <number> name = <name>`.
+fn named_zone(line: &str) -> Option<(String, String)> {
+    let (_, rest) = line.split_once("zone host id = ")?;
+    let mut words = rest.split_whitespace();
+    let id = words.next()?;
+    let name = (words.next()? == "name" && words.next()? == "=").then(|| words.next())??;
+    Some((id.to_owned(), name.to_owned()))
 }
 
 fn notification_title(line: &str, prefix: &str) -> Option<String> {
@@ -570,5 +595,27 @@ mod tests {
             assert_eq!(line_time(&format!("<{time}> [Notice]")), expected, "{time}");
         }
         assert_eq!(line_time("[Notice] <EndMission>"), None);
+    }
+
+    #[test]
+    fn a_marker_gets_the_name_of_its_zone_wherever_the_log_mentions_it() {
+        let marker = |id: &str, zone: &str| {
+            format!(
+                "<CLocalMissionPhaseMarker::CreateMarker> missionId [m], contract [Haul], contractDefinitionId[d], objectiveId [{id}], zoneHostId [{zone}], position [x: 1.0, y: 2.0, z: 3.0]"
+            )
+        };
+        let lines = [
+            marker("pickup_1", "990657906832"),
+            marker("pickup_2", "990657906378"),
+            "<CEntity::OnOwnerRemoved - unblock removal> Moving zone hosted child id = 1 name = StreamingSOC_elev_util to unblock removal of parent id = 2 name = StreamingSOC_hangar into zone host id = 990657906832 name = jumppoint_pyro_stanton [Team_EntitySystemTech]".to_owned(),
+            "into zone host id = 990657906378".to_owned(),
+        ];
+        let missions = parse_lines(lines.iter().map(String::as_str));
+        let zones: Vec<_> = missions[0]
+            .pickups
+            .iter()
+            .map(|marker| marker.zone.as_deref())
+            .collect();
+        assert_eq!(zones, [Some("jumppoint_pyro_stanton"), None]);
     }
 }

@@ -134,3 +134,59 @@ test("tracking a removed haul in game does not bring it back", () => {
   assert.equal(sync.trackContract(queue, "key", snapshot, [haul("a")], new Set(["a"])), null);
   assert.deepEqual(queue, []);
 });
+
+const GATEWAYS = ["pyro-stanton-gateway", "pyro-nyx-gateway"];
+const unsure = (objective = null) => ({ ...stop(null, false, objective), options: GATEWAYS });
+
+test("a tracked objective tells which of the places that fit it is", () => {
+  const track = (marker, system, name) => {
+    const sync = setup();
+    const queue = [];
+    const logged = haul("a", { pickups: [stop("rats-nest"), marker], deliveries: [stop("gaslight")], system });
+    sync.importHauls(queue, log([logged]), new Set());
+    assert.equal(canRoute(queue[0]), false);
+    const objective = "Collect Waste from Rat's Nest.\nCollect Waste from " + name + ".";
+    sync.trackContract(queue, "k", { contract_id: "def-a", title: "Haul a", objective, completed: 0, total: 1 }, [logged], new Set());
+    return queue[0].pickups.map(({ location }) => location);
+  };
+  assert.deepEqual(track(unsure(), null, "Stanton Gateway"), ["rats-nest", "pyro-stanton-gateway"]);
+  assert.deepEqual(track(unsure(), null, "Nyx Gateway"), ["rats-nest", "pyro-nyx-gateway"]);
+  // Of an unknown spot, the system is enough.
+  assert.deepEqual(track(stop(null), "Nyx", "Stanton Gateway"), ["rats-nest", "nyx-stanton-gateway"]);
+  assert.deepEqual(track(stop(null), null, "Stanton Gateway"), ["rats-nest"]);
+});
+
+test("the text of a stop tells which of the places that fit it is", () => {
+  const sync = setup();
+  const queue = [];
+  const logged = haul("a", { deliveries: [unsure("Deliver 0/96 SCU of Waste to Nyx Gateway")], system: "Pyro" });
+  sync.importHauls(queue, log([logged]), new Set());
+  assert.deepEqual(queue[0].deliveries.map(({ location }) => location), ["pyro-nyx-gateway"]);
+  assert.equal(canRoute(queue[0]), true);
+});
+
+test("the player chooses between the places that fit, and the choice stays", () => {
+  const sync = setup();
+  const queue = [];
+  const logged = haul("a", { pickups: [stop("rats-nest"), unsure()], deliveries: [unsure()] });
+  sync.importHauls(queue, log([logged]), new Set());
+  const [mission] = queue;
+  assert.deepEqual(mission.log.choices.map(({ role, options }) => [role, options]), [["pickup", GATEWAYS], ["delivery", GATEWAYS]]);
+  const choice = mission.log.choices[0];
+  sync.chooseStop(mission, choice, "levski");
+  assert.equal(mission.pickups.length, 1);
+  sync.chooseStop(mission, choice, "pyro-nyx-gateway");
+  assert.equal(canRoute(mission), false);
+  sync.chooseStop(mission, mission.log.choices[0], "pyro-stanton-gateway");
+  assert.equal(canRoute(mission), true);
+  assert.equal(mission.log.choices, undefined);
+  // Neither the next read nor the pickup being done brings the question back.
+  for (const completed of [false, true]) {
+    const pickups = [stop("rats-nest"), { ...unsure(), completed }];
+    sync.importHauls(queue, log([{ ...logged, pickups }]), new Set());
+    assert.equal(canRoute(mission), true);
+    assert.deepEqual(mission.pickups.map((entry) => [entry.location, entry.completed]), [["rats-nest", false], ["pyro-nyx-gateway", completed]]);
+    assert.deepEqual(mission.deliveries.map(({ location }) => location), ["pyro-stanton-gateway"]);
+  }
+  assert.equal(sync.importHauls(queue, log([{ ...logged, pickups: [stop("rats-nest"), { ...unsure(), completed: true }] }]), new Set()), false);
+});

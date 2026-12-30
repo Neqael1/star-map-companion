@@ -2,6 +2,7 @@
 // cargo is ever in it twice or lost. Everything here is pure; inputs are never changed.
 
 import { buildLoadingPlan } from "./loading-plan.js";
+import { earningId, formatAmount, recordCompleted } from "./earnings.js";
 import { BOX_SIZES, cargoForStop, cargoLots, normalizeBoxCounts } from "./mission-cargo.js";
 import { sameTitle } from "./mission-sync.js";
 
@@ -412,7 +413,8 @@ export function postReason(mission) {
  * A mission that flies a part has `haul: {id, part, claim, server}`, which the app reads to report the progress. Once
  * the player keeps one that isn't theirs any more, that becomes `kept: {id, part, server}`. Its `contract` is the
  * game's ID, or one of its own, so that everything of one contract is found and paid once. The plan's `hauls` has a
- * record for each haul: {title, contract, server, pickups, deliveries, posted, original, log, tracked, ended, closed}. */
+ * record for each haul: {title, contract, server, pickups, deliveries, posted, original, log, tracked, ended, closed,
+ * delivered, paid}. `delivered` is when the community closed it as that, and `paid` that it is among the earnings. */
 
 /** Which part of which haul a mission flies, or null. */
 export const partOf = (mission) => mission.haul ?? mission.kept ?? null;
@@ -511,12 +513,24 @@ function wholesOf(plan, id) {
   return wholes;
 }
 
+/** Whether some of what was loaded at a stop may still have to be delivered. Without knowing what it is, it may. */
+function isOnTheWay(mission, { location, boxes }) {
+  if (!mission.deliveries.length) return true;
+  const open = mission.deliveries.filter(({ completed }) => !completed)
+    .map((stop) => ({ location: stop.location, cargo: cargoForStop(mission, "delivery", stop.location) }));
+  if (!open.length) return false;
+  const boxed = (boxes ?? []).filter(({ commodity }) => commodity);
+  const loose = cargoForStop(mission, "pickup", location).filter(({ commodity }) => !boxed.some((entry) => lower(entry.commodity) === lower(commodity)));
+  const loaded = [...boxed, ...loose];
+  return !loaded.length || loaded.some(({ commodity, delivery }) => delivery ? open.some((stop) => stop.location === delivery) :
+    !commodity || open.some(({ cargo }) => !cargo.length || cargo.some((entry) => !entry.commodity || lower(entry.commodity) === lower(commodity))));
+}
+
 /** The pickups of a whole mission whose cargo the player has aboard, in none of the parts in the plan. */
 function strayPickups(plan, id, { missions }) {
   const mine = places(flying(plan.missions, id).flatMap(({ pickups }) => pickups));
-  return [...new Set(missions.filter((mission) => !(mission.deliveries.length && mission.deliveries.every(({ completed }) => completed)))
-    .flatMap(({ pickups }) => pickups).filter((stop) => stop.completed && !isLogged(stop) && !mine.has(stop.location))
-    .map(({ location }) => location))];
+  return [...new Set(missions.flatMap((mission) => mission.pickups.filter((stop) =>
+    stop.completed && !isLogged(stop) && !mine.has(stop.location) && isOnTheWay(mission, stop))).map(({ location }) => location))];
 }
 
 /** Whether news of the game about a place of a haul is about this mission's stop, whoever flew there. */
@@ -561,6 +575,9 @@ function keepOut(plan, id) {
   return ids.length ? { ...plan, dismissed: [...plan.dismissed, ...ids] } : plan;
 }
 
+/** Whether the player posted this haul, from the mission that it has saved. */
+const isPosted = (plan, id) => Boolean(plan.hauls?.[id]?.posted && plan.hauls[id].original);
+
 const isUndone = (plan, id) => [...plan.missions, ...Object.values(plan.splits ?? {})].some(({ undone }) => undone?.includes(id));
 
 /** Drop what another device still has of a haul whose mission was put back. What was picked up of it stays so. */
@@ -603,8 +620,8 @@ export function tidyHauls(plan) {
       next = keepOut(next, id);
     } else {
       const record = next.hauls[id];
-      // A cancelled haul can still be put back, and the game may still say what a delivered one paid.
-      if (record.posted && !record.ended && !wholes.length && (record.closed === "cancelled" && record.original || record.closed === "delivered" && record.log)) continue;
+      // A cancelled haul can still be put back, and a delivered one has yet to be paid.
+      if (isPosted(next, id) && !record.ended && !wholes.length && (record.closed === "cancelled" || record.delivered && !record.paid)) continue;
       const { [id]: gone, ...hauls } = next.hauls;
       next = { ...next, hauls };
     }
@@ -615,9 +632,10 @@ export function tidyHauls(plan) {
 /**
  * Put the parts that the player holds into the plan, and take out the whole contract. `plan` is {missions, splits,
  * hauls, dismissed}, `parts` limits it to some of them, and `original` is the mission they were made from.
- * `force` also takes out a whole mission with cargo aboard that isn't in the parts, once the player said so.
+ * `force` also takes out a whole mission with cargo aboard that isn't in the parts, once the player said so. One that
+ * the player has just posted always leaves, since what is aboard was posted as theirs.
  */
-export function putParts(plan, haul, { me, server, newId, parts = null, original = null, log = null, force = false }) {
+export function putParts(plan, haul, { me, server, newId, parts = null, original = null, log = null, force = Boolean(original) }) {
   const held = haul.parts.map((part, index) => ({ part, index })).filter(({ part }) =>
     part.holder?.id === me && part.claim && (!parts || parts.includes(part.id)));
   const prior = plan.hauls?.[haul.id];
@@ -718,6 +736,9 @@ export function restoreWhole(plan, id, haul, newId) {
     }
   }
   original.postKey = newId();
+  // The mission earns under the ID it always had, so whatever the haul brought isn't counted again.
+  const { reward } = postedWhole(plan, id);
+  if (reward != null) original.reward = reward;
   original.undone = [...original.undone ?? [], id];
   const ids = contractIds(plan, id);
   const at = own.length ? plan.missions.indexOf(own[0]) : plan.missions.length;
@@ -742,7 +763,7 @@ export function followNews(plan, news, newId, before = news) {
     const probe = { ...next, hauls: { ...next.hauls, [haul.id]: recordOf(haul, news.server) } };
     const whole = haul.contract && wholesOf(probe, haul.id).find(({ split }) => !split);
     // One that was put back once is only posted again by the player.
-    if (whole && !whole.mission.postKey) next = putParts(next, haul, { me: news.me, server: news.server, newId, original: whole.mission, log: haul.contract.id }).plan;
+    if (whole && !whole.mission.postKey) next = putParts(next, haul, { me: news.me, server: news.server, newId, original: whole.mission, log: haul.contract.id, force: false }).plan;
   }
   const missions = next.missions.map((mission) => {
     if (!mission.haul || mission.haul.server !== news.server) return mission;
@@ -756,9 +777,11 @@ export function followNews(plan, news, newId, before = news) {
   for (const [id, record] of Object.entries(next.hauls ?? {})) {
     if (record.server !== news.server) continue;
     const outcome = closedAs(id, news);
-    if (outcome && outcome !== record.closed && (!record.closed || outcome === "gone") && before?.state === "ready" && before.server === news.server && closedAs(id, before) === outcome) {
-      next = { ...next, hauls: { ...next.hauls, [id]: { ...record, closed: outcome } } };
-    }
+    if (!outcome || outcome === record.closed || record.closed && outcome !== "gone") continue;
+    // A closed haul stays closed, but one that isn't there may only be too new.
+    if (outcome === "gone" && !(before?.state === "ready" && before.server === news.server && closedAs(id, before) === "gone")) continue;
+    const { closed_at: at } = [...news.mine, ...news.closed].find((haul) => haul.id === id) ?? {};
+    next = { ...next, hauls: { ...next.hauls, [id]: { ...record, closed: outcome, ...(outcome === "delivered" && { delivered: at }) } } };
   }
   return next === plan ? plan : tidyHauls(next);
 }
@@ -885,9 +908,85 @@ export function haulsToClose(plan, news) {
     .map(({ id }) => ({ id, outcome: plan.hauls[id].ended === "complete" ? "delivered" : "cancelled" }));
 }
 
-/** The player's own haul of a contract of which no part is in the plan, to note what it paid: its ID, or nothing. */
-export function unpaidHaul(plan, contract) {
-  return Object.entries(plan.hauls ?? {}).find(([id, record]) => record.posted && !record.paid && record.log === contract && !flying(plan.missions, id).length)?.[0];
+/* Earnings.
+ *
+ * Who accepted a contract is paid for all of it, so a mission that the player posted earns once: when the community
+ * has the haul as delivered, or for one of the game's contracts when the game says so. The parts that the player flies
+ * of it earn nothing by themselves. Each function here returns {earnings, missions, hauls}: the earnings, and the IDs
+ * of the missions and hauls to mark as paid. */
+
+/** What a haul of the player's own earns as: the mission it was made from, under the same ID as if it was put back. */
+function postedWhole(plan, id) {
+  const { original, log } = plan.hauls[id];
+  // Its parts show the reward, so it can have been corrected in one of them.
+  const reward = flying(plan.missions, id).map((mission) => mission.reward).find((typed) => typed != null && typed !== original.reward) ?? original.reward;
+  return { id: original.id, title: original.title, reward, ...(log && { log: { id: log } }) };
+}
+
+/** What is told of a mission's reward. The game pays a contract as a whole, whoever flies which part or trip of it. */
+export const rewardText = (mission) => mission.reward ? formatAmount(mission.reward) + " aUEC" + (mission.part || partOf(mission) ? " for the whole contract" : "") : "";
+
+const missionIds = (missions) => missions.map(({ id }) => id);
+
+/** Whether the parts in the plan are all there is of a haul. */
+function isAllOfIt(plan, id) {
+  return ROLES.every(([, key]) => Object.entries(plan.hauls[id][key]).every(([place, count]) =>
+    new Set(flying(plan.missions, id).filter((mission) => places(mission[key]).has(place)).map((mission) => partOf(mission).part)).size >= count));
+}
+
+/** Missions that the player has just finished by hand. Contracts from the game wait for the game to close them. */
+export function payFinished(plan, earnings, ids, at) {
+  const paid = { earnings, missions: [], hauls: [], entries: [] };
+  for (const mission of plan.missions.filter(({ id }) => ids.includes(id))) {
+    if (mission.paid || isPaidByGame(plan, mission) || !allDone(mission)) continue;
+    const part = partOf(mission);
+    const trips = plan.missions.filter((other) => part ? other.contract === mission.contract : other.part && other.part.of === mission.part?.of);
+    if (!trips.every(allDone)) continue;
+    const posted = part && isPosted(plan, part.id);
+    // Once nobody else can deliver the rest, only a player who flew all of it is paid.
+    if (posted && !(["cancelled", "gone"].includes(plan.hauls[part.id].closed) && isAllOfIt(plan, part.id))) continue;
+    const earns = posted ? postedWhole(plan, part.id) : mission;
+    paid.earnings = recordCompleted(paid.earnings, earns, { at, earned: null });
+    paid.missions.push(mission.id);
+    paid.entries.push(earningId(earns));
+  }
+  return paid;
+}
+
+/** The player's own hauls that were delivered. One of the game's contracts waits for the game, unless the haul is deleted first. */
+export function payDelivered(plan, earnings) {
+  const paid = { earnings, missions: [], hauls: [] };
+  for (const [id, record] of Object.entries(plan.hauls ?? {})) {
+    if (!isPosted(plan, id) || !record.delivered || record.paid || record.log && record.closed !== "gone") continue;
+    paid.earnings = recordCompleted(paid.earnings, postedWhole(plan, id), { at: record.delivered, earned: null });
+    paid.missions.push(...missionIds(flying(plan.missions, id)));
+    paid.hauls.push(id);
+  }
+  return paid;
+}
+
+/** Contracts that the game closed: [{id, outcome, at, earned}]. The pay can show up in the balance a little later than the contract. */
+export function payEnded(plan, earnings, ended, now) {
+  const paid = { earnings, missions: [], hauls: [] };
+  const record = (mission, { at, earned }) => { paid.earnings = recordCompleted(paid.earnings, mission, { at: at ?? now, earned: earned ?? null }); };
+  for (const { id, outcome, at, earned } of ended) {
+    if (lower(outcome) !== "complete") continue;
+    const trips = plan.missions.filter((mission) => mission.log?.id === id || mission.contract === id);
+    const entry = paid.earnings.find((it) => it.id === id);
+    const better = entry && entry.source !== "entered" && earned != null && entry.amount !== earned;
+    const own = Object.keys(plan.hauls ?? {}).find((haul) => isPosted(plan, haul) && plan.hauls[haul].log === id && !plan.hauls[haul].paid);
+    if (own) {
+      record(postedWhole(plan, own), { at, earned });
+      paid.hauls.push(own);
+    } else if (!trips.length) {
+      // The mission was removed before its pay was known.
+      if (better) record({ title: entry.title, log: { id } }, { at: entry.at, earned });
+      continue;
+    } else if (trips.some((mission) => mission.paid) && !better) continue;
+    else record(trips[0], { at, earned });
+    paid.missions.push(...missionIds(trips));
+  }
+  return paid;
 }
 
 /** Whether the game's log will tell when this mission is done and paid, so that ticking its stops isn't enough. */

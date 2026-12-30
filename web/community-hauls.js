@@ -65,8 +65,16 @@ function button(label, className, key, onClick, name) {
   node.type = "button";
   node.dataset.key = key;
   if (name) node.setAttribute("aria-label", name);
-  node.addEventListener("click", onClick);
+  // The second click of a double-click can land on what has just taken this button's place.
+  node.addEventListener("click", (event) => { if (!(event.detail > 1)) onClick(event); });
   return node;
+}
+
+/** A key that is held down presses a button once, and not whatever gets the focus after it as well. */
+export function ignoreHeldKeys(root) {
+  root.addEventListener("keydown", (event) => {
+    if (event.repeat && event.key === "Enter" && event.target.tagName.toLowerCase() !== "textarea") event.preventDefault();
+  });
 }
 
 /** Changes text only if it is another one, so that a screen reader doesn't repeat it. */
@@ -96,6 +104,8 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
   let working = false;
   let latest = 0; // Only the newest answer is shown, so a slow one can't undo an action.
   let quiet = false; // The next news has the player's own doing in it.
+  let unread = null; // {id, text} of a haul that couldn't be read, and what was said about it.
+  let lost = null; // A haul that isn't in the community any more.
   let missed = ""; // What happened while the open window showed something else.
   let timer;
   let whole = { open: false, closed: false };
@@ -208,8 +218,16 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
   async function read(id) {
     try {
       learn(await call(path(id)));
+      if (unread?.id === id) {
+        if (chosen === id && $("community-hauls-status").textContent === unread.text) tell("");
+        unread = null;
+      }
     } catch (error) {
-      if (chosen === id) tell(error.message);
+      if (chosen === id) {
+        tell(error.message);
+        if (error.code === "not_found") lost = id;
+        else unread = { id, text: error.message };
+      }
     }
     draw();
   }
@@ -249,6 +267,9 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     const row = element("li", undefined, "community-haul-part");
     const head = element("div", undefined, "community-haul-head");
     const heading = element("h4", haul.parts.length > 1 ? "Part " + (index + 1) : "The whole haul");
+    // Where the keyboard goes after something was done with this part. On another button, Enter pressed twice would do that as well.
+    heading.tabIndex = -1;
+    heading.dataset.key = "part:" + part.id;
     const words = element("div");
     words.append(heading, element("p", partState(part, news.me), "note"));
     head.append(words);
@@ -275,17 +296,18 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     const summary = summaryOf(chosen);
     // What the list knows already doesn't have to wait.
     const about = haul ?? summary;
+    const waiting = lost === chosen ? "" : "Loading…";
     write($("community-haul-title"), about?.title ?? "Haul");
     const lines = about ? [
       (about.poster?.id === news.me ? "Posted by you" : "Posted by " + (about.poster?.name ?? "a former member")) + " on " + day(about.posted_at),
-      about.closed_at && (about.outcome === "delivered" ? "Delivered " : "Cancelled ") + "on " + day(about.closed_at) + ". Closed hauls are deleted after 30 days.",
-    ].filter(Boolean) : ["Loading…"];
+      about.closed_at && (about.outcome === "delivered" ? "Delivered " : "Cancelled ") + "on " + day(about.closed_at) + ". Closed hauls are deleted after 30 days at most.",
+    ].filter(Boolean) : [waiting].filter(Boolean);
     put("community-haul-facts", [lines, haul?.note], () => [...lines.map((line) => element("p", line, "note")), ...haul?.note ? [element("blockquote", haul.note)] : []]);
     const flown = haul && plan.read().missions.map(({ haul: of, kept }) => of ?? kept).filter((of) => of?.id === haul.id);
     if (asking && !haul) asking = null;
     const question_ = asking && [asking.key, asking.text];
-    put("community-haul-parts", [haul?.parts, haul?.closed_at, haul?.poster, news.state, news.manage, news.me, flown, question_, haul?.parts.map(plan.misfit)], () =>
-      haul ? haul.parts.map((part, index) => partRow(haul, part, index)) : [element("li", "Loading…", "note")]);
+    put("community-haul-parts", [waiting, haul?.parts, haul?.closed_at, haul?.poster, news.state, news.manage, news.me, flown, question_, haul?.parts.map(plan.misfit)], () =>
+      haul ? haul.parts.map((part, index) => partRow(haul, part, index)) : waiting ? [element("li", waiting, "note")] : []);
     put("community-haul-actions", [haul && mayClose(haul), haul && canPutBack(haul), question_], () => {
       if (!haul) return [];
       const keys = [
@@ -367,7 +389,7 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
       if (stray.length) throw new Error("Your plan has the whole contract, with cargo from " + list(stray.map(plan.placeName)) + " aboard that isn't in this part. Undo that stop or finish it first.");
       newPlan(haul, { parts: [part] });
       return "It is in your plan.";
-    }, () => keyed("back:" + part));
+    }, () => keyed("part:" + part));
   }
 
   function claim(haul, part, name) {
@@ -400,7 +422,7 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
       const now = strayCargo(plan.read(), answer, [part.id]);
       newPlan(answer, { parts: [part.id], force: now.every((place) => stray.includes(place)) });
       return "You claimed " + name + ". It is in your plan." + (plan.read().missions.length <= whole ? " It takes the place of the whole contract." : "");
-    }, () => keyed("back:" + part.id));
+    }, () => keyed("part:" + part.id));
     if (doubts.length) ask("claim:" + part.id, doubts.join(" ") + " Claim " + name + " anyway?", ["Claim it", go]);
     else void go();
   }
@@ -421,7 +443,7 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     ask("back:" + part.id, "Give back " + name + "? Others can claim it then, and it leaves your plan." + backWarning(missionsOfPart(plan.read(), haul.id, part.id)), ["Give it back", () => act(async () => {
       await release(haul.id, part.id, part.claim);
       return "You gave back " + name + ".";
-    }, () => keyed("claim:" + part.id))]);
+    }, () => keyed("part:" + part.id))]);
   }
 
   function askFree(haul, part, name) {
@@ -429,7 +451,7 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     ask("free:" + part.id, "Free " + name + "? " + part.holder.name + " loses it, and others can claim it." + (loaded ? " They have cargo of it aboard." : ""), ["Free it", () => act(async () => {
       learn(await call(path(haul.id, "parts", part.id, "claim"), "DELETE", {}));
       return name[0].toUpperCase() + name.slice(1) + " is free again.";
-    }, () => keyed("claim:" + part.id))]);
+    }, () => keyed("part:" + part.id))]);
   }
 
   function askClose(haul) {
@@ -437,7 +459,7 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     const close = (outcome, said) => () => act(async () => {
       learn(await call(path(haul.id, "close"), "PUT", { outcome }));
       return said + (outcome === "cancelled" && plan.read().hauls[haul.id]?.original ? " You can put the mission back in your plan." : "");
-    }, () => keyed("restore"));
+    });
     ask("close", "Close this haul? Nobody can claim or change it afterwards." + (flying ? " Others still fly " + plural(flying, "part") + "." : ""),
       ["It was delivered", close("delivered", "The haul is closed as delivered.")], ["Cancel the haul", close("cancelled", "The haul is cancelled.")]);
   }
@@ -495,6 +517,7 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     const focused = root.contains(document.activeElement);
     if (had !== hasHauls(next) || could !== canPost() || last?.server !== next?.server) changed();
     draw();
+    if (chosen && unread?.id === chosen && next?.state === "ready") void read(chosen);
     if (focused && !root.contains(document.activeElement)) settled();
   }
 
@@ -581,6 +604,8 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
       draw();
     });
   }
+  ignoreHeldKeys(root);
+  ignoreHeldKeys(dialog);
   document.addEventListener("visibilitychange", () => void poll());
   void poll();
 
@@ -863,6 +888,8 @@ function createPostDialog({ dialog, plan, call, known, posted }) {
     if (wrongTotals(draft).length && doubted !== totals) {
       doubted = totals;
       say(totals + " Check the amounts, or press Post again to post it like this.");
+      // Not on the button, or Enter pressed twice would post it unread.
+      $("post-feedback").focus();
       return;
     }
     sending = true;
@@ -886,7 +913,7 @@ function createPostDialog({ dialog, plan, call, known, posted }) {
       posted(haul, { original: structuredClone(original), again: !isAsSent(haul, sent) });
     } catch (error) {
       // The mission has a key of its own, so it is never posted twice.
-      say(error.message + (["unreachable", undefined].includes(error.code) ? " You can safely try again." : ""));
+      say(error.message + (["unreachable", "too_slow", undefined].includes(error.code) ? " You can safely try again." : ""));
     }
     sending = false;
     $("post-send").disabled = false;

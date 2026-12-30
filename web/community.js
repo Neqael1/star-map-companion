@@ -1,5 +1,5 @@
 // The Community window: signing in to an invite-only server, and its members, invites, ranks and activity.
-import { createCommunityHauls, withHauls } from "./community-hauls.js";
+import { createCommunityHauls, hasHauls, withHauls } from "./community-hauls.js";
 import { createCommunityLive, withOnline } from "./community-live.js";
 import { createCommunityPanel, sectionsFor } from "./community-panel.js";
 
@@ -339,6 +339,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, haulsCha
   });
   $("community-delete").addEventListener("click", () => {
     say("community-delete-question", "Delete your account on " + serverName(status.server) + "? This removes the account, what you sign in with (your Discord name and ID, or your username and password), and your sign-ins on all devices. Copies can stay in the server's backups for up to 14 days. "
+      + (hasHauls(hauls.news()) ? "Hauls you posted are closed and parts you have are free again. The title and note you wrote stay until the haul is deleted. " : "")
       + "Your plan, missions and earnings on this computer are kept. You'd need a new invite to join again.");
     $("community-delete-confirm").hidden = false;
     $("community-delete-no").focus();

@@ -4,9 +4,10 @@ import test from "node:test";
 
 const read = (file) => readFileSync(new URL("../web/" + file, import.meta.url), "utf8");
 const panel = read("community-panel.js");
-const source = read("community.js") + panel;
+const live = read("community-live.js");
+const source = read("community.js") + live + panel;
 const module = (text) => "data:text/javascript," + encodeURIComponent(text);
-const { describe, hostOf, isSignInUrl, inviteSummary, memberSummary, removedSummary, rankSummary, permissionNames, movedOrder, logParts, logSentence, logDays, sectionsFor, may, PERMISSIONS } = await import(module(read("community.js").replaceAll('"./community-panel.js"', JSON.stringify(module(panel)))));
+const { describe, hostOf, isSignInUrl, inviteSummary, memberSummary, removedSummary, rankSummary, permissionNames, movedOrder, logParts, logSentence, logDays, sectionsFor, may, PERMISSIONS } = await import(module(read("community.js").replaceAll('"./community-panel.js"', JSON.stringify(module(panel))).replaceAll('"./community-live.js"', JSON.stringify(module(live)))));
 
 const server = { name: "Hauliers", host: "club.example.org" };
 const account = { id: "a1", name: "Ada", role: "member" };
@@ -164,7 +165,7 @@ test("what can be done to somebody comes from the server, and the risky things a
   assert.match(source, /rank\.assignable/);
   for (const words of [/Make " \+ member\.name \+ " an owner\? /, /Step down as owner\? /, /Delete the rank " \+ rank\.name \+ "\? /]) assert.match(source, words);
   const page = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
-  for (const name of ["account", "members", "invites", "ranks", "activity"]) assert.match(page, new RegExp('data-section="' + name + '"'));
+  for (const name of ["online", "account", "members", "invites", "ranks", "activity"]) assert.match(page, new RegExp('data-section="' + name + '"'));
   assert.match(page, /see your name, rank and when you joined/);
   assert.match(page, /activity log keeps what was done for 90 days/);
 });

@@ -12,7 +12,7 @@ test("every element id is unique", () => {
 });
 
 test("the scripts only look up elements the page has", () => {
-  for (const file of ["app.js", "cargo-scene-panel.js", "cargo-diagram.js", "crate-editor.js", "mobile-share.js", "community.js", "community-panel.js"]) {
+  for (const file of ["app.js", "cargo-scene-panel.js", "cargo-diagram.js", "crate-editor.js", "mobile-share.js", "community.js", "community-live.js", "community-panel.js"]) {
     const wanted = [...read(file).matchAll(/(?:\$|byId|getElementById)\("([^"]+)"\)/g)].map(([, id]) => id);
     assert.deepEqual([...new Set(wanted)].filter((id) => !ids.includes(id)), [], file);
   }

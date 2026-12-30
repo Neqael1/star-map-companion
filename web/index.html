@@ -51,7 +51,7 @@
       <a href="#earnings" data-nav="earnings"><svg class="icon" aria-hidden="true"><use href="#i-earnings"/></svg><span>Earnings</span></a>
     </nav>
     <div class="app-actions">
-      <button type="button" id="open-community" class="button quiet" aria-label="Community" title="Community"><svg class="icon" aria-hidden="true"><use href="#i-community"/></svg></button>
+      <button type="button" id="open-community" class="button quiet" aria-label="Community" title="Community"><svg class="icon" aria-hidden="true"><use href="#i-community"/></svg><span id="community-online" class="badge" aria-hidden="true" hidden></span></button>
       <button type="button" id="open-update" class="button quiet" aria-label="App updates" title="App updates"><svg class="icon" aria-hidden="true"><use href="#i-update"/></svg><span id="update-label"></span></button>
       <button type="button" id="open-telemetry" class="button quiet connection" data-phase="idle"><i aria-hidden="true"></i><span id="connection-label">Connect game</span></button>
       <button type="button" id="open-mobile" class="button quiet" aria-label="Open on phone"><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg><span>Phone</span></button>
@@ -373,6 +373,7 @@
       <h2 id="community-title">Community</h2>
       <button type="button" id="close-community" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
       <div id="community-tabs" class="segmented community-tabs" role="group" aria-label="Community sections" hidden>
+        <button type="button" data-section="online">Online</button>
         <button type="button" data-section="account" aria-pressed="true">Account</button>
         <button type="button" data-section="members">Members</button>
         <button type="button" data-section="invites">Invites</button>
@@ -390,12 +391,41 @@
           <div class="telemetry-controls"><button type="submit" id="community-continue" class="button primary" aria-describedby="community-host">Sign in with Discord</button></div>
         </form>
         <p id="community-privacy" class="note">That community's server stores your Discord name and ID. It gets no email address or password, and nothing from the game is sent. Other members see your name, rank and when you joined, and the community's activity log keeps what was done for 90 days.</p>
+        <p id="community-live-privacy" class="note">If the server shows who is online, other members see when this app is running, unless you choose to appear offline.</p>
       </div>
       <div class="telemetry-controls">
         <a id="community-open-link" class="button" target="_blank" rel="noopener noreferrer" hidden>Open the sign-in page</a>
         <button type="button" id="community-cancel" class="button" hidden>Cancel</button>
         <button type="button" id="community-updates" class="button primary" hidden>Open App updates</button>
         <button type="button" id="community-forget" class="button" hidden>Use a different server</button>
+      </div>
+      <div id="community-live" class="community-block" hidden>
+        <section id="community-online-section" class="setting" aria-labelledby="community-online-title">
+          <h3 id="community-online-title" tabindex="-1">Online</h3>
+          <p id="community-online-count"></p>
+          <ul id="community-online-list" class="community-list" aria-labelledby="community-online-title"></ul>
+          <div class="telemetry-controls"><button type="button" id="community-online-all" class="button" hidden>Show all</button></div>
+          <label class="switch"><input type="checkbox" role="switch" id="community-appear-offline" aria-describedby="community-appear-offline-note">Appear offline</label>
+          <p id="community-appear-offline-note">Only the members of your party can then see that you're online.</p>
+        </section>
+        <section id="community-party-section" class="setting" aria-labelledby="community-party-title">
+          <h3 id="community-party-title" tabindex="-1">Party</h3>
+          <div id="community-party-none" class="community-block">
+            <p class="note">Start a party and give its code to the members you play with, or join theirs.</p>
+            <form id="community-party-form" class="community-invite-form" novalidate>
+              <label class="field">Party code<input id="community-party-field" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="32"></label>
+              <button type="submit" class="button">Join party</button>
+            </form>
+            <div class="telemetry-controls"><button type="button" id="community-party-start" class="button primary">Start a party</button></div>
+          </div>
+          <div id="community-party" class="community-block" hidden>
+            <p class="note">Members of this community can join with this code.</p>
+            <div class="community-party-code"><strong id="community-party-code"></strong><button type="button" id="community-party-copy" class="button" aria-label="Copy the party code">Copy</button></div>
+            <ul id="community-party-members" class="community-list" aria-labelledby="community-party-title"></ul>
+            <div class="telemetry-controls"><button type="button" id="community-party-leave" class="button">Leave party</button></div>
+          </div>
+        </section>
+        <p id="community-live-status" class="community-says" role="status"></p>
       </div>
       <div id="community-account" class="community-block" hidden>
         <dl class="community-account">

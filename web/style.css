@@ -313,6 +313,9 @@ dialog::backdrop { background: #080b0ecc; }
 #community-dialog { scroll-padding: 140px 0 72px; .dialog-head { flex-wrap: wrap; row-gap: 12px; } h3:focus { outline-offset: 4px; } }
 /* One section at a time needs no rule above it; removed players stay set off from the members. */
 .community-tabbed .setting:not(#community-removed-section) { padding-top: 0; border-top: 0; }
+#community-online-section { padding-top: 0; border-top: 0; }
+#community-party-form input { width: 160px; text-transform: uppercase; }
+.community-party-code { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; strong { font: 600 2.4rem/1.1 var(--sign); letter-spacing: .12em; user-select: all; } }
 .community-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 8px; margin-left: auto; select { width: auto; max-width: 100%; } .community-pick { display: flex; flex: 0 0 100%; flex-wrap: wrap; justify-content: flex-end; gap: 8px; } }
 .community-says { position: sticky; bottom: 8px; z-index: 2; padding: 10px 14px; border: 1px solid var(--edge); border-radius: 8px; background: var(--raised); font-size: .93rem; }
 .community-list .community-note { flex: 1 1 100%; }

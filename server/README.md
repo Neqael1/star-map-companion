@@ -495,6 +495,8 @@ After a restore:
   new password don't work any more.
 - **Hauls are as they were when the backup was made**, without the names of players who are gone
   since. Parts claimed after that are free again, and hauls posted after it are missing.
+  For parts that members still have, apps of version 0.11.0 or newer send again which stops are
+  done, once their player is signed in again.
 - The activity log is that of the backup too. What was done since is missing from it,
   and so is the restore.
 

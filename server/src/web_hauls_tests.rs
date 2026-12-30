@@ -101,7 +101,15 @@ async fn a_haul_is_posted_flown_and_closed_as_agreed() {
     let [ada, bo, cy] = &people[..] else { panic!() };
     let person = |who: &Person, name: &str| json!({ "id": who.id, "name": name });
     let empty = community.board(ada).await;
-    assert_eq!(empty, json!({ "revision": 1, "open": [], "closed": [] }));
+    // The same in all answers.
+    let epoch = empty["epoch"].clone();
+    assert_eq!(epoch.as_str().unwrap().len(), 32);
+    let listed = |revision: u64, open: &[Value], closed: &[Value]| {
+        json!({
+            "epoch": epoch, "revision": revision, "open": open, "closed": closed,
+        })
+    };
+    assert_eq!(empty, listed(1, &[], &[]));
 
     let before = community.app.now();
     let boxed = json!({
@@ -132,7 +140,7 @@ async fn a_haul_is_posted_flown_and_closed_as_agreed() {
     let haul = community.post_haul(ada, sent.clone()).await;
     let claim = haul["parts"][0]["claim"].clone();
     let expected = json!({
-        "id": haul["id"], "version": 1, "title": "Quartz for Hurston",
+        "epoch": epoch, "id": haul["id"], "version": 1, "title": "Quartz for Hurston",
         "note": "Bring a large ship", "contract": { "id": "c-1", "definition": null },
         "poster": person(ada, "player0"), "posted_at": haul["posted_at"], "closed_at": null,
         "outcome": null,
@@ -163,7 +171,7 @@ async fn a_haul_is_posted_flown_and_closed_as_agreed() {
         })
     };
     let board = community.board(ada).await;
-    let expected_board = json!({ "revision": 2, "open": [summary([1, 1, 0], 1, 1)], "closed": [] });
+    let expected_board = listed(2, &[summary([1, 1, 0], 1, 1)], &[]);
     assert_eq!(board, expected_board);
 
     // Bo takes the other part. Nobody else is told the claim.
@@ -188,7 +196,7 @@ async fn a_haul_is_posted_flown_and_closed_as_agreed() {
     assert_eq!(community.claim(bo, &haul, 1).await, to_bo);
     let refused = community.try_claim(cy, &haul, 1);
     refused.await.is_error(409, "part_taken");
-    let expected_board = json!({ "revision": 3, "open": [summary([0, 1, 0], 0, 2)], "closed": [] });
+    let expected_board = listed(3, &[summary([0, 1, 0], 0, 2)], &[]);
     assert_eq!(community.board(cy).await, expected_board);
 
     // The haul closes with its last stop. Undoing one works until then.
@@ -204,6 +212,7 @@ async fn a_haul_is_posted_flown_and_closed_as_agreed() {
         let body = progress(claim, &done[..1], &done[1..]);
         let seen = community.done(by, "PUT", path, body).await;
         assert_eq!(seen["version"], version);
+        assert_eq!(seen["epoch"], epoch);
         assert_eq!(seen["closed_at"], Value::Null);
         let number = usize::from(by.id == bo.id);
         assert_eq!(seen["parts"][number]["pickups"][0]["done"], done[0]);
@@ -212,6 +221,7 @@ async fn a_haul_is_posted_flown_and_closed_as_agreed() {
     let last = progress(&claim, &[true], &[true]);
     let closed = community.done(ada, "PUT", &own, last.clone()).await;
     assert_eq!(closed["version"], 7);
+    assert_eq!(closed["epoch"], epoch);
     assert_eq!(closed["outcome"], "delivered");
     assert!(closed["closed_at"].as_u64().unwrap() >= haul["posted_at"].as_u64().unwrap());
     // The answer to that may be lost as well.
@@ -238,7 +248,7 @@ async fn a_haul_is_posted_flown_and_closed_as_agreed() {
     let mut expected = summary([0, 0, 2], 1, 7);
     expected["outcome"] = json!("delivered");
     expected["closed_at"] = closed["closed_at"].clone();
-    let expected = json!({ "revision": revision, "open": [], "closed": [expected] });
+    let expected = listed(revision, &[], &[expected]);
     assert_eq!(board, expected);
 }
 
@@ -282,6 +292,7 @@ async fn who_may_do_what_with_the_hauls_of_others() {
             assert_eq!(after["parts"][0]["claim"], Value::Null);
             assert_eq!(after["parts"][0]["pickups"][0]["done"], false);
             assert_eq!(after["version"], 4);
+            assert_eq!(after["epoch"], haul["epoch"]);
             // Nobody has it any more, so there is nothing to change.
             let again = community.ask(by, "DELETE", &path, Value::Null).await;
             assert_eq!((again.status, again.json()), (StatusCode::OK, after));
@@ -293,7 +304,9 @@ async fn who_may_do_what_with_the_hauls_of_others() {
         let close = of(&haul, "/close");
         let answer = community.ask(by, "PUT", &close, cancelled.clone()).await;
         if closes {
-            assert_eq!(answer.json()["outcome"], "cancelled");
+            let closed = answer.json();
+            assert_eq!(closed["outcome"], "cancelled");
+            assert_eq!(closed["epoch"], haul["epoch"]);
         } else {
             answer.is_error(403, "not_allowed");
             community

@@ -614,6 +614,49 @@ fn the_revision_never_goes_back() {
 }
 
 #[test]
+fn each_restore_starts_a_new_epoch() {
+    let folder = Folder::new();
+    let epoch = |database: &Database| {
+        let epochs: Vec<String> = column(database, "SELECT epoch FROM haul_revision");
+        epochs[0].clone()
+    };
+    // From before there were hauls.
+    drop(open_version(&folder, 4));
+    let mut database = open(&folder);
+    let old = backups(&folder)[0].clone();
+    let owner = join(&mut database, 0).1.id;
+    let haul = post(&mut database, &owner, "a", 1, NOW);
+    let first = epoch(&database);
+    assert_eq!(first.len(), 32);
+    drop(database);
+    back_up_daily(&folder.0, NOW).unwrap();
+    let made = backups(&folder);
+    let new = made.iter().find(|name| **name != old).unwrap().clone();
+
+    // Neither a restart nor a change starts one.
+    let mut database = open(&folder);
+    fly(&mut database, &owner, &haul, 0, [true, false]);
+    database.tidy(NOW).unwrap();
+    drop(database);
+    assert_eq!(epoch(&open(&folder)), first);
+
+    let mut known = vec![first];
+    for (backup, later) in [(&new, 1), (&new, 2), (&old, 3), (&old, 4), (&new, 5)] {
+        restore(&folder.0, backup, NOW + later * MINUTE).unwrap();
+        let mut database = open(&folder);
+        let now = epoch(&database);
+        assert!(!known.contains(&now), "{backup}");
+        if backup == &new {
+            assert_eq!(board(&mut database, &owner)["epoch"], now);
+            assert_eq!(seen(&mut database, &owner, &haul.id)["epoch"], now);
+        }
+        drop(database);
+        assert_eq!(epoch(&open(&folder)), now);
+        known.push(now);
+    }
+}
+
+#[test]
 fn a_restore_gives_no_haul_back_to_whoever_is_gone() {
     let folder = Folder::new();
     let mut database = open(&folder);

@@ -139,6 +139,8 @@ pub struct Part {
 /// A haul as one reader sees it.
 #[derive(Debug, Serialize)]
 pub struct Haul {
+    /// Another one after each restore of a backup.
+    epoch: String,
     pub id: String,
     pub version: u64,
     title: String,
@@ -179,6 +181,8 @@ pub struct Summary {
 
 #[derive(Debug, Serialize)]
 pub struct Board {
+    /// The same as in each haul.
+    epoch: String,
     pub revision: u64,
     pub open: Vec<Summary>,
     pub closed: Vec<Summary>,
@@ -325,9 +329,16 @@ pub fn revision(connection: &Connection) -> rusqlite::Result<u64> {
     connection.query_row("SELECT revision FROM haul_revision", [], |row| row.get(0))
 }
 
-/// Go on counting above `other`, which another database had reached.
+fn epoch(connection: &Connection) -> rusqlite::Result<String> {
+    connection.query_row("SELECT epoch FROM haul_revision", [], |row| row.get(0))
+}
+
+/// Make this database, which is a restored backup, one that apps can tell from
+/// all before it: with a new epoch, and counting on above `other`, which the
+/// replaced one had reached.
 pub fn go_on_from(connection: &Connection, other: u64) -> rusqlite::Result<()> {
-    let query = "UPDATE haul_revision SET revision = max(revision, ?1) + 1";
+    let query = "UPDATE haul_revision
+                 SET revision = max(revision, ?1) + 1, epoch = lower(hex(randomblob(16)))";
     connection.execute(query, [other])?;
     Ok(())
 }
@@ -406,12 +417,14 @@ pub fn tidy(database: &mut Database, now: u64) -> Result<(), Problem> {
 /// The haul as `by` sees it.
 fn show(connection: &Connection, id: &str, by: &Account) -> Result<Haul, Problem> {
     let names = names(connection)?;
+    let epoch = epoch(connection)?;
     let query = "SELECT number, id, version, title, note, contract, contract_definition, poster,
                  posted_at, closed_at, outcome FROM hauls WHERE id = ?1";
     let found = connection.query_row(query, [id], |row| {
         let contract: Option<String> = row.get(5)?;
         let definition = row.get(6)?;
         let haul = Haul {
+            epoch: String::new(),
             id: row.get(1)?,
             version: row.get(2)?,
             title: row.get(3)?,
@@ -426,6 +439,7 @@ fn show(connection: &Connection, id: &str, by: &Account) -> Result<Haul, Problem
         Ok((row.get::<_, i64>(0)?, haul))
     });
     let (number, mut haul) = found.optional()?.ok_or(Problem::NotFound)?;
+    haul.epoch = epoch;
     let mut query = connection.prepare(
         "SELECT id, holder, claim, pickups_done, deliveries_done, stops
          FROM haul_parts WHERE haul = ?1 ORDER BY position",
@@ -568,6 +582,7 @@ impl Database {
             "WHERE closed_at IS NOT NULL ORDER BY closed_at DESC, number DESC LIMIT {CLOSED_SHOWN}"
         );
         Ok(Board {
+            epoch: epoch(&change)?,
             revision: revision(&change)?,
             open: summaries(&change, &by, &names, open)?,
             closed: summaries(&change, &by, &names, &closed)?,

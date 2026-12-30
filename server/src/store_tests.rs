@@ -345,7 +345,9 @@ fn every_action_checks_for_itself_who_asks() {
             database
                 .close_haul(by, &haul, Outcome::Cancelled, NOW)
                 .map(drop),
-            database.free_part(by, &haul, &part, None, NOW).map(drop),
+            database
+                .free_part(by, &haul, &part, None, None, NOW)
+                .map(drop),
         ]
         .into_iter()
         .enumerate()

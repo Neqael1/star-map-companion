@@ -1,4 +1,4 @@
-/** Just enough of a page to run a part of index.html in: elements, focus and events, but no styles. */
+/** Just enough of a page to run a part of a real one in: elements, focus and events, but no styles. */
 import { readFileSync } from "node:fs";
 
 const VOID = new Set(["input", "br", "img", "meta", "link", "hr"]);
@@ -34,7 +34,7 @@ class Element extends EventTarget {
     this.attributes.set(name, value);
     if (name === "hidden") this.hidden = true;
     else if (name.startsWith("data-")) this.dataset[name.slice(5)] = value;
-    else if (["id", "type"].includes(name)) this[name] = value;
+    else if (["id", "name", "type"].includes(name)) this[name] = value;
   }
   getAttribute(name) { return this.attributes.get(name) ?? null; }
   removeAttribute(name) { this.attributes.delete(name); }
@@ -44,14 +44,31 @@ class Element extends EventTarget {
       yield* child.all();
     }
   }
-  /** Only an ID, a class, a tag, or one attribute with its value. */
+  /** One element without its surroundings: a tag, an ID, a class and an attribute with or without its value, or some of these. */
+  matches(selector) {
+    const [, tag, id, className, attribute, value] = /^(\w+)?(?:#([\w-]+))?(?:\.([\w-]+))?(?:\[([\w-]+)(?:="?(.*?)"?)?\])?$/.exec(selector);
+    const has = attribute && (attribute.startsWith("data-") ? this.dataset[attribute.slice(5)] : this.getAttribute(attribute));
+    return (!tag || this.tagName === tag) && (!id || this.id === id) && (!className || this.className.split(" ").includes(className)) &&
+      (!attribute || (value === undefined ? has != null : has === value));
+  }
+  querySelectorAll(selector) { return [...this.all()].filter((node) => node.matches(selector)); }
   querySelector(selector) {
-    const [, id, className, data, attribute, value, tag] = /^(?:#([\w-]+)|\.([\w-]+)|\[(data-)?([\w-]+)="(.*)"\]|(\w+))$/.exec(selector);
-    for (const node of this.all()) {
-      if (id ? node.id === id : className ? node.className.split(" ").includes(className) : tag ? node.tagName === tag :
-        (data ? node.dataset[attribute] : node.getAttribute(attribute)) === value) return node;
-    }
+    for (const node of this.all()) if (node.matches(selector)) return node;
     return null;
+  }
+  closest(selector) {
+    for (let node = this; node; node = node.parentElement) if (node.matches(selector)) return node;
+    return null;
+  }
+  /** Of a form. */
+  get elements() { return Object.fromEntries(this.querySelectorAll("input").map((input) => [input.name, input])); }
+  get classList() {
+    return {
+      toggle: (name, on) => {
+        const others = this.className.split(" ").filter((other) => other && other !== name);
+        this.className = (on ? [...others, name] : others).join(" ");
+      },
+    };
   }
   contains(node) {
     for (; node; node = node.parentElement) if (node === this) return true;
@@ -69,9 +86,12 @@ class Element extends EventTarget {
   click() { this.dispatchEvent(new Event("click")); }
 }
 
-/** The element with this ID from index.html, in a page of its own, with others after it. */
-export function pageWith(id, ...others) {
-  const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8").replaceAll(/<svg[\s\S]*?<\/svg>/g, "");
+/** The element with this ID from the app's index.html, in a page of its own, with others after it. */
+export const pageWith = (...ids) => pageFrom("web/index.html", ...ids);
+
+/** The same from another file. */
+export function pageFrom(file, id, ...others) {
+  const html = readFileSync(new URL("../" + file, import.meta.url), "utf8").replaceAll(/<svg[\s\S]*?<\/svg>/g, "");
   const body = new Element("body");
   const events = new EventTarget();
   globalThis.CSS = { escape: String };

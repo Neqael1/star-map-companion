@@ -197,6 +197,7 @@ struct Stops<T> {
 /// What decides whether a haul may be changed.
 struct Found {
     number: i64,
+    version: u64,
     title: String,
     poster: Option<String>,
     is_closed: bool,
@@ -240,13 +241,15 @@ fn person(id: Option<String>, names: &HashMap<String, String>) -> Option<Person>
 }
 
 fn find(connection: &Connection, id: &str) -> Result<Found, Problem> {
-    let query = "SELECT number, title, poster, closed_at IS NOT NULL FROM hauls WHERE id = ?1";
+    let query =
+        "SELECT number, version, title, poster, closed_at IS NOT NULL FROM hauls WHERE id = ?1";
     let found = connection.query_row(query, [id], |row| {
         Ok(Found {
             number: row.get(0)?,
-            title: row.get(1)?,
-            poster: row.get(2)?,
-            is_closed: row.get(3)?,
+            version: row.get(1)?,
+            title: row.get(2)?,
+            poster: row.get(3)?,
+            is_closed: row.get(4)?,
         })
     });
     found.optional()?.ok_or(Problem::NotFound)
@@ -271,6 +274,14 @@ impl Found {
     fn need_open(&self) -> Result<(), Problem> {
         if self.is_closed {
             return Err(Problem::HaulClosed);
+        }
+        Ok(())
+    }
+
+    /// Whoever says which version they looked at must not undo what came after.
+    fn need_version(&self, seen: Option<u64>) -> Result<(), Problem> {
+        if seen.is_some_and(|seen| seen != self.version) {
+            return Err(Problem::HaulChanged);
         }
         Ok(())
     }
@@ -669,13 +680,15 @@ impl Database {
     }
 
     /// Give one's own part back, or take it from somebody else. With `claim`,
-    /// only as long as that is the one it is held by.
+    /// only as long as that is the one it is held by, and with `seen` only if the
+    /// haul still has that version.
     pub fn free_part(
         &mut self,
         by: &str,
         id: &str,
         part: &str,
         claim: Option<&str>,
+        seen: Option<u64>,
         now: u64,
     ) -> Result<Haul, Problem> {
         let change = begin(&mut self.connection)?;
@@ -689,6 +702,7 @@ impl Database {
         let Some(holder) = &part.holder else {
             return show(&change, id, &by);
         };
+        haul.need_version(seen)?;
         if !part.is_held_by(&by) {
             haul.need_manager(&by)?;
             let title = &haul.title;
@@ -740,6 +754,7 @@ impl Database {
                 "This part of the haul has another number of stops.",
             ));
         }
+        haul.need_version(progress.version)?;
         self.allowances.change(&by, now)?;
         let (pickups, deliveries) = (marks(&progress.pickups), marks(&progress.deliveries));
         change.execute(
@@ -790,4 +805,7 @@ pub struct Progress {
     pub claim: String,
     pub pickups: Vec<bool>,
     pub deliveries: Vec<bool>,
+    /// Of the haul that this goes by. An app leaves it out: its plan has the last
+    /// word on the stops, and it asks for the others right before.
+    pub version: Option<u64>,
 }

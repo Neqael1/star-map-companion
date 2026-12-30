@@ -325,7 +325,8 @@ party. Nobody else is, whatever their rank, and nothing shows them that somethin
 A member can post a haul for others to help with, which needs app version 0.11.0 or newer.
 It is divided into parts, and every member can see it and claim parts. The first to claim a
 part has it until they give it back, and says in their app which stops are done. A haul closes
-by itself once every stop is.
+by itself once every stop is. From version 0.8.0 on, all of this except posting also works on
+the [page for browsers](#7-the-page-for-browsers), so also on a phone.
 
 - Whoever posted a haul can close it and free its parts. So can members whose rank allows
   them to **manage hauls**, which officers may from the update to version 0.6.0 on. When a part
@@ -354,10 +355,12 @@ by itself once every stop is.
 At the address of your server, members can sign in with any browser and do what their
 rank allows, without the app:
 
-- everyone: see the members and ranks, sign out, and delete their own account. With a
-  private account also change the password
+- everyone: see the members and ranks, look at the [hauls](#hauls), claim parts of them and
+  mark stops as done, sign out, and delete their own account. With a private account also
+  change the password
+- everyone, for hauls they posted: close them and free their parts
 - with the permission for it: make invites, remove members, give ranks, read the
-  activity
+  activity, close hauls of others and free parts of them
 - owners: all of that, change ranks and owners, and help members who forgot their
   password
 
@@ -588,6 +591,9 @@ is **nginx** with your own configuration, add `client_max_body_size 3m;` to it t
 [example](#4-point-the-reverse-proxy-at-it), and reload it. Without that, reports with a picture
 of more than about 750 KB never arrive.
 
+With version 0.8.0, members can also claim and fly [hauls](#hauls) on the
+[page for browsers](#7-the-page-for-browsers). It changes nothing in the database.
+
 ## Backups
 
 The server makes a backup every night (after midnight UTC, or later if it was
@@ -604,14 +610,14 @@ incomplete. The files in `backups` are always whole.
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.7.0 restore
+     ghcr.io/neqael1/star-map-server:0.8.0 restore
    ```
 
 3. Run the same command again with the name of the one you want at the end:
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.7.0 restore community-2026-12-27-001500.db
+     ghcr.io/neqael1/star-map-server:0.8.0 restore community-2026-12-27-001500.db
    ```
 
 4. **Start** the app.
@@ -680,9 +686,9 @@ After a restore:
 | When feedback reports came, without whose they were | for the limit of all together | a day |
 | For deleted accounts: the random account ID, whether the player was removed and whether they were let back in | to delete them again after a restore | you delete `removed-accounts.txt` |
 
-All members see each other's name, rank and when they joined, and who is an owner. In the
-app they also see who is online, except for members who chose to appear offline, and all
-[hauls](#hauls) with the names of who posted them and who has their parts. The
+All members see each other's name, rank and when they joined, who is an owner, and all
+[hauls](#hauls) with the names of who posted them and who has their parts. In the app they
+also see who is online, except for members who chose to appear offline. The
 members of one party see each other's squad, and the ship and place of those who share them.
 
 The pages for browsers set three cookies, all only for signing in: one for the way to
@@ -749,7 +755,7 @@ cargo test --locked --features test-discord
 ```
 
 `src/portal/` has the pages for browsers, which become part of the program.
-`community-panel.js` there is a copy of the one in the app's `web/`.
+`community-panel.js` and `haul-text.js` there are copies of the ones in the app's `web/`.
 
 The tests use stand-ins for Discord and GitHub on 127.0.0.1, ports 5100 to 5149. The
 feature `test-discord` lets the program itself use them, at the addresses in

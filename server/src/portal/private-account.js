@@ -11,20 +11,32 @@ export function isSignInUrl(value) {
   }
 }
 
-/** Returns what asks the server of this page, and throws what to say if that fails. */
+/**
+ * Returns what asks the server of this page, and throws what to say if that fails. With `within`, an answer that
+ * isn't there whole after so many milliseconds isn't waited for any longer. What was asked may still be done.
+ */
 export function talkTo(community) {
-  return async function api(path, method = "GET", body) {
+  return async function api(path, method = "GET", body, within = null) {
+    const limit = new AbortController();
+    const timer = within === null ? undefined : setTimeout(() => limit.abort(), within);
     let response;
+    let result;
     try {
       response = await fetch("/v1" + path, {
         method, cache: "no-store",
         headers: { "x-star-map-api": "1", ...body && { "Content-Type": "application/json" } },
         ...body && { body: JSON.stringify(body) },
+        ...within !== null && { signal: limit.signal },
+      });
+      result = response.status === 204 ? {} : await response.json().catch((error) => {
+        if (limit.signal.aborted) throw error;
+        return null;
       });
     } catch {
       throw Object.assign(new Error("Can't reach " + community + ". Check your connection and try again."), { status: 0 });
+    } finally {
+      clearTimeout(timer);
     }
-    const result = response.status === 204 ? {} : await response.json().catch(() => null);
     if (response.ok && result) return result;
     throw Object.assign(new Error(result?.message ?? community + " can't be reached right now."), { status: response.status, code: result?.error });
   };

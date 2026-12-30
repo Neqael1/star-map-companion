@@ -1,9 +1,11 @@
 // The web portal: joining with an invite link, and looking after a community from any browser.
 // The session is a cookie this script can't read; the server decides what it allows.
 import { createCommunityPanel, may } from "./community-panel.js";
+import { createHaulBoard, haulFromHash } from "./hauls.js";
 import { bindForm, isSignInUrl, talkTo } from "./private-account.js";
 
 const CHECK_EVERY = 60_000;
+const HAULS_WITHIN = 20_000; // The board does one thing at a time, so it can't wait for an answer that never comes.
 const ENDED = "Your sign-in has ended. Sign in again.";
 
 /** What to say for the fixed words the server sends back after Discord; nothing for any other. */
@@ -36,11 +38,11 @@ export function pastedInvite(text, host) {
 }
 
 /** Inviting comes first for whoever may. */
-export const portalSections = (account) => [may(account, "invite") && "invites", "members", "ranks", may(account, "view_log") && "activity", "account"].filter(Boolean);
+export const portalSections = (account) => [may(account, "invite") && "invites", "hauls", "members", "ranks", may(account, "view_log") && "activity", "account"].filter(Boolean);
 
 export function sectionFor(hash, account) {
   const sections = portalSections(account);
-  const wanted = String(hash).replace(/^#/, "");
+  const wanted = haulFromHash(hash) === null ? String(hash).replace(/^#/, "") : "hauls";
   return sections.includes(wanted) ? wanted : sections[0];
 }
 
@@ -64,17 +66,26 @@ function start() {
   let another = false; // Somebody signed in wants to use the link with another account.
 
   /** As `api`, for what only somebody signed in may ask. */
-  async function call(path, method, body) {
+  async function call(path, method, body, within) {
+    const whose = account?.id;
     try {
-      return await api(path, method, body);
+      return await api(path, method, body, within);
     } catch (error) {
-      if (error.status === 401) ended(ENDED);
+      if (error.status === 401 && whose === account?.id) ended(ENDED);
       throw error;
     }
   }
 
   const share = navigator.share ? (link) => navigator.share(shareData(community, link)) : null;
   const panel = createCommunityPanel({ root: $("community-panels"), call, recheck: check, share, featureNew: true, subheading: "h3", resetPasswords: accounts });
+  const hauls = createHaulBoard({
+    root: $("hauls-section"), recheck: check,
+    call: (path, method, body) => call(path, method, body, HAULS_WITHIN),
+    toList() {
+      history.replaceState(null, "", "#hauls");
+      renderApp();
+    },
+  });
 
   const say = (id, text) => {
     // Unchanged text stays put, so a screen reader doesn't repeat it.
@@ -128,8 +139,9 @@ function start() {
 
   function renderApp() {
     const section = account && sectionFor(location.hash, account);
+    const haul = section === "hauls" ? haulFromHash(location.hash) : null;
     if (account) {
-      if (location.hash && location.hash !== "#" + section) history.replaceState(null, "", "#" + section);
+      if (location.hash && location.hash !== "#" + section && haul === null) history.replaceState(null, "", "#" + section);
       const sections = portalSections(account);
       for (const link of $("nav").children) {
         link.hidden = !sections.includes(link.dataset.section);
@@ -146,7 +158,8 @@ function start() {
       say("delete-question", "Delete your account in " + community + "? This removes the account, your " + (own ? "username and password" : "Discord name and ID") + ", and your sign-ins on all devices. Copies can stay in the server's backups for up to 14 days. You'd need a new invite to join again.");
     }
     $("account").hidden = section !== "account";
-    panel.show({ account, identity: account?.id ?? null, section: section && section !== "account" ? section : null, visible: true });
+    panel.show({ account, identity: account?.id ?? null, section: section && !["account", "hauls"].includes(section) ? section : null, visible: true });
+    hauls.show({ account, manage: may(account, "manage_hauls"), shown: section === "hauls", haul });
   }
 
   /** Asks who we are, so that a new rank or an ended sign-in shows. */
@@ -184,7 +197,13 @@ function start() {
       account = null;
       if (joined) notice = "Signing in didn't stick. Allow cookies for this site, then sign in again.";
     }
-    if (account) sessionStorage.removeItem("invite");
+    if (account) {
+      sessionStorage.removeItem("invite");
+      // The link to a haul that led here before signing in.
+      const haul = sessionStorage.getItem("haul");
+      sessionStorage.removeItem("haul");
+      if (haul && !invite && !location.hash) history.replaceState(null, "", "#hauls/" + haul);
+    }
     // A link that didn't get through is kept, so it needn't be found again.
     else if (problem === "cancelled" || problem === "failed") $("paste").value = sessionStorage.getItem("invite") ?? "";
     if (invite || !account) {
@@ -200,6 +219,12 @@ function start() {
     }
   }
 
+  /** Signing in leads away from this page, and back without what its address said about a haul. */
+  function keepHaul() {
+    const haul = haulFromHash(location.hash);
+    if (haul) sessionStorage.setItem("haul", haul);
+  }
+
   /** Off to Discord. Only ever from a press, so opening a link never joins anything. */
   async function signIn(code) {
     const buttons = [$("sign-in"), $("paste-join"), $("sign-again")];
@@ -210,6 +235,7 @@ function start() {
       const { url } = await api("/web/sign-in", "POST", { invite: code });
       if (!isSignInUrl(url)) throw new Error("The server's sign-in address isn't a secure web address.");
       if (code) sessionStorage.setItem("invite", code);
+      keepHaul();
       location.assign(url);
     } catch (error) {
       for (const button of buttons) button.disabled = false;
@@ -222,6 +248,7 @@ function start() {
   /** Where the server says after a sign-in with a password. It is always this page again. */
   function arrive({ url }) {
     if (!["/", "/?joined=1"].includes(url)) throw new Error("The server's answer isn't one this page knows.");
+    keepHaul();
     location.assign(url);
   }
 
@@ -318,6 +345,7 @@ function start() {
   $("down-retry").addEventListener("click", () => void boot());
   $("banner-retry").addEventListener("click", () => {
     panel.retry();
+    void hauls.refresh();
     void check();
   });
   $("sign-out").addEventListener("click", () => void leave("/session", "You're signed out."));
@@ -345,6 +373,7 @@ function start() {
   const timed = () => {
     if (document.visibilityState !== "visible" || view !== "app") return;
     panel.retry();
+    void hauls.refresh();
     void check();
   };
   setInterval(timed, CHECK_EVERY);

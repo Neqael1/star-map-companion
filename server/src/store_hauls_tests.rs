@@ -44,6 +44,7 @@ fn progress(claim: &str, pickup: bool, delivery: bool) -> Progress {
         claim: claim.into(),
         pickups,
         deliveries,
+        version: None,
     }
 }
 
@@ -261,7 +262,7 @@ fn posting_and_changing_too_often_has_to_wait() {
         let changed = if number % 2 == 0 {
             database.claim_part(&member, &haul.id, part, NOW)
         } else {
-            database.free_part(&member, &haul.id, part, None, NOW)
+            database.free_part(&member, &haul.id, part, None, None, NOW)
         };
         changed.unwrap_or_else(|problem| panic!("{number}: {problem:?}"));
     }
@@ -270,7 +271,7 @@ fn posting_and_changing_too_often_has_to_wait() {
     let refused = Problem::RateLimited(2);
     let done = progress(&claim, true, false);
     for (what, result) in [
-        database.free_part(&member, &haul.id, part, None, NOW),
+        database.free_part(&member, &haul.id, part, None, None, NOW),
         database.set_progress(&member, &haul.id, part, &done, NOW),
         database.close_haul(&member, &haul.id, Outcome::Cancelled, NOW),
         database.claim_part(&member, &posted[8].id, &posted[8].parts[0].id, NOW),
@@ -292,7 +293,7 @@ fn posting_and_changing_too_often_has_to_wait() {
     database
         .set_progress(&member, &haul.id, part, &done, later)
         .unwrap();
-    let refused = database.free_part(&member, &haul.id, part, None, later);
+    let refused = database.free_part(&member, &haul.id, part, None, None, later);
     assert_eq!(refused.err(), Some(Problem::RateLimited(2)));
 }
 
@@ -727,6 +728,7 @@ fn a_full_board_is_counted_right() {
                 claim,
                 pickups: vec![true; 3],
                 deliveries: vec![key % 2 == 0; 3],
+                version: None,
             };
             let part = &haul.parts[0].id;
             database
@@ -779,7 +781,7 @@ fn posting_pushes_nothing_else_out_of_the_log() {
     let part = &haul.parts[0].id;
     database.claim_part(&member, &haul.id, part, now).unwrap();
     database
-        .free_part(&member, &haul.id, part, None, now)
+        .free_part(&member, &haul.id, part, None, None, now)
         .unwrap();
     let kinds: Vec<String> = column(
         &database,
@@ -820,7 +822,9 @@ fn hauls_are_for_those_who_are_still_members() {
             .post_haul(&gone, read(haul("k", 1, true)), NOW)
             .map(drop),
         database.claim_part(&gone, &id, &part, NOW).map(drop),
-        database.free_part(&gone, &id, &part, None, NOW).map(drop),
+        database
+            .free_part(&gone, &id, &part, None, None, NOW)
+            .map(drop),
         database
             .set_progress(&gone, &id, &part, &nothing, NOW)
             .map(drop),

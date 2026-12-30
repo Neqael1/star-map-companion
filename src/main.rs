@@ -1016,6 +1016,15 @@ fn common_routes() -> Router<Arc<Catalog>> {
             }),
         )
         .route(
+            "/haul-text.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/haul-text.js"),
+                )
+            }),
+        )
+        .route(
             "/hauls.js",
             get(|| async {
                 (

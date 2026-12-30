@@ -864,20 +864,33 @@ async fn a_browser_and_an_app_share_one_allowance() {
     let path = part_of(&haul, 0, "claim");
     let cookie = in_a_browser(&community, 0).await;
     let browser = from_our_page(&cookie);
-    let mut changes = 0;
-    loop {
+    let started = Clock::now();
+    let (mut changes, mut refused) = (0, 0);
+    // Turn and turn about, until both have been refused.
+    while refused < 2 {
         let method = if changes % 2 == 0 { "POST" } else { "DELETE" };
-        let answer = community.send(method, &path, &browser, None).await;
-        if answer.status != StatusCode::OK {
-            answer.is_error(429, "rate_limited");
-            break;
+        let by_app = community.ask(ada, method, &path, Value::Null).await;
+        let method = match by_app.status {
+            StatusCode::OK if changes % 2 == 0 => "DELETE",
+            StatusCode::OK => "POST",
+            _ => method,
+        };
+        let by_browser = community.send(method, &path, &browser, None).await;
+        refused = 0;
+        for answer in [by_app, by_browser] {
+            if answer.status == StatusCode::OK {
+                changes += 1;
+            } else {
+                answer.is_error(429, "rate_limited");
+                refused += 1;
+            }
         }
-        changes += 1;
-        assert!(changes < 5000, "there is no limit");
+        // One allowance of 60, and one more every two seconds. Two of them would
+        // let through twice as many.
+        let more = started.elapsed().as_secs() / 2 + 1;
+        assert!(changes <= 60 + more, "{changes} changes");
     }
-    let method = if changes % 2 == 0 { "POST" } else { "DELETE" };
-    let refused = community.ask(ada, method, &path, Value::Null).await;
-    refused.is_error(429, "rate_limited");
+    assert!(changes >= 60, "{changes} changes");
 }
 
 #[tokio::test]

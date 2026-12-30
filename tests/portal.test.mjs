@@ -97,9 +97,9 @@ test("the pages say what each way of signing in stores, and that no email can he
 });
 
 test("only the server's fixed words say what went wrong", () => {
-  for (const code of ["cancelled", "failed", "invite_required", "invite_invalid", "blocked"]) assert.ok(problemText(code, "BGN"), code);
-  assert.match(problemText("invite_required", "BGN"), /BGN/);
-  for (const code of ["", "Your account was stolen", "constructor", "__proto__", "toString", null]) assert.equal(problemText(code, "BGN"), null, String(code));
+  for (const code of ["cancelled", "failed", "invite_required", "invite_invalid", "blocked"]) assert.ok(problemText(code, "Ada's Org"), code);
+  assert.match(problemText("invite_required", "Ada's Org"), /Ada's Org/);
+  for (const code of ["", "Your account was stolen", "constructor", "__proto__", "toString", null]) assert.equal(problemText(code, "Ada's Org"), null, String(code));
 });
 
 test("an invite is read from the address, or from what was pasted for this community", () => {
@@ -130,7 +130,7 @@ test("whoever may invite starts at Invites, others at Members", () => {
   // An address for something not allowed leads to the start instead.
   for (const hash of ["#invites", "#activity", "#nonsense"]) assert.equal(sectionFor(hash, member), "members", hash);
   assert.deepEqual([roleName(owner), roleName(member)], ["Owner", "Member"]);
-  assert.deepEqual(shareData("BGN", "https://x.example/invite/a"), { title: "Star Map Companion", text: "Join BGN on Star Map Companion", url: "https://x.example/invite/a" });
+  assert.deepEqual(shareData("Ada's Org", "https://x.example/invite/a"), { title: "Star Map Companion", text: "Join Ada's Org on Star Map Companion", url: "https://x.example/invite/a" });
 });
 
 test("what is wrong with a form is said before it is sent", () => {
@@ -222,7 +222,7 @@ test("a password is only ever sent in the body, and the server's words come back
     return answer();
   };
   try {
-    const api = talkTo("BGN");
+    const api = talkTo("Ada's Org");
     assert.deepEqual(await api("/web/private/sign-in", "POST", { password: "secret words" }), { url: "/" });
     const [[url, options]] = asked;
     assert.equal(url, "/v1/web/private/sign-in");
@@ -233,9 +233,9 @@ test("a password is only ever sent in the body, and the server's words come back
     answer = () => Response.json({ error: "wrong_password", message: "No." }, { status: 403 });
     await assert.rejects(api("/me"), { message: "No.", status: 403, code: "wrong_password" });
     answer = () => new Response("<h1>Bad gateway</h1>", { status: 502 });
-    await assert.rejects(api("/me"), { message: "BGN can't be reached right now.", status: 502 });
+    await assert.rejects(api("/me"), { message: "Ada's Org can't be reached right now.", status: 502 });
     answer = () => { throw new TypeError("offline"); };
-    await assert.rejects(api("/me"), { message: "Can't reach BGN. Check your connection and try again.", status: 0 });
+    await assert.rejects(api("/me"), { message: "Can't reach Ada's Org. Check your connection and try again.", status: 0 });
   } finally {
     globalThis.fetch = fetch;
   }

@@ -93,7 +93,22 @@ async fn connect(url: &Uri) -> Result<Box<dyn Stream>, Problem> {
 }
 
 /// Send `request` to `url`, which must be absolute. Redirects are not followed.
-pub async fn send<B>(url: &Uri, mut request: Request<B>) -> Result<Response<Incoming>, Problem>
+pub async fn send<B>(url: &Uri, request: Request<B>) -> Result<Response<Incoming>, Problem>
+where
+    B: Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Problem>,
+{
+    send_within(url, request, STALL_TIMEOUT).await
+}
+
+/// The same for a request that is long or takes the server long: `patience` is
+/// for sending it and waiting for the first word of the answer.
+pub async fn send_within<B>(
+    url: &Uri,
+    mut request: Request<B>,
+    patience: Duration,
+) -> Result<Response<Incoming>, Problem>
 where
     B: Body + Send + 'static,
     B::Data: Send,
@@ -114,7 +129,7 @@ where
     let stream = connect(url).await?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
     tokio::spawn(connection);
-    Ok(timeout(STALL_TIMEOUT, sender.send_request(request)).await??)
+    Ok(timeout(patience, sender.send_request(request)).await??)
 }
 
 pub enum BodyError<E> {

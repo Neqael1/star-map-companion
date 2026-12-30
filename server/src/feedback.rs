@@ -303,22 +303,28 @@ impl Feedback {
         if self.is_ready() && self.is_due(|state| &state.finish, now) {
             let finished = self.finish_stuck(app).await;
             let mut state = lock(&self.state);
-            state.finish = match finished {
-                Ok(()) => Next::after_success(now, 0),
-                Err(()) => state.finish.after_failure(now),
-            };
+            match finished {
+                Ok(true) => state.finish = Next::NOW,
+                // A report that failed before may only not be due yet.
+                Ok(false) => {}
+                Err(()) => state.finish = state.finish.after_failure(now),
+            }
         }
     }
 
     /// See to reports that got stuck on their way, up to the first that fails.
-    async fn finish_stuck(&self, app: &App) -> Result<(), ()> {
-        let before = app.now().saturating_sub(STUCK);
-        let stuck = async || {
+    /// That one is the last to be tried next time. Returns whether all is well:
+    /// one was finished, or there are none.
+    async fn finish_stuck(&self, app: &App) -> Result<bool, ()> {
+        let now = app.now();
+        let stuck = async |before: u64| {
             let found = app.store();
             let found = found.run(move |database| database.stuck_reports(before));
             found.await.map_err(drop)
         };
-        for Entry { id, account, .. } in stuck().await? {
+        let due = now.saturating_sub(STUCK);
+        let mut is_well = stuck(now).await?.is_empty();
+        for Entry { id, account, .. } in stuck(due).await? {
             // Whoever sent it is trying again at this moment.
             let sender = account.map(|account| self.hold(&account).ok_or(()));
             let Ok(_sender) = sender.transpose() else {
@@ -328,9 +334,12 @@ impl Feedback {
             let finished = timeout_at(deadline, async {
                 let _turn = self.turn.lock().await;
                 // They may have done so since, so what was found is old.
-                let now = stuck().await.map_err(|()| Problem::Unavailable)?;
-                match now.iter().find(|entry| entry.id == id) {
-                    Some(entry) => self.finish(app, entry).await,
+                let found = stuck(due).await.map_err(|()| Problem::Unavailable)?;
+                match found.iter().find(|entry| entry.id == id) {
+                    Some(entry) => {
+                        note(app, entry, Database::retry_report).await?;
+                        self.finish(app, entry).await
+                    }
                     None => Ok(()),
                 }
             });
@@ -339,8 +348,9 @@ impl Feedback {
                 self.refuse(failure, app.now());
                 return Err(());
             }
+            is_well = true;
         }
-        Ok(())
+        Ok(is_well)
     }
 
     /// Open the issue for a report whose files are there, or else clear up what

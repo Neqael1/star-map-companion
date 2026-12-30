@@ -680,8 +680,39 @@ async fn a_stuck_report_is_seen_to_less_often_the_longer_it_fails() {
             tries.push(minute);
         }
     }
-    assert_eq!(tries, [2, 3, 5, 9]);
+    assert_eq!(tries, [2, 4, 6, 10]);
     desk.has_first("picture.png");
+}
+
+#[tokio::test]
+async fn a_report_that_github_refuses_holds_up_no_other() {
+    let desk = Desk::open().await;
+    // One is refused for good, whatever happens to the others.
+    desk.github.refuse_issues(&id(1));
+    desk.send_first()
+        .await
+        .is_error(503, "feedback_unavailable");
+    desk.github.fail(Act::OpenIssue, Fail::Status(500), 1);
+    let second = desk.send(report(&id(2)), Value::Null).await;
+    second.is_error(503, "feedback_unavailable");
+
+    let mut tries = Vec::new();
+    for minute in 1..=60 {
+        desk.community.skip(MINUTE);
+        desk.github.take_acts();
+        desk.look_after().await;
+        if desk.github.has_seen(Act::OpenIssue) {
+            tries.push(minute);
+        }
+        if minute == 3 {
+            let issues = desk.github.issues();
+            assert_eq!(issues.len(), 1);
+            assert!(issues[0].body.contains(&id(2)));
+        }
+    }
+    // The one that is refused is still tried, but less and less.
+    assert_eq!(tries, [2, 3, 4, 6, 8, 12, 20, 36]);
+    assert_eq!(desk.github.issues().len(), 1);
 }
 
 #[tokio::test]

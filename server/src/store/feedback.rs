@@ -138,9 +138,18 @@ impl Database {
         Ok(())
     }
 
-    /// Reports that got stuck on their way and weren't tried again after `before`.
+    /// Note that a stuck report is about to be tried again, so that it comes
+    /// after all others if that fails.
+    pub fn retry_report(&mut self, id: &str, now: u64) -> Result<(), Problem> {
+        let query = "UPDATE feedback_reports SET tried_at = ?2 WHERE id = ?1";
+        self.connection.execute(query, params![id, now])?;
+        Ok(())
+    }
+
+    /// Reports that got stuck on their way and weren't tried again after `before`,
+    /// the one that has waited longest first.
     pub fn stuck_reports(&self, before: u64) -> Result<Vec<Entry>, Problem> {
-        let query = format!("{ENTRY} WHERE state = 'open' AND tried_at <= ?1 ORDER BY sent_at");
+        let query = format!("{ENTRY} WHERE state = 'open' AND tried_at <= ?1 ORDER BY tried_at");
         let mut query = self.connection.prepare(&query)?;
         let found = query.query_map([before], entry)?;
         Ok(found.collect::<Result<_, _>>()?)

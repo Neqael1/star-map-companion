@@ -20,7 +20,7 @@ use crate::{
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_RETRY: Duration = Duration::from_secs(30);
-const MAX_AGE: Duration = Duration::from_secs(10);
+pub const MAX_AGE: Duration = Duration::from_secs(10);
 const UNAVAILABLE: &str = "The telemetry background service is unavailable.";
 
 #[derive(Clone, Serialize, Default)]
@@ -203,6 +203,28 @@ impl TelemetryService {
         Self::start(Vault::new(|_| Ok(None)), |_| std::future::pending())
     }
 
+    /// Says what a test wants the game to have said, so long ago.
+    #[cfg(test)]
+    pub fn scripted() -> (Self, impl Fn(Option<Snapshot>, Duration) + use<>) {
+        let (publish, status) = watch::channel(TelemetryStatus::default());
+        let service = Self {
+            commands: mpsc::channel(1).0,
+            status,
+            balances: Arc::default(),
+        };
+        let say = move |snapshot: Option<Snapshot>, ago| {
+            let received = snapshot
+                .as_ref()
+                .and_then(|_| Instant::now().checked_sub(ago));
+            publish.send_replace(TelemetryStatus {
+                snapshot,
+                received,
+                ..TelemetryStatus::default()
+            });
+        };
+        (service, say)
+    }
+
     fn start<F>(vault: Vault, read: impl Fn(Arc<str>) -> F + Send + Sync + 'static) -> Self
     where
         F: Future<Output = Result<Snapshot, String>> + Send,
@@ -263,6 +285,19 @@ impl TelemetryService {
 
     pub async fn status(&self) -> TelemetryStatus {
         self.status.borrow().fresh()
+    }
+
+    /// Told whenever the game has been asked, or the connection is another one.
+    pub fn watch(&self) -> watch::Receiver<TelemetryStatus> {
+        self.status.clone()
+    }
+
+    /// What the game last said, and until when that counts.
+    pub fn current(&self) -> Option<(Snapshot, Instant)> {
+        let status = self.status.borrow();
+        let until = status.received? + MAX_AGE;
+        let snapshot = status.snapshot.clone()?;
+        (until > Instant::now()).then_some((snapshot, until))
     }
 
     async fn change(&self, change: Change) -> Result<TelemetryStatus, String> {

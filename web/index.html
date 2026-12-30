@@ -114,7 +114,7 @@
       </div>
       <div class="float bottom-left">
         <div class="place" id="selection" hidden>
-          <div><strong id="selected-name"></strong><span id="selected-system"></span></div>
+          <div><strong id="selected-name"></strong><span id="selected-system"></span><span id="selected-party" hidden></span></div>
           <button type="button" id="use-selected" class="button">Start here</button>
           <button type="button" id="finish-selected" class="button">Finish here</button>
         </div>
@@ -390,8 +390,8 @@
           <p id="community-host" class="note"></p>
           <div class="telemetry-controls"><button type="submit" id="community-continue" class="button primary" aria-describedby="community-host">Sign in</button></div>
         </form>
-        <p id="community-privacy" class="note">You sign in on a page in your browser, with Discord or with a private account, whichever that community offers. With Discord, its server stores your Discord name and ID and never gets your Discord password. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game is sent. Other members see your name, rank and when you joined, and the community's activity log keeps what was done for 90 days.</p>
-        <p id="community-live-privacy" class="note">If the server shows who is online, other members see when this app is running, unless you choose to appear offline.</p>
+        <p id="community-privacy" class="note">You sign in on a page in your browser, with Discord or with a private account, whichever that community offers. With Discord, its server stores your Discord name and ID and never gets your Discord password. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game is sent unless you switch that on for a party. Other members see your name, rank and when you joined, and the community's activity log keeps what was done for 90 days.</p>
+        <p id="community-live-privacy" class="note">If the server shows who is online, other members see when this app is running, unless you choose to appear offline. In a party, you can let its members see your ship and location. That is off until you switch it on, and the server never saves it.</p>
       </div>
       <div class="telemetry-controls">
         <a id="community-open-link" class="button" target="_blank" rel="noopener noreferrer" hidden>Open the sign-in page</a>
@@ -421,8 +421,21 @@
           <div id="community-party" class="community-block" hidden>
             <p class="note">Members of this community can join with this code.</p>
             <div class="community-party-code"><strong id="community-party-code"></strong><button type="button" id="community-party-copy" class="button" aria-label="Copy the party code">Copy</button></div>
-            <ul id="community-party-members" class="community-list" aria-labelledby="community-party-title"></ul>
-            <div class="telemetry-controls"><button type="button" id="community-party-leave" class="button">Leave party</button></div>
+          </div>
+          <div id="community-share" class="community-block" hidden>
+            <label class="switch"><input type="checkbox" role="switch" id="community-share-on" aria-describedby="community-share-state community-share-note">Share my ship and location with my party</label>
+            <p id="community-share-state"></p>
+            <div class="telemetry-controls"><button type="button" id="community-share-connect" class="button" hidden>Connect the game</button></div>
+            <p id="community-share-note" class="note">While this is on, the members of your party see which ship you control and where you are. Nobody else does, nothing else from the game is sent, and the server never saves it.</p>
+          </div>
+          <div id="community-party-team" class="community-block" hidden>
+            <form id="community-squad-form" class="community-invite-form" novalidate hidden>
+              <label class="field"><span id="community-squad-label"></span><input id="community-squad-name" type="text" autocomplete="off" maxlength="24"></label>
+              <button type="submit" id="community-squad-save" class="button primary"></button>
+              <button type="button" id="community-squad-cancel" class="button">Cancel</button>
+            </form>
+            <div id="community-party-members" class="community-squads" role="group" aria-labelledby="community-party-title"></div>
+            <div class="telemetry-controls"><button type="button" id="community-squad-new" class="button" hidden>Make a squad</button><button type="button" id="community-party-leave" class="button">Leave party</button></div>
           </div>
         </section>
         <p id="community-live-status" class="community-says" role="status"></p>

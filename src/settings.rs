@@ -17,6 +17,8 @@ static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 struct Settings {
     game_log: Option<PathBuf>,
     auto_update: bool,
+    /// Whether the player's party may see their ship and where they are.
+    share_with_party: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     community: Option<Community>,
     /// Kept as found, so going back a version does not lose newer settings.
@@ -51,6 +53,7 @@ impl Default for Settings {
         Self {
             game_log: None,
             auto_update: true,
+            share_with_party: false,
             community: None,
             other: serde_json::Map::new(),
         }
@@ -124,6 +127,20 @@ pub fn set_auto_update(file: &Path, automatic: bool) -> Result<(), String> {
         .map_err(|_| "Could not access the update setting.")?;
     let mut settings = load_from(file)?;
     settings.auto_update = automatic;
+    save_to(file, &settings)
+}
+
+/// Only what the player has switched on, so a file that can't be read is a "no".
+pub fn share_with_party(file: &Path) -> bool {
+    load_from(file).is_ok_and(|settings| settings.share_with_party)
+}
+
+pub fn set_share_with_party(file: &Path, share: bool) -> Result<(), String> {
+    let _lock = SETTINGS_LOCK
+        .lock()
+        .map_err(|_| "Could not access the community setting.")?;
+    let mut settings = load_from(file)?;
+    settings.share_with_party = share;
     save_to(file, &settings)
 }
 
@@ -351,6 +368,25 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_shared_until_the_player_says_so() {
+        let file = file("share");
+        assert!(!share_with_party(&file), "no file yet");
+        // As 0.9.0 leaves it.
+        let before = r#"{"game_log": null, "auto_update": false, "community": {
+            "address": "https://community.example", "name": "Example", "account": null}}"#;
+        fs::write(&file, before).unwrap();
+        assert!(!share_with_party(&file));
+        set_auto_update(&file, true).unwrap();
+        assert!(!share_with_party(&file));
+        set_share_with_party(&file, true).unwrap();
+        assert!(share_with_party(&file));
+        set_community(&file, None).unwrap();
+        assert!(share_with_party(&file));
+        set_share_with_party(&file, false).unwrap();
+        assert!(!share_with_party(&file) && auto_update(&file));
+    }
+
+    #[test]
     fn a_sign_in_remembered_by_0_7_0_still_loads() {
         let file = file("before-ranks");
         fs::write(
@@ -374,7 +410,10 @@ mod tests {
         assert!(set_auto_update(&file, true).is_err());
         assert_eq!(community(&file), None);
         assert!(set_community(&file, None).is_err());
-        assert!(!load_or_replace(&file).auto_update, "replacing it");
+        assert!(!share_with_party(&file));
+        assert!(set_share_with_party(&file, true).is_err());
+        let replacing = load_or_replace(&file);
+        assert!(!replacing.auto_update && !replacing.share_with_party);
         assert_eq!(fs::read_to_string(&file).unwrap(), "{");
     }
 }

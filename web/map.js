@@ -8,6 +8,7 @@ const COLORS = {
   station: "#63747f",
   body: "#2a3640",
   bodyEdge: "#45545f",
+  tag: "#222b34",
 };
 const FAMILY = 'Barlow, "Segoe UI", system-ui, sans-serif';
 const CONDENSED = '"Barlow Condensed", Barlow, "Segoe UI", system-ui, sans-serif';
@@ -17,6 +18,7 @@ const FONTS = {
   quiet: "400 12px " + FAMILY,
   system: "600 18px " + CONDENSED,
   number: "600 15px " + CONDENSED,
+  member: "600 13px " + FAMILY,
 };
 // Schematic radius of the larger bodies, in chart units.
 const BODY_RADII = {
@@ -25,6 +27,7 @@ const BODY_RADII = {
   delamar: 20, "nyx-i": 26,
 };
 const MARKER = 22;
+const TAG = { height: 20, icon: 10, pad: 7, longestName: 110 };
 
 function seededNoise(index) {
   const value = Math.sin(index * 127.1 + 311.7) * 43758.5453;
@@ -32,6 +35,13 @@ function seededNoise(index) {
 }
 
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+
+/** What a tag for party members at one place can say, from all their names to just how many they are. */
+export function tagTexts(names) {
+  const some = (count) => names.slice(0, count).join(", ") + (names.length > count ? " +" + (names.length - count) : "");
+  const counts = [3, 2, 1].filter((count) => count <= names.length || count === 1);
+  return [...counts.map(some), names.length > 1 ? String(names.length) : ""];
+}
 
 export function createMap(canvas, onSelect) {
   const context = canvas.getContext("2d");
@@ -257,6 +267,11 @@ export function createMap(canvas, onSelect) {
       if (!stops.has(stop.location)) stops.set(stop.location, []);
       stops.get(stop.location).push(stop.number);
     }
+    const members = new Map();
+    for (const { name, location } of current.members || []) {
+      if (!members.has(location)) members.set(location, []);
+      members.get(location).push(name);
+    }
     const places = visible.map(location => {
       const { x, y } = toScreen(position(location));
       const body = location.kind === "body";
@@ -268,7 +283,7 @@ export function createMap(canvas, onSelect) {
       else if (location.kind === "gate") radius = 6.5;
       else radius = location.kind === "station" ? clamp(2 + detail(), 2.5, 4) : clamp(1.2 + detail() * 0.8, 1.6, 3.5);
       return { location, x, y, radius, stops: stops.get(location.id), start: location.id === current.start,
-        selected: location.id === current.selected };
+        selected: location.id === current.selected, members: members.get(location.id) };
     });
 
     const markers = places.filter(place => place.stops).map(place => {
@@ -528,7 +543,7 @@ export function createMap(canvas, onSelect) {
       const gate = location.kind === "gate";
       const body = location.id in BODY_RADII;
       const important = place.selected || place.stops || place.start;
-      if (place.start && !place.stops) hard.push(around(x, y, 12));
+      if (place.start && !place.stops) hard.push({ ...around(x, y, 12), strong: true });
       if (gate) hard.push(around(x, y, place.radius + 1));
       else if (!place.stops) (location.kind === "outpost" ? soft : hard).push(around(x, y, Math.min(place.radius, 8)));
 
@@ -541,6 +556,8 @@ export function createMap(canvas, onSelect) {
       else if (location.kind === "station") priority = spread >= 0.8 ? 40 : 0;
       else if (location.kind === "body") priority = spread >= 1.3 ? 30 : 0;
       else priority = spread >= 2.4 ? 20 : 0;
+      // Where the others are is worth knowing by name, if there is room.
+      if (place.members) priority = Math.max(priority, 65);
       if (!priority) continue;
       labels.push({
         id: location.id, text: location.name, priority, important,
@@ -566,7 +583,14 @@ export function createMap(canvas, onSelect) {
     context.textAlign = "left";
     context.textBaseline = "middle";
     context.lineJoin = "round";
-    for (const label of labels.sort((a, b) => b.priority - a.priority)) {
+    labels.sort((a, b) => b.priority - a.priority);
+    let tagged = false;
+    for (const label of labels) {
+      // The party's tags come after the route and before everything else.
+      if (!tagged && !label.important) {
+        drawTags(places, markers, hard, areas, area);
+        tagged = true;
+      }
       const { x, y, rx, ry } = label;
       const w = textWidth(label.text, label.font) + 4;
       const h = label.font === FONTS.system ? 22 : 17;
@@ -608,7 +632,120 @@ export function createMap(canvas, onSelect) {
       context.fillStyle = label.color;
       context.fillText(label.text, box.x + 2, box.y + h / 2 + 1);
     }
+    if (!tagged) drawTags(places, markers, hard, areas, area);
     hit = { places, areas };
+  }
+
+  function shorten(text, font, longest) {
+    if (textWidth(text, font) <= longest) return text;
+    const letters = [...text];
+    while (letters.length > 1 && textWidth(letters.join("") + "…", font) > longest) letters.pop();
+    return letters.join("") + "…";
+  }
+
+  /**
+   * Name the party's members beside the places they are at. Tags never cover the route's stops, their names or
+   * each other. Where there is no room for the names, a tag says how many they are, and the names show when the
+   * place is chosen.
+   */
+  function drawTags(places, markers, hard, areas, area) {
+    const tagged = places.filter(place => place.members && place.x > -MARKER && place.y > -MARKER && place.x < width + MARKER && place.y < height + MARKER);
+    // Small dots may be covered if need be, but not these.
+    const strong = [...areas.map(({ box }) => box), ...hard.filter(box => box.strong)];
+    for (const place of tagged) if (!place.stops) strong.push(around(place.x, place.y, 6));
+    const free = (box, others) => !others.some(other => overlaps(box, other));
+    const inside = (box, frame) => box.x >= frame.x + 2 && box.y >= frame.y + 2 &&
+      box.x + box.width <= frame.x + frame.width - 2 && box.y + box.height <= frame.y + frame.height - 2;
+    const offRoute = box => free(box, routeBoxes);
+    const tags = [];
+    // Where most of them are comes first.
+    for (const place of tagged.sort((a, b) => b.members.length - a.members.length)) {
+      const marker = markers.find(item => item.place === place);
+      const x = marker?.x ?? place.x, y = marker?.y ?? place.y;
+      const rx = marker ? marker.width / 2 + (place.start ? 5 : 2) : place.start ? 12 : 6;
+      const ry = marker ? marker.height / 2 + (place.start ? 5 : 2) : place.start ? 12 : 6;
+      const texts = tagTexts(place.members.map(name => shorten(name, FONTS.member, TAG.longestName)));
+      const around8 = (text, gap) => {
+        const w = TAG.pad * 2 + TAG.icon + (text ? 5 + textWidth(text, FONTS.member) : 0), h = TAG.height;
+        return [
+          [x + rx + gap, y - h / 2], [x - rx - gap - w, y - h / 2], [x - w / 2, y - ry - gap - h], [x - w / 2, y + ry + gap],
+          [x + rx + gap * 0.7, y - ry - gap * 0.7 - h], [x + rx + gap * 0.7, y + ry + gap * 0.7],
+          [x - rx - gap * 0.7 - w, y - ry - gap * 0.7 - h], [x - rx - gap * 0.7 - w, y + ry + gap * 0.7],
+        ].map(([left, top]) => ({ x: left, y: top, width: w, height: h, text }));
+      };
+      // The line to a tag further away mustn't run across a stop, a name or another tag either.
+      const own = marker ? around(x, y, marker.width / 2 + 3, marker.height / 2 + 3) : around(x, y, 7);
+      const others = strong.filter(box => !overlaps(box, own));
+      const reaches = box => {
+        const toX = clamp(x, box.x, box.x + box.width) - x, toY = clamp(y, box.y, box.y + box.height) - y;
+        const steps = Math.ceil(Math.hypot(toX, toY) / 4);
+        for (let step = 1; step < steps; step += 1) {
+          if (!free(around(x + toX * step / steps, y + toY * step / steps, 1), others)) return false;
+        }
+        return true;
+      };
+      const find = (choices, gaps, fits) => {
+        for (const text of choices) {
+          for (const gap of gaps) {
+            const box = around8(text, gap).find(box => inside(box, area) && free(box, strong) && reaches(box) && fits(box));
+            if (box) return box;
+          }
+        }
+      };
+      const named = texts.slice(0, -1);
+      const box = find(named, [5, 20], box => free(box, hard) && offRoute(box)) ?? find(named, [5, 20, 38], offRoute) ??
+        find(texts.slice(-1), [5, 20, 38], offRoute) ?? find(texts, [5, 20, 38, 60, 90], () => true) ??
+        around8(texts.at(-1), 5).find(box => free(box, strong));
+      if (box) {
+        tags.push({ box, place, x, y });
+        strong.push(box);
+      }
+    }
+    for (const { box, place, x, y } of tags) {
+      const nearX = clamp(x, box.x, box.x + box.width), nearY = clamp(y, box.y, box.y + box.height);
+      const length = Math.hypot(nearX - x, nearY - y);
+      // From the edge of the stop, not across its number.
+      const edge = place.stops ? Math.min(place.start ? 15 : 12, length) : 6;
+      if (length > edge + 2) {
+        context.strokeStyle = COLORS.muted;
+        context.lineWidth = 1;
+        context.beginPath();
+        context.moveTo(x + (nearX - x) * edge / length, y + (nearY - y) * edge / length);
+        context.lineTo(nearX, nearY);
+        context.stroke();
+      }
+      if (!place.stops && !place.start) circle(place.x, place.y, 5, COLORS.ink, 1.5);
+      hard.push(box);
+      areas.push({ box, id: place.location.id });
+    }
+    // Lines never cross a tag.
+    for (const { box } of tags) drawTag(box);
+  }
+
+  /** Dark, with the sign for people, so that it isn't taken for a stop. */
+  function drawTag({ x, y, width: w, height: h, text }) {
+    context.save();
+    context.beginPath();
+    context.roundRect(x, y, w, h, 5);
+    context.fillStyle = COLORS.tag;
+    context.fill();
+    context.strokeStyle = COLORS.muted;
+    context.lineWidth = 1.5;
+    context.stroke();
+    // A name may have letters that reach far above or below the line.
+    context.clip();
+    const middle = x + TAG.pad + TAG.icon / 2;
+    context.fillStyle = COLORS.ink;
+    context.beginPath();
+    context.arc(middle, y + h / 2 - 3, 2.6, 0, Math.PI * 2);
+    context.fill();
+    context.beginPath();
+    context.arc(middle, y + h / 2 + 5.5, 4.8, Math.PI, 0);
+    context.fill();
+    context.font = FONTS.member;
+    context.textAlign = "left";
+    context.fillText(text, x + TAG.pad + TAG.icon + 5, y + h / 2 + 1);
+    context.restore();
   }
 
   function locate(event) {

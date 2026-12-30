@@ -3,9 +3,11 @@
 //! server writes every change to. The page only ever reads what came last, so
 //! neither it nor signing out has to wait for the stream.
 //!
-//! Nothing about the game is sent. That the companion is connected at all is
-//! what tells the others that the player is online.
+//! That the companion is connected at all is what tells the others that the
+//! player is online. Nothing about the game is sent from here. The ship and the
+//! place are sent to the party by `share`, and only if the player wants that.
 use std::{
+    collections::HashSet,
     sync::{
         Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -21,7 +23,7 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use hyper::{Response, body::Incoming};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Notify, watch},
@@ -30,7 +32,9 @@ use tokio::{
 
 use super::{
     ANSWER_LIMIT, Community, Key, NAME_LIMIT, RECHECK, REFRESH_EVERY, Trouble, asked_to_wait,
-    finish, is_id, known, plain, refusal, refused, request, unexpected,
+    finish, is_id, known, plain, refusal, refused, request,
+    share::{self, Whereabouts},
+    unexpected,
 };
 use crate::{ApiError, https};
 
@@ -63,12 +67,25 @@ pub const LINE_LIMIT: usize = 256 * 1024;
 pub const ONLINE_LIMIT: usize = 2_000;
 /// Far more than the server lets into a party.
 pub const PARTY_LIMIT: usize = 200;
+/// Several times as many squads as the server lets a party have.
+pub const SQUAD_LIMIT: usize = 50;
 
 #[derive(Clone, Deserialize, Serialize)]
 struct PartyMember {
     id: String,
     name: String,
     online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    squad: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<Whereabouts>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Squad {
+    id: String,
+    name: String,
+    lead: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -76,6 +93,9 @@ struct Party {
     code: String,
     leader: String,
     members: Vec<PartyMember>,
+    /// `None` if the server knows none, and so nothing about ships and places.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    squads: Option<Vec<Squad>>,
 }
 
 impl Party {
@@ -89,11 +109,39 @@ impl Party {
             }
         }
         let fits = self.members.len() <= PARTY_LIMIT;
-        (code && ids && fits && is_id(&self.leader)).then_some(self)
+        let squads = self.check_squads();
+        (code && ids && fits && squads && is_id(&self.leader)).then_some(self)
+    }
+
+    /// Whether the squads can be used, without what points to nowhere.
+    fn check_squads(&mut self) -> bool {
+        let squads = self.squads.as_deref_mut().unwrap_or_default();
+        let ids: HashSet<_> = squads.iter().map(|squad| squad.id.clone()).collect();
+        if squads.len() > SQUAD_LIMIT || ids.len() < squads.len() || !ids.iter().all(|id| is_id(id))
+        {
+            return false;
+        }
+        let known = self.squads.is_some();
+        for member in &mut self.members {
+            member.squad = member.squad.take().filter(|id| ids.contains(id));
+            let status = member.status.take().filter(|_| known);
+            member.status = status.and_then(Whereabouts::checked);
+        }
+        for squad in self.squads.iter_mut().flatten() {
+            squad.name = plain(&squad.name, 64);
+            if squad.name.is_empty() {
+                squad.name = "Unnamed squad".into();
+            }
+            let mut members = self.members.iter();
+            squad.lead = squad.lead.take().filter(|lead| {
+                members.any(|it| it.id == *lead && it.squad.as_ref() == Some(&squad.id))
+            });
+        }
+        true
     }
 }
 
-/// What the page is told.
+/// What the server says.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct News {
     /// Not something the server says.
@@ -117,11 +165,33 @@ impl News {
     }
 }
 
+/// What the page is told.
+#[derive(Serialize)]
+pub struct Told {
+    #[serde(flatten)]
+    news: News,
+    /// The player's own account, which the page needs to tell who else is where.
+    me: String,
+    share: share::Shown,
+}
+
 pub struct Last {
     /// Whom the news was for, so that nobody else is ever shown it.
     key: Key,
+    /// Over which connection it came. They are counted from 1.
+    stream: u64,
     news: News,
     pub lost: Option<Instant>,
+}
+
+/// What sharing has to know.
+pub struct View {
+    pub stream: u64,
+    pub connected: bool,
+    /// The player is in a party on a server that knows squads.
+    pub party: bool,
+    /// The party sees something of the player.
+    pub shown: bool,
 }
 
 pub struct Live {
@@ -130,8 +200,12 @@ pub struct Live {
     /// Told when the player would like to see something now.
     hurry: watch::Sender<()>,
     last: Mutex<Option<Last>>,
+    /// Told when `last` is another one.
+    changed: watch::Sender<()>,
     /// How many states have come. Only changed while `last` is held.
     states: AtomicU64,
+    /// How many connections there have been.
+    streams: AtomicU64,
     /// How long a test has let the PC sleep.
     #[cfg(test)]
     pub slept: Mutex<Duration>,
@@ -143,7 +217,9 @@ impl Default for Live {
             wake: Notify::new(),
             hurry: watch::Sender::new(()),
             last: Mutex::default(),
+            changed: watch::Sender::new(()),
             states: AtomicU64::new(0),
+            streams: AtomicU64::new(0),
             #[cfg(test)]
             slept: Mutex::default(),
         }
@@ -189,17 +265,48 @@ impl Live {
         }
     }
 
+    pub fn watch(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// `None` without any news for this key. `me` is the account it is for.
+    pub fn view(&self, key: &Key, me: &str) -> Option<View> {
+        let last = self.last();
+        let last = last.as_ref().filter(|last| last.key == *key)?;
+        let party = last.news.party.as_ref();
+        let party = party.filter(|party| party.squads.is_some());
+        let member = party.and_then(|party| party.members.iter().find(|it| it.id == me));
+        Some(View {
+            stream: last.stream,
+            connected: last.lost.is_none(),
+            party: member.is_some(),
+            shown: member.is_some_and(|it| it.status.is_some()),
+        })
+    }
+
+    /// The server has accepted what to show of `me`. For `asked`, see `correct`.
+    pub fn show_status(&self, key: &Key, asked: u64, me: &str, status: Option<Whereabouts>) {
+        self.correct(key, asked, |news| {
+            let members = news.party.iter_mut().flat_map(|party| &mut party.members);
+            for member in members.filter(|member| member.id == me) {
+                member.status.clone_from(&status);
+            }
+        });
+    }
+
     fn forget(&self) {
         *self.last() = None;
+        self.changed.send_replace(());
     }
 
     fn lose(&self) {
         if let Some(last) = &mut *self.last() {
             last.lost.get_or_insert_with(Instant::now);
         }
+        self.changed.send_replace(());
     }
 
-    fn states(&self) -> u64 {
+    pub fn states(&self) -> u64 {
         self.states.load(Ordering::Relaxed)
     }
 
@@ -207,6 +314,7 @@ impl Live {
         let mut place = self.last();
         self.states.fetch_add(1, Ordering::Relaxed);
         *place = Some(last);
+        self.changed.send_replace(());
     }
 
     /// Something the player did has worked, so the page needn't wait for the
@@ -220,6 +328,7 @@ impl Live {
         }
         if let Some(last) = last.as_mut().filter(|last| last.key == *key) {
             change(&mut last.news);
+            self.changed.send_replace(());
         }
     }
 }
@@ -233,6 +342,9 @@ enum End {
     /// The server has no live connection. It may after an update.
     Missing,
     SignedOut,
+    /// It has to stay closed for a while, or others go on seeing where the
+    /// player is.
+    Cut,
 }
 
 /// Lines as they arrive, none of them too long.
@@ -282,6 +394,7 @@ pub fn wait_after(failures: u32) -> Duration {
 pub async fn follow(community: Community) {
     let live = &community.0.live;
     loop {
+        community.0.share.mend();
         let Some(key) = community.current_key() else {
             live.forget();
             live.wake.notified().await;
@@ -310,6 +423,8 @@ async fn stay_connected(community: &Community, key: &Key) {
         // After a sleep the server has long given up on the stream, which the
         // stream itself might not show for a minute.
         let end = tokio::select! {
+            biased;
+            () = community.0.share.cut_off() => End::Cut,
             end = connect(community, key) => end,
             () = live.woken(&mut looked) => {
                 woken = Some(Instant::now());
@@ -328,6 +443,10 @@ async fn stay_connected(community: &Community, key: &Key) {
         let mut hurried = live.hurry.subscribe();
         match end {
             End::SignedOut => return,
+            End::Cut => {
+                community.0.share.mended().await;
+                looked = live.clock();
+            }
             End::Missing => {
                 live.forget();
                 sleep(RECHECK).await;
@@ -398,12 +517,13 @@ async fn connect(community: &Community, key: &Key) -> End {
             _ => wait.map_or(End::Broken, End::Wait),
         };
     }
+    let stream = community.0.live.streams.fetch_add(1, Ordering::Relaxed) + 1;
     let lines = Lines {
         body: response.into_body(),
         read: Vec::new(),
     };
     tokio::select! {
-        () = pass_on(community, key, lines) => {}
+        () = pass_on(community, key, stream, lines) => {}
         () = stay_known(community, key) => {}
     }
     End::Broken
@@ -449,7 +569,7 @@ async fn say_here(community: &Community, key: &Key) -> Option<(StatusCode, Value
 }
 
 /// Pass on what the stream says until it ends.
-async fn pass_on(community: &Community, key: &Key, mut lines: Lines) {
+async fn pass_on(community: &Community, key: &Key, stream: u64, mut lines: Lines) {
     while let Ok(Some(line)) = timeout(SILENCE, lines.next()).await {
         let Ok(line) = serde_json::from_slice::<Value>(&line) else {
             break;
@@ -463,6 +583,7 @@ async fn pass_on(community: &Community, key: &Key, mut lines: Lines) {
                 }
                 community.0.live.put(Last {
                     key: key.clone(),
+                    stream,
                     news,
                     lost: None,
                 });
@@ -482,11 +603,11 @@ impl Community {
 
     /// The last news for whoever is signed in now. `None` if there is nothing
     /// to show, as with a server that has no live connection.
-    fn news(&self) -> Option<News> {
-        let key = {
+    pub fn news(&self) -> Option<Told> {
+        let (key, me) = {
             let state = self.state();
-            let session = state.session.as_ref().filter(|_| state.attempt.is_none());
-            session?.key.clone()?
+            let session = state.session.as_ref().filter(|_| state.attempt.is_none())?;
+            (session.key.clone()?, session.account.id.clone())
         };
         let last = self.0.live.last();
         let last = last.as_ref().filter(|last| last.key == key)?;
@@ -496,7 +617,9 @@ impl Community {
             news.online.clear();
             news.party = None;
         }
-        Some(news)
+        let squads = news.party.as_ref().map(|party| party.squads.is_some());
+        let share = (self.0.share).shown(last.stream, news.connected, squads);
+        Some(Told { news, me, share })
     }
 }
 
@@ -504,6 +627,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route("/api/community/live", get(read_news))
         .route("/api/community/live/visible", put(set_visible))
+        .route("/api/community/live/share", put(share::set_share))
         .route("/api/community/party", post(make_party).delete(leave_party))
         .route("/api/community/party/join", post(join_party))
         .route(
@@ -511,11 +635,20 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
             delete(remove_from_party),
         )
         .route("/api/community/party/leader", put(make_leader))
+        .route("/api/community/party/squads", post(make_squad))
+        .route(
+            "/api/community/party/squads/{id}",
+            put(change_squad).delete(delete_squad),
+        )
+        .route(
+            "/api/community/party/members/{id}/squad",
+            put(move_to_squad),
+        )
 }
 
-type NewsAnswer = Result<Json<Option<News>>, ApiError>;
+pub type NewsAnswer = Result<Json<Option<Told>>, ApiError>;
 
-async fn read_news(Extension(community): Extension<Community>) -> Json<Option<News>> {
+async fn read_news(Extension(community): Extension<Community>) -> Json<Option<Told>> {
     Json(community.news())
 }
 
@@ -624,4 +757,82 @@ async fn make_leader(
     known(&request.id)?;
     let body = Some(json!(request));
     change_party(community, Method::PUT, "/v1/party/leader".into(), body).await
+}
+
+#[derive(Deserialize, Serialize)]
+struct NewSquadRequest {
+    name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SquadRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// `Some(None)` for a squad that nobody leads any more.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    lead: Option<Option<String>>,
+}
+
+/// Tells null from what was left out.
+fn given<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Option<String>>, D::Error> {
+    Deserialize::deserialize(value).map(Some)
+}
+
+#[derive(Deserialize, Serialize)]
+struct MoveRequest {
+    /// Null for no squad. It can't be left out.
+    #[serde(deserialize_with = "Option::deserialize")]
+    squad: Option<String>,
+}
+
+fn squad_name(name: &str) -> Result<(), ApiError> {
+    if name.len() > NAME_LIMIT {
+        return Err(refused("That is too long for a squad's name.".into()));
+    }
+    Ok(())
+}
+
+async fn make_squad(
+    Extension(community): Extension<Community>,
+    Json(request): Json<NewSquadRequest>,
+) -> NewsAnswer {
+    squad_name(&request.name)?;
+    let body = Some(json!(request));
+    change_party(community, Method::POST, "/v1/party/squads".into(), body).await
+}
+
+async fn change_squad(
+    Extension(community): Extension<Community>,
+    Path(id): Path<String>,
+    Json(request): Json<SquadRequest>,
+) -> NewsAnswer {
+    known(&id)?;
+    request.name.as_deref().map_or(Ok(()), squad_name)?;
+    request.lead.iter().flatten().try_for_each(|id| known(id))?;
+    let path = format!("/v1/party/squads/{id}");
+    change_party(community, Method::PUT, path, Some(json!(request))).await
+}
+
+async fn delete_squad(
+    Extension(community): Extension<Community>,
+    Path(id): Path<String>,
+) -> NewsAnswer {
+    known(&id)?;
+    let path = format!("/v1/party/squads/{id}");
+    change_party(community, Method::DELETE, path, None).await
+}
+
+async fn move_to_squad(
+    Extension(community): Extension<Community>,
+    Path(id): Path<String>,
+    Json(request): Json<MoveRequest>,
+) -> NewsAnswer {
+    known(&id)?;
+    request.squad.iter().try_for_each(|id| known(id))?;
+    let path = format!("/v1/party/members/{id}/squad");
+    change_party(community, Method::PUT, path, Some(json!(request))).await
 }

@@ -1320,6 +1320,8 @@ mod tests {
     fn versions_compare_as_numbers() {
         let parse = |text| Version::parse(text).unwrap();
         assert!(parse("v0.10.0") > parse("0.9.9"));
+        // What 0.9.0 makes of the first version with two digits.
+        assert!(parse("v0.10.0") > parse("0.9.0"));
         assert!(parse("1.0.0") > parse("0.99.99"));
         assert!(parse("0.5.10") > parse("0.5.9"));
         assert_eq!(parse("v0.5.0"), parse("0.5.0"));

@@ -325,7 +325,8 @@ party. Nobody else is, whatever their rank, and nothing shows them that somethin
 A member can post a haul for others to help with, which needs app version 0.11.0 or newer.
 It is divided into parts, and every member can see it and claim parts. The first to claim a
 part has it until they give it back, and says in their app which stops are done. A haul closes
-by itself once every stop is.
+by itself once every stop is. From version 0.8.0 on, all of this except posting also works on
+the [page for browsers](#7-the-page-for-browsers), so also on a phone.
 
 - Whoever posted a haul can close it and free its parts. So can members whose rank allows
   them to **manage hauls**, which officers may from the update to version 0.6.0 on. When a part
@@ -354,8 +355,9 @@ by itself once every stop is.
 At the address of your server, members can sign in with any browser and do what their
 rank allows, without the app:
 
-- everyone: see the members and ranks, sign out, and delete their own account. With a
-  private account also change the password
+- everyone: see the members and ranks, look at the [hauls](#hauls), claim parts of them and
+  mark stops as done, sign out, and delete their own account. With a private account also
+  change the password
 - with the permission for it: make invites, remove members, give ranks, read the
   activity
 - owners: all of that, change ranks and owners, and help members who forgot their

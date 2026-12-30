@@ -1,5 +1,5 @@
-//! Hauls: what members post for others to fly. An app may change them, and a
-//! browser may only look.
+//! Hauls: what members post for others to fly. Only an app may post one, because
+//! it takes a mission from a plan. A browser may do everything else.
 
 use axum::body::Bytes;
 
@@ -12,7 +12,7 @@ const HAUL_LIMIT: usize = 128 * 1024;
 const HAUL_TIME: Duration = Duration::from_secs(15);
 
 const NOT_FOR_BROWSERS: Problem =
-    Problem::NotAllowed("Hauls can only be changed in Star Map Companion, not in the browser.");
+    Problem::NotAllowed("Hauls can only be posted in Star Map Companion, not in the browser.");
 
 pub fn routes() -> Router<Arc<App>> {
     let posting = post(post_haul).layer(DefaultBodyLimit::max(HAUL_LIMIT));
@@ -27,24 +27,21 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/v1/hauls/{id}/parts/{part}/progress", put(progress))
 }
 
-/// Do `work` for an app. The database is told who asks and what time it is.
+/// Do `work` for whoever is signed in. The database is told who asks and what
+/// time it is.
 async fn change<T: Send + 'static>(
     app: &App,
     caller: Caller,
     work: impl FnOnce(&mut Database, &str, u64) -> Result<T, Problem> + Send + 'static,
 ) -> Result<T, Problem> {
     let now = app.now();
-    let web = matches!(caller, Caller::Web(_));
     app.signed_in(caller, move |database, account, _| {
-        if web {
-            return Err(NOT_FOR_BROWSERS);
-        }
         work(database, &account.id, now)
     })
     .await
 }
 
-/// The same check, before waiting for the rest of a request.
+/// Whether anybody is signed in, before waiting for the rest of a request.
 async fn may_change(app: &App, caller: Caller) -> Result<(), Problem> {
     change(app, caller, |_, _, _| Ok(())).await
 }
@@ -73,6 +70,9 @@ async fn post_haul(
     request: Request,
 ) -> Result<(StatusCode, Json<Haul>), Problem> {
     may_change(&app, caller).await?;
+    if matches!(caller, Caller::Web(_)) {
+        return Err(NOT_FOR_BROWSERS);
+    }
     let new: NewHaul = body_within(request, HAUL_TIME).await?;
     let (haul, is_new) = change(&app, caller, |database, by, now| {
         database.post_haul(by, new, now)

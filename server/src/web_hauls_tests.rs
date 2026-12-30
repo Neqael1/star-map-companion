@@ -649,32 +649,124 @@ async fn only_hauls_may_be_large() {
     assert_eq!(seen, haul);
 }
 
-#[tokio::test]
-async fn a_browser_sees_hauls_but_changes_none() {
-    let community = Community::new().await;
-    let people = community.people(1).await;
-    let ada = &people[0];
-    let haul = community
-        .post_haul(ada, posted("k", vec![part(true), part(false)]))
-        .await;
+/// The cookie of a browser in which one of `people` is signed in.
+async fn in_a_browser(community: &Community, number: usize) -> String {
     let now = community.app.now();
     let player = crate::discord::Player {
-        id: "90000".into(),
-        name: "player0".into(),
+        id: format!("9000{number}"),
+        name: format!("player{number}"),
     };
     let signing_in = move |database: &mut Database| {
         let (secret, _) = database.sign_in_on_web(&player, None, None, now)?;
         Ok(secret)
     };
     let secret = community.app.store().run(signing_in).await.unwrap();
-    let cookie = format!("{WEB_COOKIE}={secret}");
-    let api = ("x-star-map-api", "1");
-    let browser = [api, ("cookie", &*cookie), ("origin", PUBLIC_URL)];
-    let answer = community.send("GET", "/v1/hauls", &browser, None).await;
-    assert_eq!(answer.json(), community.board(ada).await);
-    let answer = community.send("GET", &of(&haul, ""), &browser, None).await;
-    assert_eq!(answer.json(), haul);
+    format!("{WEB_COOKIE}={secret}")
+}
 
+/// What a browser sends along from the community's own page.
+fn from_our_page(cookie: &str) -> [(&'static str, &str); 4] {
+    [
+        ("x-star-map-api", "1"),
+        ("cookie", cookie),
+        ("origin", PUBLIC_URL),
+        ("sec-fetch-site", "same-origin"),
+    ]
+}
+
+#[tokio::test]
+async fn a_browser_flies_hauls_like_an_app_but_posts_none() {
+    let community = Community::new().await;
+    let people = community.people(2).await;
+    let [ada, bo] = &people[..] else { panic!() };
+    let haul = community
+        .post_haul(ada, posted("k", vec![part(false), part(false)]))
+        .await;
+    let (adas, bos) = (
+        in_a_browser(&community, 0).await,
+        in_a_browser(&community, 1).await,
+    );
+    let (adas, bos) = (from_our_page(&adas), from_our_page(&bos));
+    let answer = community.send("GET", "/v1/hauls", &bos, None).await;
+    assert_eq!(answer.json(), community.board(bo).await);
+
+    let new = posted("k2", vec![part(true)]);
+    let answer = community.send("POST", "/v1/hauls", &bos, Some(new)).await;
+    answer.is_error(403, "not_allowed");
+    assert!(
+        answer
+            .text
+            .contains("can only be posted in Star Map Companion")
+    );
+    assert_eq!(community.see(ada, &haul).await, haul);
+
+    // Whatever is done there is the same for the app of that player.
+    let claim = part_of(&haul, 0, "claim");
+    let answer = community.send("POST", &claim, &bos, None).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    let claimed = answer.json();
+    assert_eq!(claimed, community.see(bo, &haul).await);
+    assert_eq!(claimed["parts"][0]["holder"]["id"], json!(bo.id));
+    let secret = &claimed["parts"][0]["claim"];
+    assert!(secret.is_string());
+    assert_eq!(community.claim(bo, &haul, 0).await, claimed);
+    // Who has a part is told to all, and what proves it to nobody else.
+    let answer = community.send("GET", &of(&haul, ""), &adas, None).await;
+    assert_eq!(answer.json()["parts"][0]["claim"], Value::Null);
+    let answer = community.send("POST", &claim, &adas, None).await;
+    answer.is_error(409, "part_taken");
+
+    let told = part_of(&haul, 0, "progress");
+    let loaded = progress(secret, &[true], &[false]);
+    let answer = community
+        .send("PUT", &told, &adas, Some(loaded.clone()))
+        .await;
+    answer.is_error(409, "part_taken");
+    let answer = community.send("PUT", &told, &bos, Some(loaded)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    let loaded = answer.json();
+    assert_eq!(loaded["parts"][0]["pickups"][0]["done"], json!(true));
+    assert_eq!(loaded, community.see(bo, &haul).await);
+
+    // Only the poster, or whoever may look after hauls, does this to others.
+    let cancelled = json!({ "outcome": "cancelled" });
+    let close = of(&haul, "/close");
+    let answer = community
+        .send("PUT", &close, &bos, Some(cancelled.clone()))
+        .await;
+    answer.is_error(403, "not_allowed");
+    community.claim(ada, &haul, 1).await;
+    let answer = community
+        .send("DELETE", &part_of(&haul, 1, "claim"), &bos, None)
+        .await;
+    answer.is_error(403, "not_allowed");
+    let answer = community.send("DELETE", &claim, &adas, None).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(answer.json()["parts"][0]["holder"], Value::Null);
+    let answer = community.send("PUT", &close, &adas, Some(cancelled)).await;
+    assert_eq!(answer.json()["outcome"], json!("cancelled"));
+    let answer = community.send("POST", &claim, &bos, None).await;
+    answer.is_error(409, "haul_closed");
+}
+
+#[tokio::test]
+async fn hauls_are_only_changed_from_our_own_page() {
+    let community = Community::new().await;
+    let people = community.people(1).await;
+    let ada = &people[0];
+    let haul = community
+        .post_haul(ada, posted("k", vec![part(true), part(false)]))
+        .await;
+    let cookie = in_a_browser(&community, 0).await;
+    let (api, cookie) = (("x-star-map-api", "1"), ("cookie", &*cookie));
+    let origin = ("origin", PUBLIC_URL);
+    let elsewhere = [
+        vec![api, cookie],
+        vec![api, cookie, ("origin", "https://example.org")],
+        vec![api, cookie, ("origin", "null")],
+        vec![api, cookie, origin, ("sec-fetch-site", "same-site")],
+        vec![api, cookie, origin, ("sec-fetch-site", "cross-site")],
+    ];
     let claim = &haul["parts"][0]["claim"];
     let changes = [
         ("POST", "/v1/hauls".into(), posted("k2", vec![part(true)])),
@@ -693,22 +785,50 @@ async fn a_browser_sees_hauls_but_changes_none() {
     ];
     for (method, path, body) in &changes {
         let body = (!body.is_null()).then(|| body.clone());
-        let answer = community.send(method, path, &browser, body.clone()).await;
-        answer.is_error(403, "not_allowed");
+        for headers in &elsewhere {
+            let answer = community.send(method, path, headers, body.clone()).await;
+            answer.is_error(401, "signed_out");
+        }
         for token in ["", STATE] {
             let answer = community.api(method, path, token, body.clone()).await;
             answer.is_error(401, "signed_out");
         }
-        let answer = community.send(method, path, &[], body).await;
+        // A form on any page can send a request, but not with this header.
+        let answer = community.send(method, path, &[cookie, origin], body).await;
         answer.is_error(400, "bad_request");
     }
     for path in ["/v1/hauls".to_owned(), of(&haul, "")] {
         let answer = community.api("GET", &path, STATE, None).await;
         answer.is_error(401, "signed_out");
     }
-    // What a browser may not do isn't waited for either.
-    let seen = community.see(ada, &haul).await;
-    assert_eq!(seen, haul);
+    assert_eq!(community.see(ada, &haul).await, haul);
+}
+
+#[tokio::test]
+async fn a_browser_and_an_app_share_one_allowance() {
+    let community = Community::new().await;
+    let people = community.people(1).await;
+    let ada = &people[0];
+    let haul = community
+        .post_haul(ada, posted("k", vec![part(false)]))
+        .await;
+    let path = part_of(&haul, 0, "claim");
+    let cookie = in_a_browser(&community, 0).await;
+    let browser = from_our_page(&cookie);
+    let mut changes = 0;
+    loop {
+        let method = if changes % 2 == 0 { "POST" } else { "DELETE" };
+        let answer = community.send(method, &path, &browser, None).await;
+        if answer.status != StatusCode::OK {
+            answer.is_error(429, "rate_limited");
+            break;
+        }
+        changes += 1;
+        assert!(changes < 5000, "there is no limit");
+    }
+    let method = if changes % 2 == 0 { "POST" } else { "DELETE" };
+    let refused = community.ask(ada, method, &path, Value::Null).await;
+    refused.is_error(429, "rate_limited");
 }
 
 #[tokio::test]

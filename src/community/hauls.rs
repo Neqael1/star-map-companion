@@ -124,6 +124,9 @@ enum Outcome {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Haul {
+    /// None of the page's business.
+    #[serde(skip_serializing)]
+    epoch: String,
     id: String,
     version: u64,
     title: String,
@@ -158,6 +161,9 @@ struct Summary {
 /// What the server lists, newest first.
 #[derive(Deserialize)]
 struct Board {
+    /// Another one after each time the server was restored from a backup.
+    /// Versions can only be compared within one.
+    epoch: String,
     revision: u64,
     open: Vec<Summary>,
     closed: Vec<Summary>,
@@ -171,6 +177,11 @@ fn text(text: &str, limit: usize, otherwise: &str) -> String {
     } else {
         text
     }
+}
+
+fn check_epoch(epoch: &mut String) -> bool {
+    *epoch = plain(epoch, 100);
+    !epoch.is_empty()
 }
 
 fn all_differ<'a>(ids: impl Iterator<Item = &'a String>) -> bool {
@@ -250,6 +261,7 @@ impl Haul {
         }
         self.contract.take_if(|contract| contract.id.is_empty());
         let usable = is_id(&self.id)
+            && check_epoch(&mut self.epoch)
             && is_dated(self.version, self.posted_at, self.closed_at, self.outcome)
             && self.poster.as_mut().is_none_or(Person::check)
             && self.parts.len() <= PART_LIMIT
@@ -260,6 +272,12 @@ impl Haul {
 
     fn is_open(&self) -> bool {
         self.closed_at.is_none()
+    }
+
+    /// Whether it is from the same time as this list, and not from before the
+    /// server was restored.
+    fn belongs_to(&self, board: &Board) -> bool {
+        self.epoch == board.epoch
     }
 
     fn concerns(&self, me: &str) -> bool {
@@ -333,6 +351,7 @@ impl Summary {
 impl Board {
     fn checked(mut self) -> Option<Self> {
         let usable = self.revision <= WHOLE
+            && check_epoch(&mut self.epoch)
             && self.open.len() <= OPEN_LIMIT
             && self.closed.len() <= CLOSED_LIMIT
             && self.open.iter_mut().all(Summary::check)
@@ -416,6 +435,10 @@ struct Data {
     left_out: HashSet<String>,
     /// The last revision that the live connection told of.
     heard: Option<u64>,
+    /// The server's last known epoch, and whether that is sure to be the one it
+    /// has now.
+    epoch: Option<String>,
+    is_epoch_sure: bool,
     /// When the page last wanted to know, and when the server was last asked.
     asked: Option<Instant>,
     tried: Option<Instant>,
@@ -464,7 +487,7 @@ impl Data {
             self.reports.retry();
             if self.heard != heard.hauls {
                 // The server may have been restored from a backup.
-                self.reports.check_again();
+                self.is_epoch_sure = false;
             }
         }
         self.heard = heard.hauls;
@@ -474,6 +497,19 @@ impl Data {
             self.keep_whole(|_| false);
         } else if self.phase == Phase::Unsupported && self.rest.until.is_none() {
             self.phase = Phase::Loading;
+        }
+    }
+
+    /// Note the epoch of an answer. After a restore, everything may be different.
+    fn meet(&mut self, epoch: &str) {
+        self.is_epoch_sure = true;
+        if self.epoch.as_deref() == Some(epoch) {
+            return;
+        }
+        if self.epoch.replace(epoch.into()).is_some() {
+            self.gone.clear();
+            self.left_out.clear();
+            self.reports.start_over();
         }
     }
 
@@ -497,6 +533,8 @@ impl Data {
                     board.revision < revision || (!same_stream && board.revision != revision)
                 });
                 let behind = behind && self.answered != Some((stream, revision));
+                let board = self.board.as_ref().map(|board| &board.epoch);
+                let behind = behind || (board.is_some() && board != self.epoch.as_ref());
                 let unknown = |id: &String| {
                     let mut open = self.board.iter().flat_map(|board| &board.open);
                     !self.whole.contains_key(id)
@@ -529,11 +567,12 @@ impl Data {
 
     /// Take in a whole haul, unless a newer one is known.
     fn learn(&mut self, haul: &Haul, me: &str) {
+        self.meet(&haul.epoch);
         let known = self.whole.get(&haul.id);
-        if known.is_some_and(|known| known.version > haul.version) {
+        if known.is_some_and(|known| known.epoch == haul.epoch && known.version > haul.version) {
             return;
         }
-        if let Some(board) = &mut self.board {
+        if let Some(board) = self.board.as_mut().filter(|it| haul.belongs_to(it)) {
             board.place(haul.summary(me));
         }
         self.lengths.remove(&haul.id);
@@ -755,6 +794,8 @@ impl Community {
             data.fresh.clear();
         }
         let answer = self.ask_for_board(key, me, &planned).await;
+        // There may be progress to be sent again.
+        self.0.hauls.wake();
         {
             let mut data = self.hauls_for(key)?;
             let data = &mut *data;
@@ -771,10 +812,11 @@ impl Community {
                         let mut listed = board.all().filter(|it| it.id == haul.id);
                         wanted.contains(&haul.id)
                             || (fresh.contains(&haul.id)
+                                && haul.belongs_to(&board)
                                 && listed.all(|it| it.version <= haul.version))
                     });
                     for haul in data.whole.values() {
-                        if fresh.contains(&haul.id) {
+                        if fresh.contains(&haul.id) && haul.belongs_to(&board) {
                             board.place(haul.summary(me));
                         }
                     }
@@ -827,6 +869,7 @@ impl Community {
         }
         if let Some(mut data) = self.hauls_for(key) {
             let data = &mut *data;
+            data.meet(&board.epoch);
             let fresh = std::mem::take(&mut data.fresh);
             data.keep_whole(|haul| wanted.contains_key(&haul.id) || fresh.contains(&haul.id));
             data.fresh = fresh;
@@ -839,7 +882,7 @@ impl Community {
                 let Some(data) = self.hauls_for(key) else {
                     break;
                 };
-                let whole = data.whole.get(id);
+                let whole = data.whole.get(id).filter(|haul| haul.belongs_to(&board));
                 // A closed haul doesn't change any more.
                 whole.is_some_and(|haul| version.map_or(!haul.is_open(), |it| haul.version >= it))
                     || data.gone.contains(id)
@@ -997,8 +1040,10 @@ impl Community {
                 .filter(|haul| id.is_none_or(|id| haul.id == id))
                 .ok_or_else(|| unexpected(&key.address))
         });
+        let mut is_restored = false;
         if let Some(mut data) = self.hauls_for(&key) {
             if let Ok(haul) = &answer {
+                is_restored = data.epoch.as_ref() != Some(&haul.epoch);
                 data.learn(haul, &me);
                 if is_freed && let Some(plan) = self.0.hauls.plan.get() {
                     data.give_back(plan, &fingerprint(&key.address, &me), haul);
@@ -1007,7 +1052,7 @@ impl Community {
             // Also after a failure: something else may be so than the page shows.
             data.dirty |= is_change;
         }
-        if is_change {
+        if is_change || is_restored {
             self.0.hauls.wake();
         }
         answer
@@ -1196,13 +1241,17 @@ mod tests {
         data.phase = Phase::Ready;
         data.tried = Some(now);
         data.answered = Some((1, 5));
+        data.meet("e1");
         data.board = Some(Board {
+            epoch: "e1".into(),
             revision: 5,
             open: Vec::new(),
             closed: Vec::new(),
         });
         assert!(data.due(heard(5), &none) == Due::Never);
         assert!(data.due(heard(6), &none) == Due::At(now + NEWS_EVERY));
+        data.meet("e2");
+        assert!(data.due(heard(5), &none) == Due::At(now + NEWS_EVERY));
         data.dirty = true;
         assert!(data.due(heard(6), &none) == Due::Now, "the player did it");
     }

@@ -53,6 +53,8 @@ impl Fake {
         sent.map(|(_, body)| body.clone()).collect()
     }
 
+    /// Until the server has this. The app doesn't have the answer yet, so what it
+    /// makes of that has to be waited for too.
     async fn is_told(&self, status: Value) {
         let what = status.to_string();
         eventually(&what, async || self.statuses().last() == Some(&status)).await;
@@ -88,6 +90,11 @@ impl App {
 
     async fn shares(&self, state: &str) {
         eventually(state, async || self.live().await["share"]["state"] == state).await;
+    }
+
+    /// What the page shows of the player.
+    async fn own_status(&self) -> Value {
+        self.live().await["party"]["members"][0]["status"].clone()
     }
 
     /// Shares the ship "Mule" and has told the party so.
@@ -215,8 +222,29 @@ async fn a_game_that_names_neither_ship_nor_place_is_shared_as_that() {
     say(Some(Snapshot::default()), Duration::ZERO);
     let empty = json!({"ship": null, "place": []});
     fake.is_told(json!({"status": empty})).await;
-    app.shares("sharing").await;
-    assert_eq!(app.live().await["party"]["members"][0]["status"], empty);
+    eventually("shown", async || app.own_status().await == empty).await;
+    assert_eq!(app.live().await["share"]["state"], "sharing");
+}
+
+#[tokio::test]
+async fn the_page_shows_what_the_party_sees_until_the_server_has_something_new() {
+    let fake = Fake::live(&state_with(squads(json!(null)))).await;
+    let (app, say) = App::sharing("share-held", &fake).await;
+    let hold = Arc::new(Notify::new());
+    fake.script().hold = Some(hold.clone());
+    let asked = fake.seen(STATUS);
+    say(at_lorville("Raft"), Duration::ZERO);
+    eventually("asked", async || fake.seen(STATUS) > asked).await;
+    // The server hasn't taken it yet, so the others still see the old one.
+    assert_eq!(fake.statuses(), [told("Mule")]);
+    let live = app.live().await;
+    assert_eq!(live["share"]["state"], "sharing");
+    assert_eq!(app.own_status().await, told("Mule")["status"]);
+    fake.script().hold = None;
+    hold.notify_waiters();
+    let new = told("Raft")["status"].clone();
+    eventually("shown", async || app.own_status().await == new).await;
+    assert_eq!(fake.statuses(), [told("Mule"), told("Raft")]);
 }
 
 #[tokio::test]
@@ -559,7 +587,7 @@ async fn what_another_computer_shares_is_not_hidden_from_the_player() {
     let (app, say) = App::sharing("share-two", &fake).await;
     let other = told("Raft")["status"].clone();
     fake.shows(squads(other.clone()));
-    let own = async || app.live().await["party"]["members"][0]["status"].clone();
+    let own = async || app.own_status().await;
     eventually("the other's", async || own().await == other).await;
     // This one tells the party something new, which the server hasn't said yet.
     say(at_lorville("Hull"), Duration::ZERO);
@@ -586,6 +614,8 @@ async fn a_new_connection_is_told_at_once_to_show_nothing() {
     fake.refuse_status(Some(Fault::Busy(300)));
     say(None, Duration::ZERO);
     fake.is_told(nothing()).await;
+    // Only once the app knows that this was refused, it closes the stream.
+    eventually("closed", async || fake.open_streams() == 0).await;
     fake.refuse_status(None);
     let tried = fake.statuses().len();
     // As after the time it takes the server to forget this device.

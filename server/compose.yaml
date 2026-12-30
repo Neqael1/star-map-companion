@@ -2,7 +2,7 @@
 # Change the lines marked CHANGE.
 services:
   star-map-server:
-    image: ghcr.io/neqael1/star-map-server:0.6.0
+    image: ghcr.io/neqael1/star-map-server:0.7.0
     container_name: star-map-server
     restart: unless-stopped
     ports:
@@ -25,6 +25,11 @@ services:
       # Players can also have an account with only a username and a password,
       # without Discord. Take the # away to turn that off.
       # PASSWORD_SIGN_IN: "off"
+      # Members can report problems with the app to a private repository of yours
+      # at GitHub. README.md, section 9, says how to make it and its token. Then
+      # take the # away here and at the token file below.
+      # FEEDBACK_REPOSITORY: "octocat/feedback"
+      # FEEDBACK_TOKEN_FILE: /run/secrets/feedback
       # CHANGE: the address your reverse proxy connects from. If it is wrong, the
       # log names the right one. README.md says what to write if the proxy runs
       # on this machine.
@@ -34,6 +39,7 @@ services:
       # to the user and group 568 (apps).
       - /mnt/tank/apps/star-map/data:/data
       - /mnt/tank/apps/star-map/discord-secret.txt:/run/secrets/discord:ro
+      # - /mnt/tank/apps/star-map/feedback-token.txt:/run/secrets/feedback:ro
     user: "568:568"
     read_only: true
     cap_drop: [ALL]

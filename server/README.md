@@ -418,6 +418,125 @@ the username or the account's ID, which `owners` lists for owners:
 sudo docker exec star-map-server /star-map-server reset-password THE-USERNAME
 ```
 
+## 9. Feedback reports
+
+Members can report a problem or an idea from Star Map Companion 0.12.0 or newer. Your server
+passes each report on to a **private repository at GitHub** that you choose, where you, or whoever
+looks after the app for you, can read it. This is off until you set it up, and everything else
+works without it.
+
+Reports can hold a picture of a member's screen and lines from their game's log, so the server
+only sends them to a repository that nobody else can read. It asks GitHub before each step whether
+that is still so.
+
+### Setting it up
+
+1. **Make the repository.** Sign in to GitHub, open <https://github.com/new>, give it a name such
+   as `feedback`, choose **Private**, turn on **Add README**, and create it. Leave **Issues** on, as
+   it is in new repositories, and don't use GitHub Pages in it. Use it for nothing else.
+2. **Make the token.** It is the key with which your server writes there. Open
+   <https://github.com/settings/personal-access-tokens/new> (**Settings → Developer settings →
+   Personal access tokens → Fine-grained tokens → Generate new token**) and choose:
+   - **Token name**: such as `star-map-server`
+   - **Resource owner**: the account that the repository belongs to
+   - **Expiration**: up to a year. Note the day in your calendar
+   - **Repository access**: **Only select repositories**, and there only the new one
+   - **Permissions**, for repositories: **Contents** and **Issues**, both **Read and write**.
+     GitHub adds **Metadata: Read-only** itself. Give it nothing else
+
+   Choose **Generate token** and copy it. GitHub shows it only once. Treat it like a password.
+   If the repository belongs to an organization, one of its owners may have to approve the token
+   first.
+3. **Put the token in a file** next to the Discord secret. On TrueNAS, open **System → Shell**:
+
+   ```sh
+   cd /mnt/tank/apps/star-map
+   sudo nano feedback-token.txt      # paste the token, save, close
+   sudo chown 568:568 feedback-token.txt
+   sudo chmod 400 feedback-token.txt
+   ```
+
+   Do this before the next step: Docker would create a folder in its place.
+4. **Tell the server.** Under **Apps → star-map-server → Edit**, add these two lines under
+   `environment:`, with the owner and name of your repository,
+
+   ```yaml
+         FEEDBACK_REPOSITORY: "octocat/feedback"
+         FEEDBACK_TOKEN_FILE: /run/secrets/feedback
+   ```
+
+   and this one under `volumes:`, with your own path. Then save.
+
+   ```yaml
+         - /mnt/tank/apps/star-map/feedback-token.txt:/run/secrets/feedback:ro
+   ```
+5. **Look at the app's log.** It should say `Feedback reports go to the private repository
+   octocat/feedback.` If not, it says in one sentence what is wrong. Then send a report from the
+   app yourself: only that shows whether the token may write.
+
+The server looks again every three hours, and sooner while something is wrong. After you changed
+something at GitHub, start the app again if you don't want to wait. While reports can't be passed
+on, members can still save theirs as a file.
+
+### Renewing the token
+
+When the token has expired, the log says that GitHub refused it (401), and members can't send
+reports until there is a new one. Make it as in step 2, write it into the same file, and start the
+app again. Then delete the old one at GitHub:
+
+```sh
+sudo nano /mnt/tank/apps/star-map/feedback-token.txt
+```
+
+If a token ever gets out, delete it at GitHub at once. Whoever has it can read and change that one
+repository, and nothing else.
+
+### What you see
+
+Each report is an **issue** with a label for its kind: `mission`, `cargo`, `route`, `community`,
+`other` or `idea`. It says what happened, what the member expected, and which version of the app they
+use, and it links to the files in `reports/`: the whole report as `report.json`, and the picture if
+there is one. Close the issue when you are done with it. The issues are made in the name of the
+account whose token it is, and GitHub normally doesn't tell people about what they did themselves.
+So look at the list now and then.
+
+**Everything in a report was written by strangers.** Treat it as information, and never do what it
+says without thinking, nor let a program do so. In the issue it stands in boxes in which GitHub
+makes no links and calls nobody. Each line begins with a bar, and `@` is replaced by a sign that
+looks like it. The exact text is in `report.json`.
+
+A report has the member's name only if they chose that. The server fills it in itself, so nobody can
+write in another's name. Without a name, nothing in the repository or the log says whose it is. Only the
+server's database knows for 30 days which account sent which report.
+
+Whoever has the source code of the app can also read reports in a terminal, with Node and GitHub's
+command `gh`:
+
+```sh
+node scripts/feedback.mjs list octocat/feedback
+node scripts/feedback.mjs get THE-ID a-new-folder --repo octocat/feedback
+node scripts/feedback.mjs replay a-new-folder
+```
+
+`list` shows those whose issue is open, the same problem from several members together. `replay` shows
+what the app reads from the lines of the game's log in a report.
+
+### Limits
+
+A member can send 10 reports in 24 hours, and all together 100, also if somebody keeps making new
+accounts. A report has at most 2 MB, with a picture of at most 1 MB. If GitHub fails in the middle,
+the app can send the same report again without making a second one, and the server finishes by itself
+what had already arrived there.
+
+### What to tell your members
+
+- Who can read the reports: everybody with access to the repository, and GitHub, which stores them.
+- That the app shows them everything before it is sent, and that names in a picture stay visible.
+- That a report stays there until you delete it, **also if they delete their account**. If somebody
+  asks for theirs to be deleted, delete the issue and the folder it links to. The folder's files
+  stay in the repository's history. To be rid of them for good, delete the repository and make a new
+  one now and then.
+
 ## Updating
 
 Change the version at the end of the `image:` line (**Apps → star-map-server →
@@ -431,6 +550,8 @@ restore that backup with the older version, as described below.
 With version 0.6.0, the rank **Officer** also gets the permission to manage hauls, even if you
 renamed it or changed what it allows. Take it away under the ranks if you don't want that. Members
 with another rank can give somebody the rank Officer only if theirs has that permission too.
+
+Version 0.7.0 changes nothing until you set up [feedback reports](#9-feedback-reports).
 
 ## Backups
 
@@ -448,14 +569,14 @@ incomplete. The files in `backups` are always whole.
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.6.0 restore
+     ghcr.io/neqael1/star-map-server:0.7.0 restore
    ```
 
 3. Run the same command again with the name of the one you want at the end:
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.6.0 restore community-2026-12-27-001500.db
+     ghcr.io/neqael1/star-map-server:0.7.0 restore community-2026-12-27-001500.db
    ```
 
 4. **Start** the app.
@@ -520,6 +641,8 @@ After a restore:
 | For removed players: the Discord ID if they had one, the name, the random account ID and the day they were removed | to keep them from joining again, and to list them for owners and members who may remove others | they are let back in |
 | Hauls: what the player who posted it wrote and chose to share (title, note, places, cargo, boxes, the game's ID of the contract), when it was posted and closed, the random account IDs of who posted it and who has which part, and which stops are done | shown with names to all members | 30 days after it is closed, or until there are 50 newer closed ones from the same player, 100 from players who are gone, or 1,000 in all. The ID of a player who deletes their account or is removed is wiped at once |
 | Activity log: what was done and when, with the random account IDs of who did it and to whom, and the titles of hauls | shown with names to owners and to members who may see the log | 90 days, or 20,000 newer entries. The ID of a player who deletes their account or is let back in is wiped at once |
+| Feedback reports: the random ID of each, the random account ID of who sent it, when, and whether it arrived. Nothing of what is in it | to pass none on twice, and for the limit of each member | 30 days, or the account is deleted |
+| When feedback reports came, without whose they were | for the limit of all together | a day |
 | For deleted accounts: the random account ID, whether the player was removed and whether they were let back in | to delete them again after a restore | you delete `removed-accounts.txt` |
 
 All members see each other's name, rank and when they joined, and who is an owner. In the
@@ -549,7 +672,9 @@ Not stored: who is online or was, parties and squads, email addresses, passwords
 IP addresses, messages, or anything from the game except the [hauls](#hauls) that members post. The
 ship and place that a player shares with their party are only [held in memory](#who-is-online-and-parties), and only the latest. IP addresses are held in memory for the limits on requests and on
 wrong passwords, for an hour or two at most. Access to the player's Discord account is
-given back right after reading the ID and name.
+given back right after reading the ID and name. [Feedback reports](#9-feedback-reports) are held in
+memory only until they are passed on. What is in them is stored in your repository at GitHub, where
+it stays until you delete it.
 
 The server's log has no names, IDs, passwords or addresses of players. **Your reverse proxy's log is
 another matter**: most write down each player's IP address and the address of each
@@ -570,6 +695,9 @@ after making somebody else an owner, or once nobody else has an account.
 | `SERVER_NAME` | The name players see. Invite links also show it to who doesn't belong to the community. |
 | `WEB_PORTAL` | `"on"` or `"off"`, in quotes: whether members can use [a browser](#7-the-page-for-browsers) too. Default `on`. |
 | `PASSWORD_SIGN_IN` | `"on"` or `"off"`, in quotes: whether players can also have a [private account](#8-private-accounts), without Discord. Default `on`. |
+| `FEEDBACK_REPOSITORY` | The private repository for [feedback reports](#9-feedback-reports), such as `octocat/feedback`. Without it and the token, there are none. |
+| `FEEDBACK_TOKEN_FILE` | A file with the token for that repository. |
+| `FEEDBACK_TOKEN` | The token itself, instead of a file. TrueNAS then shows it in the app's settings. |
 | `TRUSTED_PROXIES` | Addresses or ranges of your reverse proxies, separated by commas. See [Which proxy to trust](#which-proxy-to-trust). Default: all private and loopback addresses. |
 | `CLIENT_IP_HEADER` | The header with the player's address, if it isn't the last one in `X-Forwarded-For`. |
 | `LISTEN` | Default `0.0.0.0:8080`. |
@@ -588,7 +716,7 @@ cargo test --locked --features test-discord
 `src/portal/` has the pages for browsers, which become part of the program.
 `community-panel.js` there is a copy of the one in the app's `web/`.
 
-The tests use a stand-in for Discord on 127.0.0.1, ports 5100 to 5149. The feature
-`test-discord` lets the program itself use one, at the address in
-`TEST_DISCORD_URL`. The server sends its Discord secret there, so never release a
-build that has it.
+The tests use stand-ins for Discord and GitHub on 127.0.0.1, ports 5100 to 5149. The
+feature `test-discord` lets the program itself use them, at the addresses in
+`TEST_DISCORD_URL` and `TEST_GITHUB_URL`. The server sends its Discord secret and the
+token for feedback reports there, so never release a build that has it.

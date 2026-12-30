@@ -11,19 +11,19 @@ use tokio::{
 };
 
 use super::*;
-use crate::{fake_discord::listen, serve};
+use crate::{discord::Player, fake_discord::listen, serve};
 
-const SECOND: Duration = Duration::from_secs(1);
-const GRACE: Duration = Duration::from_secs(30);
+pub const SECOND: Duration = Duration::from_secs(1);
+pub const GRACE: Duration = Duration::from_secs(30);
 
-struct Person {
-    token: String,
-    id: String,
+pub struct Person {
+    pub token: String,
+    pub id: String,
 }
 
 /// An open stream.
-struct Stream {
-    body: Body,
+pub struct Stream {
+    pub body: Body,
 }
 
 impl Stream {
@@ -36,7 +36,7 @@ impl Stream {
     }
 
     /// The next state. There may be pings before it.
-    async fn state(&mut self) -> Value {
+    pub async fn state(&mut self) -> Value {
         loop {
             let line = self.line().await.expect("the stream ended");
             if line["type"] == "state" {
@@ -46,12 +46,12 @@ impl Stream {
         }
     }
 
-    async fn online(&mut self) -> Vec<String> {
+    pub async fn online(&mut self) -> Vec<String> {
         ids(&self.state().await["online"])
     }
 
     /// Check that nothing but pings comes for a while.
-    async fn is_quiet(&mut self, time: Duration) {
+    pub async fn is_quiet(&mut self, time: Duration) {
         let end = Clock::now() + time;
         while let Ok(line) = tokio::time::timeout_at(end, self.line()).await {
             assert_eq!(line, Some(json!({ "type": "ping" })));
@@ -59,14 +59,14 @@ impl Stream {
     }
 
     /// Check that it is over, and how soon.
-    async fn ends_within(&mut self, time: Duration) {
+    pub async fn ends_within(&mut self, time: Duration) {
         let ending = async { while self.line().await.is_some() {} };
         timeout(time, ending).await.expect("still open");
     }
 }
 
 /// Somebody whose app is connected and reads along, until this is dropped.
-struct Connected(JoinHandle<()>);
+pub struct Connected(JoinHandle<()>);
 
 impl Drop for Connected {
     fn drop(&mut self) {
@@ -74,12 +74,12 @@ impl Drop for Connected {
     }
 }
 
-fn ids(list: &Value) -> Vec<String> {
+pub fn ids(list: &Value) -> Vec<String> {
     let ids = list.as_array().unwrap().iter();
     ids.map(|id| id.as_str().unwrap().to_owned()).collect()
 }
 
-fn sorted(people: &[&Person]) -> Vec<String> {
+pub fn sorted(people: &[&Person]) -> Vec<String> {
     let mut ids: Vec<_> = people.iter().map(|person| person.id.clone()).collect();
     ids.sort();
     ids
@@ -101,7 +101,7 @@ impl Community {
         people
     }
 
-    async fn stream_with(&self, header: (&str, &str)) -> Response {
+    pub async fn stream_with(&self, header: (&str, &str)) -> Response {
         let request = Request::get("/v1/live")
             .header("x-forwarded-for", "7.7.7.7")
             .header("x-star-map-api", "1")
@@ -111,11 +111,11 @@ impl Community {
         router.oneshot(request).await.unwrap()
     }
 
-    async fn watch(&self, person: &Person) -> Stream {
+    pub async fn watch(&self, person: &Person) -> Stream {
         self.watch_with(&person.token).await
     }
 
-    async fn connect(&self, person: &Person) -> Connected {
+    pub async fn connect(&self, person: &Person) -> Connected {
         let mut stream = self.watch(person).await;
         Connected(tokio::spawn(async move {
             while stream.line().await.is_some() {}
@@ -123,7 +123,7 @@ impl Community {
     }
 
     /// Their apps say every minute that they are there, until this is dropped.
-    fn say_here(&self, people: &[&Person]) -> Connected {
+    pub fn say_here(&self, people: &[&Person]) -> Connected {
         let router = router(self.app.clone()).layer(Extension(Peer([127, 0, 0, 1].into())));
         let tokens: Vec<_> = people.iter().map(|person| person.token.clone()).collect();
         Connected(tokio::spawn(async move {
@@ -180,25 +180,25 @@ impl Community {
         }
     }
 
-    async fn party(&self, person: &Person, method: &str, path: &str, body: Value) -> Answer {
+    pub async fn party(&self, person: &Person, method: &str, path: &str, body: Value) -> Answer {
         let body = (!body.is_null()).then_some(body);
         let path = format!("/v1/party{path}");
         self.api(method, &path, &person.token, body).await
     }
 
     /// Start a party and return its code.
-    async fn new_party(&self, person: &Person) -> String {
+    pub async fn new_party(&self, person: &Person) -> String {
         let answer = self.party(person, "POST", "", Value::Null).await;
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
         answer.json()["code"].as_str().unwrap().to_owned()
     }
 
-    async fn join(&self, person: &Person, code: &str) -> Answer {
+    pub async fn join(&self, person: &Person, code: &str) -> Answer {
         let body = json!({ "code": code });
         self.party(person, "POST", "/join", body).await
     }
 
-    async fn appear(&self, person: &Person, visible: bool) {
+    pub async fn appear(&self, person: &Person, visible: bool) {
         let body = Some(json!({ "visible": visible }));
         let answer = self
             .api("PUT", "/v1/live/visible", &person.token, body)

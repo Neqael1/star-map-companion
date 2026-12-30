@@ -19,6 +19,9 @@ pub struct Config {
     pub name: String,
     /// Whether members can also use a browser instead of the app.
     pub portal: bool,
+    /// Whether players can also have an account with only a username and a
+    /// password.
+    pub private: bool,
     pub listen: SocketAddr,
     pub data: PathBuf,
     pub proxies: Proxies,
@@ -55,15 +58,11 @@ impl Config {
             None => discord,
         };
         let name = settings("SERVER_NAME").map(|name| text::clean(&name, 60));
-        let portal = match settings("WEB_PORTAL").as_deref() {
-            None | Some("on") => true,
-            Some("off") => false,
-            Some(_) => return Err("WEB_PORTAL must be \"on\" or \"off\", in quotes.".into()),
-        };
         Ok(Self {
             origin: origin(&public_url),
             public_url,
-            portal,
+            portal: is_on(settings, "WEB_PORTAL")?,
+            private: private(settings)?,
             name: name
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "Star Map community".into()),
@@ -78,6 +77,18 @@ impl Config {
             discord,
         })
     }
+}
+
+fn is_on(settings: Settings, name: &str) -> Result<bool, String> {
+    match settings(name).as_deref() {
+        None | Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(_) => Err(format!("{name} must be \"on\" or \"off\", in quotes.")),
+    }
+}
+
+pub fn private(settings: Settings) -> Result<bool, String> {
+    is_on(settings, "PASSWORD_SIGN_IN")
 }
 
 pub fn data(settings: Settings) -> PathBuf {
@@ -185,7 +196,7 @@ mod tests {
         assert_eq!(config.listen, "0.0.0.0:8080".parse().unwrap());
         assert_eq!(config.data, PathBuf::from("/data"));
         assert_eq!(config.name, "Star Map community");
-        assert!(config.portal);
+        assert!(config.portal && config.private);
     }
 
     #[test]
@@ -200,6 +211,7 @@ mod tests {
             ("TRUSTED_PROXIES", "nginx"),
             ("CLIENT_IP_HEADER", "a b"),
             ("WEB_PORTAL", "false"),
+            ("PASSWORD_SIGN_IN", "yes"),
         ] {
             let problem = read(&[(name, value)]).err().unwrap();
             assert!(problem.contains(name), "{problem}");
@@ -210,10 +222,14 @@ mod tests {
     }
 
     #[test]
-    fn the_portal_can_be_turned_off() {
-        let portal = |value| read(&[("WEB_PORTAL", value)]).unwrap_or_else(|e| panic!("{e}"));
-        assert!(!portal("off").portal);
-        assert!(portal("on").portal);
+    fn the_portal_and_private_accounts_can_be_turned_off() {
+        let read = |name, value| read(&[(name, value)]).unwrap_or_else(|e| panic!("{e}"));
+        for (value, on) in [("on", true), ("off", false)] {
+            let config = read("WEB_PORTAL", value);
+            assert_eq!((config.portal, config.private), (on, true));
+            let config = read("PASSWORD_SIGN_IN", value);
+            assert_eq!((config.portal, config.private), (true, on));
+        }
     }
 
     #[test]

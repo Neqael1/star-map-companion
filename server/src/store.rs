@@ -9,6 +9,7 @@
 
 mod activity;
 mod presence;
+mod private;
 mod ranks;
 
 use std::{
@@ -33,10 +34,11 @@ use self::{
 };
 pub use self::{
     activity::Page,
+    private::{KNOWN_DAYS, Login, Reset},
     ranks::{Permission, Permissions, ShownRank},
 };
 use crate::{
-    discord::Player,
+    discord::{self, Player},
     live::Live,
     problem::Problem,
     secrets::{self, Hash},
@@ -47,6 +49,7 @@ use crate::{
 const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("schema-2.sql"),
+    include_str!("schema-3.sql"),
     include_str!("schema-4.sql"),
 ];
 
@@ -55,7 +58,8 @@ const REMOVED: &str = "removed-accounts.txt";
 const BACKUPS: &str = "backups";
 const BACKUPS_KEPT: usize = 14;
 
-pub const DAY: u64 = 24 * 60 * 60 * 1000;
+const HOUR: u64 = 60 * 60 * 1000;
+pub const DAY: u64 = 24 * HOUR;
 const SESSION_DAYS: u64 = 90;
 /// More devices than anyone has. The ones used longest ago are signed out.
 const SESSIONS_EACH: u32 = 20;
@@ -89,6 +93,32 @@ pub struct Account {
     /// Only those further down can be acted on.
     #[serde(skip)]
     level: u32,
+    /// Whether it has a password instead of Discord.
+    #[serde(skip)]
+    pub private: bool,
+}
+
+/// Somebody who proved who they are and wants in.
+#[derive(Clone)]
+pub enum Entrant {
+    Discord(Player),
+    /// With the hash that their password was right for. If the account has
+    /// another one by now, this is worth nothing any more.
+    Private {
+        account: String,
+        hash: String,
+    },
+    /// Somebody who wants a private account made.
+    New {
+        username: String,
+        hash: String,
+    },
+}
+
+impl From<&Player> for Entrant {
+    fn from(player: &Player) -> Self {
+        Self::Discord(player.clone())
+    }
 }
 
 /// An account as another one sees it.
@@ -102,6 +132,14 @@ pub struct Member {
     #[serde(skip_serializing_if = "Option::is_none")]
     last_seen_at: Option<u64>,
     can: Vec<Act>,
+}
+
+impl Member {
+    /// For a server that doesn't let anybody sign in with a password.
+    pub fn without_password(mut self) -> Self {
+        self.can.retain(|act| *act != Act::ResetPassword);
+        self
+    }
 }
 
 #[derive(Serialize)]
@@ -155,7 +193,7 @@ impl Store {
             let before = database.connection.total_changes();
             let result = work(&mut database);
             if database.connection.total_changes() != before {
-                live.follow_changes(&database);
+                live.follow_changes(&mut database);
             }
             result
         })
@@ -167,6 +205,9 @@ impl Store {
 pub struct Database {
     connection: Connection,
     folder: PathBuf,
+    /// Who has just got a new password, until the live connection has heard.
+    /// Their sessions have ended, but they are expected back.
+    new_password: Option<String>,
 }
 
 impl Database {
@@ -188,6 +229,7 @@ impl Database {
         let mut database = Self {
             connection: connect(&path).map_err(|error| unusable(&error))?,
             folder: folder.to_owned(),
+            new_password: None,
         };
         database.migrate(now, migrations)?;
         database
@@ -290,12 +332,12 @@ impl Database {
     /// allows it. Returns the session's token.
     pub fn sign_in(
         &mut self,
-        player: &Player,
+        who: impl Into<Entrant>,
         invite: Option<&str>,
         device: &str,
         now: u64,
     ) -> Result<(String, Account), Problem> {
-        let (token, account, _) = self.enter(player, invite, device, None, now)?;
+        let (token, account, _) = self.enter(who.into(), invite, device, None, now)?;
         Ok((token, account))
     }
 
@@ -303,56 +345,63 @@ impl Database {
     /// for its cookie, and whether this made a new account.
     pub fn sign_in_on_web(
         &mut self,
-        player: &Player,
+        who: impl Into<Entrant>,
         invite: Option<&str>,
         replaces: Option<Hash>,
         now: u64,
     ) -> Result<(String, bool), Problem> {
         let web = Some(replaces);
-        let (secret, _, joined) = self.enter(player, invite, "Web browser", web, now)?;
+        let (secret, _, joined) = self.enter(who.into(), invite, "Web browser", web, now)?;
         Ok((secret, joined))
     }
 
     /// `web` is there for a browser, with the session this one replaces.
     fn enter(
         &mut self,
-        player: &Player,
+        who: Entrant,
         invite: Option<&str>,
         device: &str,
         web: Option<Option<Hash>>,
         now: u64,
     ) -> Result<(String, Account, bool), Problem> {
         let change = begin(&mut self.connection)?;
-        let usable = invite
-            .and_then(read_invite_code)
-            .map(|code| {
-                let query = "SELECT id, role, created_by FROM invites
-                             WHERE code = ?1 AND expires_at > ?2";
-                change
-                    .query_row(query, params![code, now], |row| {
-                        let maker: Option<String> = row.get(2)?;
-                        Ok((row.get::<_, String>(0)?, role(row, 1)?, maker))
-                    })
-                    .optional()
-            })
-            .transpose()?
-            .flatten();
+        let usable = find_invite(&change, invite, now)?;
+        // The ID is only used if this makes a new account.
+        let new_id = secrets::public_id();
+        // What a player is recognised by.
+        let key = match &who {
+            // What Discord sends was checked. This makes sure once more that
+            // nobody gets into a private account from there.
+            Entrant::Discord(player) if !discord::is_id(&player.id) => {
+                return Err(Problem::Unavailable);
+            }
+            Entrant::Discord(player) => player.id.clone(),
+            Entrant::Private { account, .. } => private::key(account),
+            Entrant::New { .. } => private::key(&new_id),
+        };
         let for_owner = matches!(usable, Some((_, Role::Owner, _)));
 
         let blocked: bool = change.query_row(
             "SELECT EXISTS (SELECT 1 FROM blocked WHERE discord_id = ?1)",
-            [&player.id],
+            [&key],
             |row| row.get(0),
         )?;
-        if blocked && !for_owner {
+        // The password of a removed player is gone, so there is no way back
+        // into that account.
+        if blocked && (!for_owner || matches!(who, Entrant::Private { .. })) {
             return Err(Problem::Blocked);
+        }
+        if let Entrant::Private { account, hash } = &who
+            && !private::is_current(&change, account, hash)?
+        {
+            return Err(Problem::CodeInvalid);
         }
         // An owner's invite comes from whoever runs the server, so it outranks
         // what an owner's account decided.
         let unblocked: Option<String> = change
             .query_row(
                 "DELETE FROM blocked WHERE discord_id = ?1 RETURNING id",
-                [&player.id],
+                [&key],
                 |row| row.get(0),
             )
             .optional()?;
@@ -365,11 +414,17 @@ impl Database {
         let known = change
             .query_row(
                 "SELECT id, role FROM accounts WHERE discord_id = ?1",
-                [&player.id],
+                [&key],
                 |row| Ok((row.get::<_, String>(0)?, role(row, 1)?)),
             )
             .optional()?;
         let joined = known.is_none();
+        // At Discord it can change. A username stays.
+        let name = match &who {
+            Entrant::Discord(player) => Some(&player.name),
+            Entrant::New { username, .. } => Some(username),
+            Entrant::Private { .. } => None,
+        };
         let id = match known {
             Some((id, old_role)) => {
                 let role = match usable {
@@ -382,11 +437,13 @@ impl Database {
                     _ => old_role,
                 };
                 if role != old_role {
+                    private::end_resets(&change, &id)?;
                     activity::record(&change, now, Event::OwnerMade, None, Some(&id))?;
                 }
                 change.execute(
-                    "UPDATE accounts SET name = ?2, role = ?3, last_seen_at = ?4 WHERE id = ?1",
-                    params![id, player.name, role_name(role), day(now)],
+                    "UPDATE accounts SET name = coalesce(?2, name), role = ?3, last_seen_at = ?4
+                     WHERE id = ?1",
+                    params![id, name, role_name(role), day(now)],
                 )?;
                 id
             }
@@ -397,21 +454,16 @@ impl Database {
                     (_, Some(usable)) => usable,
                 };
                 use_up(&change, &invite)?;
-                let id = secrets::public_id();
+                let id = new_id;
                 change.execute(
                     "INSERT INTO accounts
                          (id, discord_id, name, role, joined_at, last_seen_at, rank)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        id,
-                        player.id,
-                        player.name,
-                        role_name(role),
-                        now,
-                        day(now),
-                        DEFAULT_RANK
-                    ],
+                    params![id, key, name, role_name(role), now, day(now), DEFAULT_RANK],
                 )?;
+                if let Entrant::New { username, hash } = &who {
+                    private::add(&change, &id, username, hash)?;
+                }
                 activity::record(&change, now, Event::Joined, maker.as_deref(), Some(&id))?;
                 if role == Role::Owner {
                     activity::record(&change, now, Event::OwnerMade, None, Some(&id))?;
@@ -534,7 +586,8 @@ impl Database {
         Ok(change.commit()?)
     }
 
-    /// Delete somebody's account and keep that Discord user from coming back.
+    /// Delete somebody's account and keep that Discord user from coming back, or
+    /// anybody from taking that username.
     pub fn remove_account(&mut self, by: &str, id: &str, now: u64) -> Result<(), Problem> {
         let change = begin(&mut self.connection)?;
         let (by, removed) = check(&change, by, Act::Remove, id)?;
@@ -692,6 +745,7 @@ impl Database {
         )?;
         self.connection
             .execute("DELETE FROM invites WHERE expires_at <= ?1", [now])?;
+        private::tidy(&self.connection, now)?;
         activity::tidy(&self.connection, now)?;
         // What was deleted can still be read in SQLite's log until it is emptied.
         let empty_log = "PRAGMA wal_checkpoint(TRUNCATE)";
@@ -856,6 +910,25 @@ fn insert_invite(
     Ok(invite)
 }
 
+/// The ID and role of an invite that works, and who made it.
+type Usable = (String, Role, Option<String>);
+
+fn find_invite(
+    change: &Transaction,
+    invite: Option<&str>,
+    now: u64,
+) -> rusqlite::Result<Option<Usable>> {
+    let Some(code) = invite.and_then(read_invite_code) else {
+        return Ok(None);
+    };
+    let query = "SELECT id, role, created_by FROM invites WHERE code = ?1 AND expires_at > ?2";
+    change
+        .query_row(query, params![code, now], |row| {
+            Ok((row.get(0)?, role(row, 1)?, row.get(2)?))
+        })
+        .optional()
+}
+
 fn use_up(change: &Transaction, invite: &str) -> rusqlite::Result<()> {
     let last = change.execute(
         "DELETE FROM invites WHERE id = ?1 AND uses_left = 1",
@@ -941,12 +1014,14 @@ impl Lock {
 type Failure = Box<dyn std::error::Error>;
 
 /// Take out of a copy what would let somebody in who gets hold of it. Restoring
-/// it leaves these out anyway.
+/// it leaves these out anyway. Hashes of passwords stay, or nobody with a
+/// private account could sign in after a restore.
 fn forget_secrets(copy: &Path) -> Result<(), Failure> {
     let connection = Connection::open(copy)?;
     connection.pragma_update(None, "secure_delete", true)?;
     connection.pragma_update(None, "journal_mode", "memory")?;
     connection.execute_batch("DELETE FROM sessions; DELETE FROM invites;")?;
+    private::forget_secrets(&connection)?;
     connection.close().map_err(|(_, error)| error.into())
 }
 
@@ -1015,15 +1090,21 @@ pub fn backup_names(folder: &Path) -> io::Result<Vec<String>> {
 }
 
 /// Make this day's backup unless there is one. Called every hour, so that a
-/// server that is off at night has backups too.
+/// server that is off at night has backups too. One from before an update or a
+/// restore doesn't count: it has nothing of what came after.
 pub fn back_up_daily(folder: &Path, now: u64) -> Result<(), Failure> {
     let today: String = Connection::open_in_memory()?.query_row(
-        "SELECT strftime('community-%Y-%m-%d', ?1 / 1000, 'unixepoch')",
+        "SELECT strftime('community-%Y-%m-%d-', ?1 / 1000, 'unixepoch')",
         [now],
         |row| row.get(0),
     )?;
     let made = backup_names(folder)?;
-    if !made.iter().any(|name| name.starts_with(&today)) {
+    let is_daily = |name: &String| {
+        let time = name.strip_prefix(&today);
+        let time = time.and_then(|time| time.strip_suffix(".db"));
+        time.is_some_and(|time| time.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    if !made.iter().any(is_daily) {
         back_up(folder, now, "")?;
     }
     Ok(())
@@ -1112,7 +1193,10 @@ fn prepare_restored(backup: &Path, restored: &Path, blocks: &[Block]) -> Result<
     }
     connection.pragma_update(None, "secure_delete", true)?;
     connection.pragma_update(None, "journal_mode", "memory")?;
+    // The password of whoever is deleted here has to go too.
+    connection.pragma_update(None, "foreign_keys", true)?;
     connection.execute_batch("DELETE FROM sessions; DELETE FROM invites;")?;
+    private::forget_secrets(&connection)?;
     for block in blocks {
         connection.execute(
             "INSERT OR REPLACE INTO blocked (discord_id, id, name, blocked_at)

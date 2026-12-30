@@ -996,6 +996,8 @@ function missionNote(mission) {
       [mission.log.unresolvedPickups ?? mission.log.unresolved, "pickup", "pickups"],
       [mission.log.unresolvedDeliveries, "delivery", "deliveries"],
     ].filter(([count]) => count).map(([count, one, many]) => count + " " + (count === 1 ? one : many));
+    const unplaced = (mission.log.unresolvedPickups ?? 0) + (mission.log.unresolvedDeliveries ?? 0);
+    if (mission.log.choices?.length === unplaced) return "The game log leaves " + missing.join(" and ") + " open. Look in the contract and choose the station.";
     return (missing.length ? "The planner couldn't place " + missing.join(" and ") + ". " : "") +
       "Review the stops to put this mission on the route.";
   }
@@ -1005,6 +1007,27 @@ function missionNote(mission) {
     return "Pickup location missing. Edit the stops if you still need to collect the cargo.";
   }
   return "";
+}
+
+/** Buttons for the few places a stop can be at. */
+function placeChoice(mission, choice) {
+  const group = element("div", "", "place-choice");
+  const label = element("span", choice.role === "pickup" ? "Pick up at" : "Deliver to", "leg-kind");
+  label.id = "choice-" + mission.id + "-" + choice.key;
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-labelledby", label.id);
+  group.append(label, ...choice.options.map((id) => {
+    const place = button(name(id), () => {
+      missionSync.chooseStop(mission, choice, id);
+      if (canRoute(mission)) mission.included = true;
+      renderMissions();
+      replan();
+      toast(name(id) + " added");
+    });
+    place.dataset.control = choice.key + "/" + id;
+    return place;
+  }));
+  return group;
 }
 
 function removeMission(mission) {
@@ -1083,6 +1106,7 @@ function renderMissions() {
     if (mission.reward) detail.append(element("p", formatAmount(mission.reward) + " aUEC" + (mission.part ? " for the whole contract" : ""), "note"));
     const note = missionNote(mission);
     if (note) detail.append(element("p", note, mission.log?.ended ? "note" : "warning"));
+    for (const choice of mission.log?.needsReview ? mission.log.choices ?? [] : []) detail.append(placeChoice(mission, choice));
     const legs = element("ul", "", "legs");
     for (const role of CARGO_ROLES) {
       for (const stop of mission[cargoKey(role)]) {

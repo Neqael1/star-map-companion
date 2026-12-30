@@ -8,8 +8,8 @@ use std::{
 };
 
 use crate::{
-    discord::Player,
     secrets::{self, Hash},
+    store::Entrant,
 };
 
 /// How long a player has from opening the browser to coming back, and again
@@ -64,9 +64,10 @@ impl Pending<Attempt> {
     }
 }
 
-/// A player Discord has identified. Found by the one-time code for the app.
+/// Somebody who proved who they are to Discord or with a password, or who chose
+/// a name for a new account. Found by the one-time code for the app.
 pub struct Ticket {
-    pub player: Player,
+    pub who: Entrant,
     pub challenge: String,
 }
 

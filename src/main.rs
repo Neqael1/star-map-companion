@@ -16,7 +16,10 @@ mod tray;
 mod update;
 mod vault;
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, OnceLock},
+};
 
 use axum::{
     Extension, Json, Router,
@@ -39,6 +42,8 @@ struct Location {
     name: String,
     system: String,
     kind: String,
+    #[serde(default)]
+    aliases: Vec<String>,
     body: Option<String>,
     gate_to: Option<String>,
     x: u16,
@@ -483,6 +488,8 @@ struct LoggedHaul {
     id: String,
     definition: String,
     title: String,
+    /// Where all of its stops are, if that is known.
+    system: Option<String>,
     objective: Option<String>,
     pickups: Vec<LoggedStop>,
     deliveries: Vec<LoggedStop>,
@@ -491,6 +498,8 @@ struct LoggedHaul {
 #[derive(Serialize)]
 struct LoggedStop {
     location: Option<String>,
+    /// The places to choose from if there are several.
+    options: Vec<String>,
     completed: bool,
     objective: Option<String>,
 }
@@ -501,44 +510,99 @@ struct FreightMarkerReference {
     position: [f64; 3],
     // Use a zone-relative signature confirmed for only one contract's delivery.
     delivery_for: Option<String>,
+    // Cargo that is known to be picked up here and not at another place that fits.
+    #[serde(default)]
+    pickup_of: Vec<String>,
 }
 
-fn identify_freight_marker<'a>(
+/// The one system a contract's template names, such as `RedWind_Pyro_…`: all of its
+/// stops are there.
+fn contract_system<'a>(catalog: &'a Catalog, template: &str) -> Option<&'a str> {
+    let named = |system: &str| {
+        template.split('_').any(|word| {
+            word.trim_end_matches(|digit: char| digit.is_ascii_digit())
+                .eq_ignore_ascii_case(system)
+        })
+    };
+    let systems: BTreeSet<&str> = catalog
+        .locations
+        .iter()
+        .map(|location| location.system.as_str())
+        .filter(|system| named(system))
+        .collect();
+    let mut systems = systems.into_iter();
+    systems.next().filter(|_| systems.next().is_none())
+}
+
+/// The gateway station at a jump point, by the game's name for that: the system
+/// it is in and the one it leads to, such as `OOC_JumpPoint_stanton_pyro`.
+fn gateway_at<'a>(catalog: &'a Catalog, zone: &str) -> Option<&'a str> {
+    let zone = zone.to_ascii_lowercase();
+    let (_, ends) = zone.split_once("jumppoint_")?;
+    let (system, to) = ends.split_once('_')?;
+    let gateway = format!("{to} gateway");
+    let found = catalog.locations.iter().find(|location| {
+        location.system.eq_ignore_ascii_case(system)
+            && location
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(&gateway))
+    });
+    found.map(|location| location.id.as_str())
+}
+
+/// Every place a marker can be at, as far as the log tells. There can be more than
+/// one, because stations built alike have their freight elevators in the same spot.
+fn places_for_marker<'a>(
     catalog: &'a Catalog,
-    position: [f64; 3],
-    system: Option<&str>,
+    marker: &game_log::Marker,
+    template: &str,
     definition: &str,
     pickup: bool,
-) -> Option<&'a str> {
-    // Both Pyro gateway stations use the same placement relative to their own
-    // jump point. This Carbon offer's published pickup pool only includes Stanton Gateway.
-    const CARBON_TO_RUIN: &str = "bdb0c983-e5a9-42e1-a172-ab216d66a6b7";
-    let mut candidates = catalog.freight_markers.iter().filter(|reference| {
-        !(pickup
-            && definition.eq_ignore_ascii_case(CARBON_TO_RUIN)
-            && reference.location == "pyro-nyx-gateway")
-            && reference
+) -> Vec<&'a str> {
+    // The only freight elevators at a jump point are those of its gateway.
+    let zone = marker.zone.as_deref();
+    if let Some(gateway) = zone.and_then(|zone| gateway_at(catalog, zone)) {
+        return vec![gateway];
+    }
+    let system = contract_system(catalog, template);
+    let fitting: Vec<_> = catalog
+        .freight_markers
+        .iter()
+        .filter(|reference| {
+            reference
                 .delivery_for
                 .as_deref()
                 .is_none_or(|contract| !pickup && definition.eq_ignore_ascii_case(contract))
-            && reference
-                .position
-                .iter()
-                .zip(position)
-                .map(|(expected, observed)| (expected - observed).powi(2))
-                .sum::<f64>()
-                <= 4.0
-            && system.is_none_or(|expected| {
-                catalog
-                    .node(&reference.location)
-                    .is_ok_and(|node| catalog.locations[node].system == expected)
+                && reference
+                    .position
+                    .iter()
+                    .zip(marker.position)
+                    .map(|(expected, observed)| (expected - observed).powi(2))
+                    .sum::<f64>()
+                    <= 4.0
+                && system.is_none_or(|expected| {
+                    catalog
+                        .node(&reference.location)
+                        .is_ok_and(|node| catalog.locations[node].system == expected)
+                })
+        })
+        .collect();
+    let mut usual = fitting.iter().filter(|reference| {
+        pickup
+            && reference.pickup_of.iter().any(|cargo| {
+                template
+                    .split('_')
+                    .any(|word| word.eq_ignore_ascii_case(cargo))
             })
     });
-    let first = candidates.next()?;
-    candidates
-        .next()
-        .is_none()
-        .then_some(first.location.as_str())
+    if let (Some(place), None) = (usual.next(), usual.next()) {
+        return vec![&place.location];
+    }
+    fitting
+        .iter()
+        .map(|reference| reference.location.as_str())
+        .collect()
 }
 
 fn declared_stop_counts(template: &str) -> Option<(usize, usize)> {
@@ -557,21 +621,19 @@ fn declared_stop_counts(template: &str) -> Option<(usize, usize)> {
 
 fn map_logged_mission(catalog: &Catalog, mission: game_log::LoggedMission) -> LoggedHaul {
     let template = mission.template.to_ascii_lowercase();
-    let system = template.starts_with("redwind_pyro_").then_some("Pyro");
     let markers = |items: Vec<game_log::Marker>, pickup| {
         items
             .into_iter()
             .map(|marker| {
-                let location = identify_freight_marker(
-                    catalog,
-                    marker.position,
-                    system,
-                    &mission.definition,
-                    pickup,
-                )
-                .map(str::to_owned);
+                let places =
+                    places_for_marker(catalog, &marker, &template, &mission.definition, pickup);
+                let (location, options) = match places[..] {
+                    [only] => (Some(only.to_owned()), Vec::new()),
+                    _ => (None, places.into_iter().map(str::to_owned).collect()),
+                };
                 LoggedStop {
                     location,
+                    options,
                     completed: marker.completed,
                     objective: marker.objective,
                 }
@@ -588,6 +650,7 @@ fn map_logged_mission(catalog: &Catalog, mission: game_log::LoggedMission) -> Lo
             while stops.len() < expected {
                 stops.push(LoggedStop {
                     location: None,
+                    options: Vec::new(),
                     completed: false,
                     objective: None,
                 });
@@ -598,6 +661,7 @@ fn map_logged_mission(catalog: &Catalog, mission: game_log::LoggedMission) -> Lo
         id: mission.id,
         definition: mission.definition,
         title: mission.title,
+        system: contract_system(catalog, &template).map(str::to_owned),
         objective: mission.objective,
         pickups,
         deliveries,
@@ -1483,8 +1547,8 @@ mod tests {
         let catalog = Catalog::load().unwrap();
         let location = identify_freight_marker(
             &catalog,
-            [383115.366423, -245829.717381, -272467.223889],
-            Some("Pyro"),
+            &marker([383115.366423, -245829.717381, -272467.223889], None),
+            "redwind_pyro_",
             "ef4a40cc-dc5e-409b-aa7f-a1670f6f7608",
             false,
         )
@@ -1497,34 +1561,160 @@ mod tests {
         assert_eq!(plan["total_jumps"], 0);
     }
 
+    /// The place, if there is only one that fits.
+    fn identify_freight_marker<'a>(
+        catalog: &'a Catalog,
+        marker: &game_log::Marker,
+        template: &str,
+        definition: &str,
+        pickup: bool,
+    ) -> Option<&'a str> {
+        match places_for_marker(catalog, marker, template, definition, pickup)[..] {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    fn marker(position: [f64; 3], zone: Option<&str>) -> game_log::Marker {
+        game_log::Marker {
+            position,
+            zone: zone.map(str::to_owned),
+            completed: false,
+            objective: None,
+        }
+    }
+
     #[test]
     fn freight_marker_matching_uses_three_coordinates_and_requires_disambiguation() {
         let catalog = Catalog::load().unwrap();
         let sunset_mesa = [373539.798854, -262716.041903, -269591.417313];
         assert_eq!(
-            identify_freight_marker(&catalog, sunset_mesa, None, "", false),
+            identify_freight_marker(&catalog, &marker(sunset_mesa, None), "", "", false),
             Some("sunset-mesa")
         );
         assert!(
-            identify_freight_marker(&catalog, [0.0, 0.0, sunset_mesa[2]], None, "", false)
-                .is_none()
-        );
-        let gateway = [-19162.107349, -37842.049299, 6727.802807];
-        assert!(identify_freight_marker(&catalog, gateway, None, "", true).is_none());
-        assert_eq!(
             identify_freight_marker(
                 &catalog,
-                gateway,
-                Some("Pyro"),
-                "bdb0c983-e5a9-42e1-a172-ab216d66a6b7",
-                true
-            ),
-            Some("pyro-stanton-gateway")
+                &marker([0.0, 0.0, sunset_mesa[2]], None),
+                "",
+                "",
+                false
+            )
+            .is_none()
         );
+        let gateway = [-19162.107349, -37842.049299, 6727.802807];
+        assert!(identify_freight_marker(&catalog, &marker(gateway, None), "", "", true).is_none());
         assert_eq!(
             declared_stop_counts("redwind_pyro_cargohauling_singletomulti4"),
             Some((1, 4))
         );
+    }
+
+    #[test]
+    fn stations_in_the_same_spot_are_told_apart_or_offered() {
+        let catalog = Catalog::load().unwrap();
+        let gateway = [-19162.107349, -37842.049299, 6727.802807];
+        let find = |template: &str, zone, pickup| {
+            places_for_marker(&catalog, &marker(gateway, zone), template, "", pickup)
+        };
+        let both = ["pyro-stanton-gateway", "pyro-nyx-gateway"];
+        let waste = "redwind_pyro_bulkgrade_solar_hh_stationtoruin_waste_cargohauling_atob";
+        let carbon = "anyone_pyro_stationtostation_carbon_cargohauling_multi2tosingle";
+        for pickup in [true, false] {
+            assert_eq!(find(waste, None, pickup), both);
+            assert_eq!(
+                find(waste, Some("jumppoint_pyro_stanton"), pickup),
+                both[..1]
+            );
+            assert_eq!(find(waste, Some("jumppoint_pyro_nyx"), pickup), both[1..]);
+        }
+        // Where cargo is known to come from only decides about pickups, and what
+        // the log says counts for more.
+        assert_eq!(find(carbon, None, true), both[..1]);
+        assert_eq!(find(carbon, None, false), both);
+        assert_eq!(find(carbon, Some("jumppoint_pyro_nyx"), true), both[1..]);
+    }
+
+    #[test]
+    fn a_contract_that_names_one_system_stays_in_it() {
+        let catalog = Catalog::load().unwrap();
+        for (template, system) in [
+            (
+                "redwind_pyro_bulkgrade_solar_waste_cargohauling_atob",
+                Some("Pyro"),
+            ),
+            ("haulcargo_atob_stanton2_bulk", Some("Stanton")),
+            ("haulcargo_nyx_small", Some("Nyx")),
+            ("haulcargo_pyro_to_nyx_small", None),
+            ("haulcargo_atob_interstellar_bulk", None),
+            ("haulcargo_pyrotechnics", None),
+            ("", None),
+        ] {
+            assert_eq!(contract_system(&catalog, template), system, "{template}");
+        }
+    }
+
+    #[test]
+    fn every_gateway_is_known_by_the_name_of_its_jump_point() {
+        let catalog = Catalog::load().unwrap();
+        // The place says nothing here: it isn't known for most of them.
+        let find = |zone| {
+            let marker = marker([1.0, 2.0, 3.0], Some(zone));
+            identify_freight_marker(&catalog, &marker, "haulcargo_atob", "", false)
+        };
+        let mut found = Vec::new();
+        for (zone, gateway) in [
+            ("OOC_JumpPoint_stanton_pyro", "stanton-pyro-gateway"),
+            ("OOC_JumpPoint_stanton_terra", "terra-gateway"),
+            ("OOC_JumpPoint_stanton_magnus", "stanton-nyx-gateway"),
+            ("jumppoint_pyro_stanton", "pyro-stanton-gateway"),
+            ("jumppoint_pyro_nyx", "pyro-nyx-gateway"),
+            ("jumppoint_nyx_pyro", "nyx-pyro-gateway"),
+            ("jumppoint_nyx_castra", "nyx-stanton-gateway"),
+        ] {
+            assert_eq!(find(zone), Some(gateway));
+            found.push(gateway);
+        }
+        assert_eq!(find("jumppoint_stanton_nyx"), Some("stanton-nyx-gateway"));
+        assert_eq!(find("jumppoint_nyx_stanton"), Some("nyx-stanton-gateway"));
+        for other in ["JumpPoint_Permanent", "jumppoint_pyro_terra", "pyro6", ""] {
+            assert_eq!(find(other), None);
+        }
+        let all = catalog.locations.iter().map(|location| &*location.id);
+        let mut all: Vec<_> = all.filter(|id| id.ends_with("-gateway")).collect();
+        all.sort_unstable();
+        found.sort_unstable();
+        assert_eq!(found, all);
+    }
+
+    #[test]
+    fn a_carbon_contract_to_gaslight_finds_both_pickups() {
+        let catalog = Catalog::load().unwrap();
+        let mission = game_log::LoggedMission {
+            id: "03a29037".into(),
+            definition: "ebbd2b42-76e6-4b40-9605-2cc05cf58286".into(),
+            template: "RedWind_Pyro_BulkGrade_Solar_CFP_StationToStation_Carbon_CargoHauling_Multi2ToSingle".into(),
+            title: "Senior | Stellar Large Haul | to Gaslight".into(),
+            pickups: vec![
+                marker([-9820981.550034, 7015084.128475, 18513515.236622], None),
+                marker([-19162.107349, -37842.049299, 6727.802807], None),
+            ],
+            deliveries: vec![marker(
+                [-19125581.196750, 10432690.747529, 17665446.105198],
+                None,
+            )],
+            objective: None,
+        };
+        let haul = map_logged_mission(&catalog, mission);
+        let places = |stops: &[LoggedStop]| -> Vec<Option<String>> {
+            stops.iter().map(|stop| stop.location.clone()).collect()
+        };
+        let pickups = [
+            Some("rats-nest".into()),
+            Some("pyro-stanton-gateway".into()),
+        ];
+        assert_eq!(places(&haul.pickups), pickups);
+        assert_eq!(places(&haul.deliveries), [Some("gaslight".into())]);
     }
 
     #[test]
@@ -1553,13 +1743,20 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                identify_freight_marker(&catalog, position, None, "", false),
+                identify_freight_marker(&catalog, &marker(position, None), "", "", false),
                 Some(expected),
             );
         }
         let woodruff_position = [114791.995016, 219661.083537, 210466.567686];
         assert!(
-            identify_freight_marker(&catalog, woodruff_position, Some("Pyro"), "", false).is_none()
+            identify_freight_marker(
+                &catalog,
+                &marker(woodruff_position, None),
+                "redwind_pyro_",
+                "",
+                false
+            )
+            .is_none()
         );
     }
 
@@ -1569,11 +1766,16 @@ mod tests {
         let position = [333.000001, -91.5, -433.75];
         let organics_haul = "2701ce42-2812-4ee2-b170-250a73d3c82a";
         assert_eq!(
-            identify_freight_marker(&catalog, position, None, organics_haul, false),
+            identify_freight_marker(&catalog, &marker(position, None), "", organics_haul, false),
             Some("levski")
         );
-        assert!(identify_freight_marker(&catalog, position, None, "", false).is_none());
-        assert!(identify_freight_marker(&catalog, position, None, organics_haul, true).is_none());
+        assert!(
+            identify_freight_marker(&catalog, &marker(position, None), "", "", false).is_none()
+        );
+        assert!(
+            identify_freight_marker(&catalog, &marker(position, None), "", organics_haul, true)
+                .is_none()
+        );
     }
 
     #[test]

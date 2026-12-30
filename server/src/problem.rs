@@ -14,6 +14,9 @@ pub enum Problem {
     InviteInvalid,
     Blocked,
     CodeInvalid,
+    UsernameTaken,
+    WrongPassword,
+    ResetInvalid,
     SignedOut,
     NotAllowed(&'static str),
     /// With the seconds to wait.
@@ -55,6 +58,24 @@ impl Problem {
                 StatusCode::BAD_REQUEST,
                 "code_invalid",
                 "This sign-in has expired. Start it again.",
+            ),
+            // The app shows this as it is, after it has given the sign-in up.
+            Self::UsernameTaken => (
+                StatusCode::CONFLICT,
+                "username_taken",
+                "Somebody in this community already has this username. Your invite wasn't used. \
+                 Start again and choose another username.",
+            ),
+            // The same whether or not there is such a username.
+            Self::WrongPassword => (
+                StatusCode::FORBIDDEN,
+                "wrong_password",
+                "This username and password don't belong together. Check both and try again.",
+            ),
+            Self::ResetInvalid => (
+                StatusCode::FORBIDDEN,
+                "reset_invalid",
+                "This link doesn't work any more. Ask an owner of the community for a new one.",
             ),
             Self::SignedOut => (
                 StatusCode::UNAUTHORIZED,

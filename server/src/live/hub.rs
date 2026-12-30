@@ -62,7 +62,8 @@ struct Stream {
 
 /// One session: an app that is signed in, or a browser.
 struct Device {
-    session: Hash,
+    /// Nothing once the session has ended for a new password.
+    session: Option<Hash>,
     web: bool,
     streams: Vec<Stream>,
     /// After its last stream closed.
@@ -96,10 +97,10 @@ impl Member {
     }
 
     fn device(&mut self, who: &Who) -> &mut Device {
-        let known = |device: &Device| device.session == who.session;
+        let known = |device: &Device| device.session == Some(who.session);
         let at = self.devices.iter().position(known).unwrap_or_else(|| {
             self.devices.push(Device {
-                session: who.session,
+                session: Some(who.session),
                 web: who.web,
                 streams: Vec::new(),
                 online_until: None,
@@ -236,7 +237,7 @@ impl Hub {
     /// connections that the app has given up.
     pub fn here(&mut self, session: &Hash, now: Instant) -> bool {
         let mut devices = self.members.values_mut().flat_map(|it| &mut it.devices);
-        let device = devices.find(|device| !device.web && device.session == *session);
+        let device = devices.find(|device| !device.web && device.session == Some(*session));
         let newest = device.and_then(|device| device.streams.last_mut());
         newest.map(|stream| stream.heard = Some(now)).is_some()
     }
@@ -294,20 +295,40 @@ impl Hub {
     /// The sessions of all devices known here.
     pub fn sessions(&self) -> Vec<Hash> {
         let devices = self.members.values().flat_map(|member| &member.devices);
-        devices.map(|device| device.session).collect()
+        devices.filter_map(|device| device.session).collect()
     }
 
     /// Forget the devices whose session has ended. Who signs out of the last
-    /// one they were online with is gone at once, also from their party.
-    pub fn end(&mut self, sessions: &[Hash], now: Instant) {
+    /// one they were online with is gone at once, also from their party. With
+    /// `new_password` it is only as if the connection had broken: the player has
+    /// to sign in again, and finds their place in the party kept for a while.
+    pub fn end(&mut self, sessions: &[Hash], new_password: Option<&str>, now: Instant) {
+        let has_ended = |device: &Device| device.session.is_some_and(|it| sessions.contains(&it));
         let mut gone = Vec::new();
         for (id, member) in &mut self.members {
+            if !member.devices.iter().any(has_ended) {
+                continue;
+            }
+            if new_password == Some(&**id) {
+                member
+                    .devices
+                    .retain(|device| !(device.web && has_ended(device)));
+                for device in member.devices.iter_mut().filter(|device| has_ended(device)) {
+                    device.session = None;
+                    if !device.streams.is_empty() {
+                        device.streams.clear();
+                        device.online_until = Some(now + GRACE);
+                    }
+                }
+                continue;
+            }
             let was_online = member.is_online(now);
-            member
-                .devices
-                .retain(|device| !sessions.contains(&device.session));
-            let no_app = member.devices.iter().all(|device| device.web);
+            member.devices.retain(|device| !has_ended(device));
+            let is_app = |device: &Device| !device.web && device.session.is_some();
+            let no_app = !member.devices.iter().any(is_app);
             if no_app || was_online && !member.is_online(now) {
+                // Also what is left from before a new password.
+                member.devices.retain(|device| device.session.is_some());
                 gone.push(id.clone());
             }
         }

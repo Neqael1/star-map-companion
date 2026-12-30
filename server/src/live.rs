@@ -126,7 +126,8 @@ impl Live {
 
     /// Something in the database has changed. The caller still holds it, so no
     /// stream can open meanwhile with a session that is just ending.
-    pub fn follow_changes(&self, database: &Database) {
+    pub fn follow_changes(&self, database: &mut Database) {
+        let new_password = database.take_new_password();
         let (sessions, has_parties) = {
             let hub = self.hub();
             (hub.sessions(), hub.has_parties())
@@ -145,7 +146,7 @@ impl Live {
             return;
         }
         self.change(|hub, now| {
-            hub.end(&ended, now);
+            hub.end(&ended, new_password.as_deref(), now);
             hub.rename(&names);
         });
     }
@@ -301,7 +302,7 @@ async fn write(app: &App, caller: Caller, live: &Live, who: &Who, lines: &mpsc::
             }
             () = sleep_until(check) => {
                 if app.may_ask(caller, |_| Ok(())).await == Err(Problem::SignedOut) {
-                    live.change(|hub, now| hub.end(&[session], now));
+                    live.change(|hub, now| hub.end(&[session], None, now));
                     return;
                 }
                 check = Instant::now() + RECHECK;

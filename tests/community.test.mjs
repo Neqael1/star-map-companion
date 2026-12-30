@@ -76,7 +76,7 @@ test("invites and members are summed up in words", () => {
 
 test("a removed player is listed with the day, and the owner is told what letting them back takes", () => {
   assert.equal(removedSummary({ blocked_at: Date.UTC(2026, 11, 27) }), "Removed " + new Date(2026, 11, 27).toLocaleDateString(undefined, { dateStyle: "medium" }));
-  assert.match(source, /can't rejoin unless you let them back in/);
+  assert.match(source, /can't rejoin with it unless you let them back in/);
   assert.match(source, /needs a new invite/);
   const page = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
   assert.match(page, /id="community-removed-section"[^>]* hidden>/);
@@ -148,8 +148,20 @@ test("the activity log reads as sentences, also about players who have left", ()
   assert.equal(say("owner_made", null, "Bo"), "Bo became an owner.");
   assert.equal(say("owner_made", "Andy", "Bo"), "Andy made Bo an owner.");
   assert.equal(say("owner_stepped_down", "Andy", null), "Andy stepped down as owner.");
+  assert.equal(say("password_reset_made", "Andy", "Bo"), "Andy made a link for Bo to set a new password.");
+  assert.equal(say("password_reset_made", null, "Bo"), "A link was made for Bo to set a new password.");
   for (const kind of ["invite_deleted", "rank_made", "rank_deleted", "ranks_ordered"]) assert.match(say(kind, "Andy", null, { name: "Chief" }), /^Andy .+\.$/, kind);
   assert.match(say("something_new", "Andy", "Bo"), /can't describe/);
+});
+
+test("a link for a new password is only offered where a page asks for it, and never kept", () => {
+  assert.match(panel, /resetPasswords = false/);
+  assert.match(panel, /if \(resetPasswords\) actions\.unshift\(\["reset_password"/);
+  // The app has no private accounts to look after yet, so it doesn't ask.
+  assert.doesNotMatch(read("community.js"), /resetPasswords/);
+  assert.match(panel, /send it only to them/);
+  // Another list, another player or a closed page: the link is gone.
+  assert.equal(panel.match(/= reset = null;/g).length, 3);
 });
 
 test("the log is grouped under the day", () => {

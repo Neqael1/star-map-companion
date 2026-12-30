@@ -62,7 +62,12 @@ impl Clock {
 
     fn end(&mut self, sessions: &[u8]) {
         let sessions: Vec<_> = sessions.iter().map(|session| [*session; 32]).collect();
-        self.change(|hub, now| hub.end(&sessions, now));
+        self.change(|hub, now| hub.end(&sessions, None, now));
+    }
+
+    fn new_password(&mut self, account: &str, sessions: &[u8]) {
+        let sessions: Vec<_> = sessions.iter().map(|session| [*session; 32]).collect();
+        self.change(|hub, now| hub.end(&sessions, Some(account), now));
     }
 
     /// Time passes, and every app says all the while that it is there.
@@ -505,4 +510,66 @@ fn a_connection_that_was_given_up_is_not_kept_by_the_next() {
     for session in [[9; 32], [77; 32]] {
         assert!(!clock.hub.here(&session, clock.now));
     }
+}
+
+#[test]
+fn a_new_password_closes_the_streams_but_keeps_the_place_in_the_party() {
+    let mut clock = Clock::new();
+    let (ada, bo, again) = (app(1), app(2), device(2, 12));
+    let _ada = clock.open(&ada);
+    let mut stream = clock.open(&bo);
+    let mut old_tab = clock.open(&browser(2, 3));
+    let mut own_tab = clock.open(&browser(2, 4));
+    let code = clock.make(&ada);
+    clock.join(&bo, &code).unwrap();
+
+    clock.new_password("a2", &[2, 3]);
+    assert!(is_over(&mut stream) && is_over(&mut old_tab));
+    assert!(!is_over(&mut own_tab));
+    assert_eq!(clock.crew(&ada), "1* 2");
+    // The old session is over for good, whatever else ends.
+    assert!(!clock.hub.sessions().contains(&bo.session));
+    assert!(!clock.hub.here(&bo.session, clock.now));
+    clock.end(&[77]);
+    clock.wait(GRACE - SECOND);
+    assert_eq!(clock.online(&ada), "12");
+    clock.wait(SECOND);
+    assert_eq!(clock.online(&ada), "1");
+    assert_eq!(clock.crew(&ada), "1* (2)");
+
+    // Signed in again, with nothing left of before that would keep them.
+    let _back = clock.open(&again);
+    assert_eq!(clock.crew(&ada), "1* 2");
+    clock.end(&[12]);
+    assert_eq!(
+        (clock.crew(&ada), clock.online(&ada)),
+        ("1*".into(), "1".into())
+    );
+}
+
+#[test]
+fn whoever_does_not_come_back_after_a_new_password_leaves_the_party() {
+    let mut clock = Clock::new();
+    let (ada, bo) = (app(1), app(2));
+    let _ada = clock.open(&ada);
+    let _bo = clock.open(&bo);
+    let code = clock.make(&bo);
+    clock.join(&ada, &code).unwrap();
+    clock.new_password("a2", &[2]);
+    clock.wait(GRACE);
+    assert_eq!(clock.crew(&ada), "(2*) 1");
+    clock.wait(PARTY_PATIENCE);
+    assert_eq!(clock.crew(&ada), "1*");
+
+    // Signing out within the grace is leaving, not waiting.
+    let _bo = clock.open(&bo);
+    clock.join(&bo, &clock.party(&ada).code.clone()).unwrap();
+    clock.new_password("a2", &[2]);
+    let again = device(2, 12);
+    let _again = clock.open(&again);
+    clock.end(&[12]);
+    assert_eq!(
+        (clock.crew(&ada), clock.online(&ada)),
+        ("1*".into(), "1".into())
+    );
 }

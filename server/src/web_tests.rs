@@ -68,7 +68,13 @@ impl Community {
         Self::with("Test <Org> & \"Friends\"", "on").await
     }
 
+    /// Without private accounts, as before there were any. Those have tests of
+    /// their own, also for signing in with Discord next to them.
     async fn with(name: &str, portal: &str) -> Self {
+        Self::set_up(name, portal, "off").await
+    }
+
+    async fn set_up(name: &str, portal: &str, private: &str) -> Self {
         let discord = FakeDiscord::start().await;
         let folder = Folder::new();
         let config = |setting: &str| {
@@ -78,6 +84,7 @@ impl Community {
                 "DISCORD_CLIENT_SECRET" => CLIENT_SECRET,
                 "SERVER_NAME" => name,
                 "WEB_PORTAL" => portal,
+                "PASSWORD_SIGN_IN" => private,
                 _ => return None,
             };
             Some(value.to_owned())
@@ -170,6 +177,9 @@ impl Community {
         let challenge = secrets::challenge(VERIFIER);
         let path = format!("/v1/sign-in?port={PORT}&state={STATE}&challenge={challenge}");
         let answer = self.send("GET", &path, &[], None).await;
+        if self.app.config.private {
+            return self.choose_discord(&answer).await;
+        }
         assert_eq!(answer.status, StatusCode::SEE_OTHER);
         let (cookie, attributes) = answer.header("set-cookie").split_once("; ").unwrap();
         assert!(cookie.starts_with("__Host-"));
@@ -178,6 +188,20 @@ impl Community {
             "Path=/; Max-Age=600; HttpOnly; Secure; SameSite=Lax"
         );
         (answer.header("location").to_owned(), cookie.to_owned())
+    }
+
+    /// Press the button for Discord on the page the app opened.
+    async fn choose_discord(&self, page: &Answer) -> (String, String) {
+        page.is_page(200);
+        let app = json!({
+            "port": PORT, "state": STATE, "challenge": secrets::challenge(VERIFIER),
+        });
+        let headers = [("x-star-map-api", "1"), ("origin", PUBLIC_URL)];
+        let body = Some(json!({ "app": app }));
+        let answer = self.send("POST", "/v1/web/sign-in", &headers, body).await;
+        let cookie = answer.header("set-cookie").split(';').next().unwrap();
+        let url = answer.json()["url"].as_str().unwrap().to_owned();
+        (url, cookie.to_owned())
     }
 
     async fn come_back(&self, address: &str, cookie: &str) -> Answer {
@@ -257,7 +281,9 @@ async fn the_first_owner_signs_in() {
     let me = community
         .api("GET", "/v1/me", body["token"].as_str().unwrap(), None)
         .await;
-    assert_eq!(me.json(), *account);
+    let mut expected = account.clone();
+    expected["sign_in"] = json!("discord");
+    assert_eq!(me.json(), expected);
 
     // Used once, both the code and the invite are worth nothing.
     community
@@ -1143,5 +1169,7 @@ async fn nothing_secret_is_written_down() {
 mod live;
 #[path = "web_portal_tests.rs"]
 mod portal;
+#[path = "web_private_tests.rs"]
+mod private;
 #[path = "web_rank_tests.rs"]
 mod ranks;

@@ -95,9 +95,13 @@ fn an_update_backs_up_first_and_happens_whole_or_not_at_all() {
     let good = "ALTER TABLE accounts ADD COLUMN extra TEXT;";
     let database = Database::open_with(&folder.0, NOW, &with(good)).unwrap();
     assert_eq!(names(&database), ["player0"]);
-    let version = MIGRATIONS.len() + 1;
-    let backup = format!("community-2026-12-27-120000-before-v{version}.db");
-    assert_eq!(backups(&folder), [backup]);
+    assert_eq!(
+        backups(&folder),
+        [format!(
+            "community-2026-12-27-120000-before-v{}.db",
+            MIGRATIONS.len() + 1
+        )]
+    );
     drop(database);
     Database::open_with(&folder.0, NOW + 1000, &with(good)).unwrap();
     assert_eq!(backups(&folder).len(), 1);
@@ -141,9 +145,11 @@ fn a_community_from_before_there_were_ranks_goes_on() {
     let token = first_version(&folder);
     let mut database = open(&folder);
     let before = backups(&folder);
-    let version = MIGRATIONS.len();
-    let backup = format!("community-2026-12-27-120000-before-v{version}.db");
-    assert_eq!(before, [backup]);
+    let expected = format!(
+        "community-2026-12-27-120000-before-v{}.db",
+        MIGRATIONS.len()
+    );
+    assert_eq!(before, [expected]);
 
     let owner = database.session(&secrets::hash(token), NOW).unwrap();
     assert_eq!(
@@ -858,4 +864,34 @@ fn backups_let_nobody_in() {
             .sign_in(&player(1), Some(&invite.code), "", NOW)
             .is_ok()
     );
+}
+
+#[path = "store_private_tests.rs"]
+mod private;
+
+/// Whoever joins after an update would otherwise be in no backup until the next
+/// day.
+#[test]
+fn a_backup_from_before_an_update_or_a_restore_isnt_that_days() {
+    let folder = Folder::new();
+    first_version(&folder);
+    let mut database = open(&folder);
+    join(&mut database, 1);
+    assert_eq!(backups(&folder).len(), 1);
+    back_up_daily(&folder.0, NOW + 1000).unwrap();
+    let made = backups(&folder);
+    assert_eq!(made.len(), 2, "{made:?}");
+    assert_eq!(made[1], "community-2026-12-27-120001.db");
+    // That one is.
+    back_up_daily(&folder.0, NOW + 2000).unwrap();
+    assert_eq!(backups(&folder).len(), 2);
+
+    let folder = Folder::new();
+    let mut database = open(&folder);
+    join(&mut database, 1);
+    drop(database);
+    back_up_daily(&folder.0, NOW - DAY).unwrap();
+    restore(&folder.0, &backups(&folder)[0], NOW).unwrap();
+    back_up_daily(&folder.0, NOW + 1000).unwrap();
+    assert_eq!(backups(&folder).len(), 3, "{:?}", backups(&folder));
 }

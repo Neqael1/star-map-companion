@@ -24,6 +24,11 @@ impl Database {
         Ok(names(&self.connection)?)
     }
 
+    /// Whose sessions have just ended for a new password. Told only once.
+    pub fn take_new_password(&mut self) -> Option<String> {
+        self.new_password.take()
+    }
+
     /// Those of `sessions` that have been ended.
     pub fn ended(&self, sessions: Vec<Hash>) -> Result<Vec<Hash>, Problem> {
         let mut query = self

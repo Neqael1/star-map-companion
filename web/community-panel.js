@@ -79,6 +79,8 @@ export function logParts({ kind, actor = null, subject = null, detail = {} }) {
     case "ranks_ordered": return line`${who} changed the order of the ranks.`;
     // No name can mean the server's own invite or an owner who has since left, so neither is claimed.
     case "owner_made": return actor ? line`${who} made ${whom} an owner.` : line`${Whom} became an owner.`;
+    // No name can mean the server itself or an owner who has since left.
+    case "password_reset_made": return actor ? line`${who} made a link for ${whom} to set a new password.` : line`A link was made for ${whom} to set a new password.`;
     case "owner_stepped_down": return line`${actor ? who : Whom} stepped down as owner.`;
     default: return ["Something happened that this version of the app can't describe."];
   }
@@ -111,13 +113,15 @@ export function logDays(entries, now) {
  * The lists themselves, in the elements under `root`. They are told who is looking with show() and ask the
  * community through `call(path, method, body)`, which answers with JSON or throws what to say.
  * `recheck` asks who we are again, `settled` follows a late redraw. `share(link)` and `featureNew` are for
- * showing a new invite large, and `subheading` is the level under the sections' headings.
+ * showing a new invite large, and `subheading` is the level under the sections' headings. `resetPasswords` offers
+ * owners a link for members who forgot their password, which is of use only where private accounts exist.
  */
-export function createCommunityPanel({ root, call, recheck, settled = () => {}, share = null, featureNew = false, subheading = "h4" }) {
+export function createCommunityPanel({ root, call, recheck, settled = () => {}, share = null, featureNew = false, subheading = "h4", resetPasswords = false }) {
   const $ = (id) => root.querySelector("#" + id);
   let account = null;
   let section = null; // Which list is shown, "all" for a server without ranks, or none.
   let fresh = null; // The invite just made.
+  let reset = null; // The link for a new password just made, and whom it is for. It can't be read again.
   let data = {}; // What has been read: accounts, ranks, invites, blocked, log.
   let reads = 0; // Only the newest answer is shown, so a slow read can't undo a newer action.
   let working = false;
@@ -138,7 +142,7 @@ export function createCommunityPanel({ root, call, recheck, settled = () => {}, 
     reads += 1;
     data = {};
     failed = false;
-    asking = editor = loadedFor = fresh = null;
+    asking = editor = loadedFor = fresh = reset = null;
     picks.clear();
     drawn.clear();
     for (const id of ["community-invites", "community-members", "community-removed", "community-ranks", "community-rank-new", "community-log"]) $(id).replaceChildren();
@@ -212,10 +216,10 @@ export function createCommunityPanel({ root, call, recheck, settled = () => {}, 
     focusKey("no:" + key);
   }
 
-  async function copy(link, source) {
+  async function copy(link, source, copied = "Invite link copied.") {
     try {
       await navigator.clipboard.writeText(link);
-      ownerSays("Invite link copied.");
+      ownerSays(copied);
     } catch {
       getSelection().selectAllChildren(source);
       ownerSays("Copying isn't available. The link is selected, so copy it yourself.");
@@ -317,7 +321,7 @@ export function createCommunityPanel({ root, call, recheck, settled = () => {}, 
           focusHeading("community-members-title");
           ownerSays("You are no longer an owner.");
         }],
-      ["remove", "remove", "Remove", "Remove " + member.name, "Remove " + member.name + "? Their account is deleted and that Discord user can't rejoin unless you let them back in.", "Remove for good",
+      ["remove", "remove", "Remove", "Remove " + member.name, "Remove " + member.name + "? Their account is deleted and they can't rejoin with it unless you let them back in.", "Remove for good",
         async () => {
           await call(path, "DELETE");
           data.accounts = data.accounts.filter((other) => other.id !== member.id);
@@ -326,6 +330,14 @@ export function createCommunityPanel({ root, call, recheck, settled = () => {}, 
           ownerSays(member.name + " was removed.");
         }],
     ];
+    if (resetPasswords) actions.unshift(["reset_password", "reset", "Reset password", "Reset the password of " + member.name, "Make a link with which " + member.name + " can set a new password? It works once, for 24 hours. Whoever has it can get into the account, so send it only to them. An earlier link stops working.", "Make link",
+      async () => {
+        const { link } = await call(path + "/password-reset", "POST");
+        reset = { id: member.id, link };
+        ownerSays("Link made. Copy it now, as it isn't shown again, and send it only to " + member.name + ".");
+        draw();
+        focusKey("copy-reset:" + member.id);
+      }]);
     let open = null;
     for (const [allowed, kind, label, name, text, answer, work] of actions) {
       if (!can.includes(allowed)) continue;
@@ -337,12 +349,32 @@ export function createCommunityPanel({ root, call, recheck, settled = () => {}, 
       }));
     }
     if (note) item.append(note);
+    if (reset?.id === member.id) item.append(resetLink(member));
     if (open) {
       controls.hidden = true;
       item.append(open);
     }
     if (!controls.children.length) controls.remove();
     return item;
+  }
+
+  function resetLink(member) {
+    const box = element("div", undefined, "community-confirm");
+    box.setAttribute("role", "group");
+    box.setAttribute("aria-label", "Link for " + member.name + " to set a new password");
+    const link = element("p", reset.link);
+    const controls = element("div", undefined, "community-row-actions");
+    controls.append(
+      button("Copy link", "button primary", () => void copy(reset.link, link, "Link copied. Send it only to " + member.name + "."), undefined, "copy-reset:" + member.id),
+      button("Done", "button", () => {
+        reset = null;
+        ownerSays("");
+        draw();
+        focusKey("reset:" + member.id);
+      }, "Hide the link for " + member.name, "hide-reset:" + member.id),
+    );
+    box.append(link, controls);
+    return box;
   }
 
   // The list is read again after this, so the heading is where the keyboard can safely wait.
@@ -516,7 +548,7 @@ export function createCommunityPanel({ root, call, recheck, settled = () => {}, 
     const waiting = failed ? "This couldn't be loaded." : "Loading…";
     const loading = () => [element("li", waiting, "note")];
     put("community-invites", [data.invites, owner, fresh, failed], () => data.invites?.map(inviteRow) ?? loading());
-    put("community-members", [data.accounts, data.ranks, account?.id, asking, failed], () => data.accounts?.map(memberRow) ?? loading());
+    put("community-members", [data.accounts, data.ranks, account?.id, asking, reset, failed], () => data.accounts?.map(memberRow) ?? loading());
     put("community-removed", [data.blocked], () => (data.blocked ?? []).map(removedRow));
     $("community-removed-section").hidden = !data.blocked?.length || $("community-members-section").hidden;
     filter();
@@ -604,7 +636,7 @@ export function createCommunityPanel({ root, call, recheck, settled = () => {}, 
     }
     if (next.section !== section) {
       section = next.section;
-      asking = fresh = null;
+      asking = fresh = reset = null;
       failed = false;
       delete data.log; // The log starts from the newest again.
       say("community-owner-status", "");
@@ -629,7 +661,7 @@ export function createCommunityPanel({ root, call, recheck, settled = () => {}, 
 
   /** What was half done is dropped, and read again at the next show(). */
   function close() {
-    asking = editor = loadedFor = fresh = null;
+    asking = editor = loadedFor = fresh = reset = null;
     picks.clear();
     drawn.clear();
     say("community-owner-status", "");

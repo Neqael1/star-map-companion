@@ -1,8 +1,9 @@
 # Community server for Star Map Companion
 
-A small server that lets the players you invite sign in with their Discord account,
-from Star Map Companion or in a browser. You run it yourself; there is no central
-one. The app works as before without it.
+A small server that lets the players you invite sign in, from Star Map Companion or
+in a browser. They use their Discord account, or an account with only a username and
+a password. You run it yourself; there is no central one. The app works as before
+without it.
 
 You need:
 
@@ -122,7 +123,7 @@ http:
 **Pangolin** sends them too. Add an HTTPS resource with the target `http`, your
 machine's address and port `30480`. Then turn off **Use Platform SSO** under the
 resource's **Authentication**: a proxy that shows its own sign-in page first locks
-the app out. Players still need an invite and a Discord sign-in. If its connector
+the app out. Players still need an invite and have to sign in. If its connector
 (Newt) runs in Docker on the same machine, see the note on that
 [below](#which-proxy-to-trust).
 
@@ -161,16 +162,17 @@ address then, for example `CLIENT_IP_HEADER: CF-Connecting-IP`, and make sure
 nobody can reach your proxy except through Cloudflare, or they could write
 anything into that header.
 
-Open `https://starmap.example.org`. It should show the name of your community and
-**Sign in with Discord**.
+Open `https://starmap.example.org`. It should show the name of your community, **Sign
+in with Discord** and a form for private accounts.
 
 ## 5. Become the owner and invite people
 
 1. Open the app's log on TrueNAS (**Apps → star-map-server → Workloads**, the
    logs button). It has a link like
    `https://starmap.example.org/invite/ABCDEFGHJKMN`.
-2. Open it in your browser and sign in with Discord. Or choose **Community** in
-   Star Map Companion and paste it there.
+2. Open it in your browser and join with Discord, or with a [private
+   account](#8-private-accounts). Or choose **Community** in Star Map Companion and
+   paste it there.
 
 **Whoever uses that link first owns the community**, so use it yourself before
 you show anyone the log. It works once and for 7 days. As long as there is no
@@ -179,25 +181,26 @@ owner, each start of the server makes a new link and ends the old one.
 As the owner you can make invite links in the browser or in the app, each for 1 to 50 people and
 for 1 to 30 days. Send them only to the people they are meant for: anyone who
 has a link can use it. You can delete a link, and you can remove a player, which
-also keeps their Discord account from joining again. Removed players are listed
-too. **Let back in** lifts that; they then need a new invite. You can let others
+also keeps their Discord account from joining again, or their username from being used
+again. Removed players are listed too. **Let back in** lifts that; they then need a new invite. You can let others
 help with all of this, see [Ranks](#6-ranks-and-the-activity-log).
 
 Whoever opens an invite link in a browser sees whose community it is and can join
-right there with Discord, also on a phone. After that the page shows how to get the
+right there, also on a phone. After that the page shows how to get the
 app and connect it. Opening the link alone joins nothing, and the page looks the same
 whether or not the link still works. Pasting it in the app works too.
 
 **When you remove somebody, also delete the invite links they could still have**,
 and make new ones for the others. They can't use one with the same Discord
-account, but they can with another, or pass it on. Do the same when somebody who
+account, but they can with another or with a new private account, or pass it on. Do the same when somebody who
 caused trouble deletes their account themselves: that doesn't block them, so any
 link that still works lets them back in. If they do come back, remove them.
 
-### If you lose your Discord account
+### If you lose your account
 
-Another owner can make you one again. Without another owner, make a new owner's
-link in the shell of the machine:
+If you forgot the password of a private account, see [Forgotten
+passwords](#forgotten-passwords). Otherwise another owner can make you one again. Without
+another owner, make a new owner's link in the shell of the machine:
 
 ```sh
 sudo docker exec star-map-server /star-map-server owner-invite
@@ -205,7 +208,7 @@ sudo docker exec star-map-server /star-map-server owner-invite
 
 Sign in with it as somebody new, or as an existing member, who then becomes an
 owner. If the browser is already signed in, sign out there first. Such a link also
-lets in somebody who was removed.
+lets in somebody who was removed, if they join with Discord.
 
 Then take the ownership from the lost account. Owners can't do that to each other
 themselves, only whoever runs the server can. List the owners, and use the ID in
@@ -240,7 +243,8 @@ The order matters: nobody can act on a member with the same rank or a higher one
 or on themselves. A permission on the lowest rank to remove members or give ranks
 therefore does little, as there is nobody below.
 
-Players choose their own names at Discord, so two can have the same one. Then both
+Players choose their own names at Discord, so two can have the same one, or one can have
+somebody's username. Then both
 are shown with a few letters of their account's ID, such as "Ada (k3F9x)". So is anyone
 whose own name ends in brackets.
 
@@ -251,8 +255,8 @@ When somebody may no longer invite people, because their rank changed or they
 stepped down as an owner, the invite links they made stop working.
 
 The **activity log** says who joined and with whose invite, who was removed or let
-back in, which invites were made and deleted, and what changed about ranks and
-owners. Entries are kept for 90 days, and only the newest 20,000. A member can
+back in, which invites and links for a new password were made, and what changed about
+ranks and owners. Entries are kept for 90 days, and only the newest 20,000. A member can
 cause at most 300 of them a day, which makes it hard to push out what they did.
 Owners have no such limit. Joining and leaving don't count, but only the newest
 5,000 of those are kept, so they can't push out the rest. When somebody
@@ -279,36 +283,93 @@ parties. The apps connect again by themselves, most within seconds and all withi
 - Whoever is offline for 15 minutes is out of the party. If its leader leaves, the
   member who has been in it longest and is online leads it. Removing somebody gives the
   party a new code.
+- Signing out, being removed and deleting the account end all of it at once. After a new
+  password the player has to sign in again, and keeps the place in the party meanwhile.
 
 ## 7. The page for browsers
 
-At the address of your server, members can sign in with Discord in any browser and do
-what their rank allows, without the app:
+At the address of your server, members can sign in with any browser and do what their
+rank allows, without the app:
 
-- everyone: see the members and ranks, sign out, and delete their own account
+- everyone: see the members and ranks, sign out, and delete their own account. With a
+  private account also change the password
 - with the permission for it: make invites, remove members, give ranks, read the
   activity
-- owners: all of that, and change ranks and owners
+- owners: all of that, change ranks and owners, and help members who forgot their
+  password
 
-A browser stays signed in for 7 days and then asks for Discord again. **Sign out on
+A browser stays signed in for 7 days and then asks to sign in again. **Sign out on
 all devices** ends that everywhere, in browsers and apps.
 
-This page is open to the whole internet, and **an owner's Discord account is the key to
-it**. Everyone who can manage something, and owners above all, should turn on two-factor
-sign-in at Discord (**User Settings → My Account**), and sign out on computers that
-others use.
+This page is open to the whole internet, and **an owner's Discord account or password is
+the key to it**. Everyone who can manage something, and owners above all, should turn on
+two-factor sign-in at Discord (**User Settings → My Account**), or use a long password
+from a password manager, and sign out on computers that others use. A private account has
+no second factor, so Discord with one is the safer choice for owners.
 
 If you don't want the page, set `WEB_PORTAL: "off"` in the compose file and start the
 app again. Then nobody can sign in or manage anything in a browser, and browsers that
 were signed in no longer are. Invite links then only say how to use them in the app,
-where everything works as before.
+where everything works as before. With private accounts turned on, two pages stay: the one
+the app opens for signing in, and the one for setting a new password.
+
+## 8. Private accounts
+
+Players who don't want to use Discord can join with only a username and a password. The
+server asks for nothing else: no email address and no real name. They need an invite like
+everybody else, and it makes no difference to what they can do.
+
+When the app opens the browser to sign in, the server's page offers both ways. No newer
+version of the app is needed for that. Some of its sentences still speak only of Discord.
+
+- The **username** has 3 to 24 letters from A to Z, digits, or `_`, `-` and `.`. It is
+  the name the others see, and it can't be changed. Two can't differ only in capital
+  letters.
+- The **password** has 10 to 128 characters of any kind. The server refuses those that
+  contain the username, repeat one character, or are little more than common words, rows
+  of keys and repetitions. Members can change theirs in the browser, under **Account**. That ends their other sign-ins,
+  also in the app.
+- After about ten wrong passwords for a username, that connection has to wait a minute
+  for each further try. After a hundred from everywhere together, there is only one more
+  try every half minute for everybody, so somebody who keeps guessing from many places
+  can keep others from signing in with that username. That doesn't concern whoever is
+  signed in already, nor browsers in which the right password was used in the last year:
+  they have ten tries of their own. A link for a new password works as well. An owner who
+  is locked out gets one with [`reset-password`](#forgotten-passwords).
+- A private account and a Discord account can't be joined into one. Somebody who wants to
+  change needs a new invite.
+- When you remove a player with a private account, nobody can take that username until you
+  let them back in. Their password is deleted at once, so after **Let back in** they join
+  again as somebody new.
+
+To have only Discord, set `PASSWORD_SIGN_IN: "off"` in the compose file and start the app
+again. The app then goes straight to Discord. Private accounts stay stored and work again
+when you turn it back on, but until then nobody can sign in with one. Those who are signed
+in stay so until that ends, so remove them if they should be out.
+
+### Forgotten passwords
+
+The server knows no email address, so it can't help by itself. **An owner** can: under
+**Members** in the browser, **Reset password** makes a link. Send it to that member and
+nobody else, as whoever has it gets into the account. Make sure first that it is really
+them who asks. The link works once, for 24 hours, and a new one replaces it. With the new
+password, all their earlier sign-ins end. The activity log shows who made a link for whom.
+A link stops working when the member becomes an owner, or when the owner who made it no
+longer is one.
+
+Owners can't do this for each other. Whoever runs the server can do it for everybody, with
+the username or the account's ID, which `owners` lists for owners:
+
+```sh
+sudo docker exec star-map-server /star-map-server reset-password THE-USERNAME
+```
 
 ## Updating
 
 Change the version at the end of the `image:` line (**Apps → star-map-server →
 Edit**) and save. Don't use `latest`, so that updates only happen when you want
 them. Before a new version changes the database, it makes a backup whose name ends
-in `-before-v2.db` or similar.
+in `-before-v3.db` or similar.
 
 An older version refuses a database that a newer one has changed. To go back,
 restore that backup with the older version, as described below.
@@ -329,14 +390,14 @@ incomplete. The files in `backups` are always whole.
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.2.0 restore
+     ghcr.io/neqael1/star-map-server:0.4.0 restore
    ```
 
 3. Run the same command again with the name of the one you want at the end:
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.2.0 restore community-2026-12-27-001500.db
+     ghcr.io/neqael1/star-map-server:0.4.0 restore community-2026-12-27-001500.db
    ```
 
 4. **Start** the app.
@@ -367,6 +428,9 @@ After a restore:
   you lowered, or who stepped down as an owner, has the old one again. Look through
   the members and the permissions of the ranks before you make new invites. With a
   backup from before there were ranks, everyone but the owners has the lowest one.
+- **Passwords are those of the backup**, also of somebody who has changed theirs since.
+  If that was because somebody else knew it, make them a link for a new one. Links for a
+  new password don't work any more.
 - The activity log is that of the backup too. What was done since is missing from it,
   and so is the restore.
 
@@ -374,8 +438,12 @@ After a restore:
 
 | What | Why | Until |
 | --- | --- | --- |
-| Discord ID | to recognise the player at the next sign-in | the account is deleted |
-| Discord display name, as of the last sign-in | to show who is in the community | the account is deleted |
+| With Discord: the Discord ID | to recognise the player at the next sign-in | the account is deleted |
+| With Discord: the display name, as of the last sign-in | to show who is in the community | the account is deleted |
+| With a private account: the username | to recognise the player, and to show who is in the community | the account is deleted |
+| With a private account: a hash of the password (Argon2id, with a random salt) | to check the password | the account is deleted or removed, or the password is changed |
+| Links for a new password: a hash of the code, whose it is, which owner made it and when it ends | to let a member set a new password | it is used or replaced, 24 hours, or either of them becomes or stops being an owner |
+| Per browser in which the right password was used, the newest five: a hash of the secret in its cookie and when that ends | to let the player in there while others guess at the password | the password is changed, or a year after the last sign-in there |
 | A random account ID, the rank and whether the player is an owner | to know what they may do | the account is deleted |
 | When the player joined | shown to all members | the account is deleted |
 | Whether the player chose to appear offline | to keep the choice | the account is deleted |
@@ -383,30 +451,39 @@ After a restore:
 | Per signed-in browser: a hash of the secret in its cookie, that it is a browser, the day it was last used and when its session ends | to keep it signed in | signing out, or 7 days after signing in |
 | Per signed-in app: a hash of its key, what kind of device it is (such as "Windows PC") and the day it was last used | to keep it signed in | signing out, or 90 days without use |
 | Invites: the code, how many uses are left, when it ends and who made it | shown to owners and to who made it | it is used up, deleted or has ended, or whoever made it is gone or may no longer invite people |
-| For removed players: the Discord ID, the display name, the random account ID and the day they were removed | to keep them from joining again, and to list them for owners and members who may remove others | they are let back in |
+| For removed players: the Discord ID if they had one, the name, the random account ID and the day they were removed | to keep them from joining again, and to list them for owners and members who may remove others | they are let back in |
 | Activity log: what was done and when, with the random account IDs of who did it and to whom | shown with names to owners and to members who may see the log | 90 days, or 20,000 newer entries. The ID of a player who deletes their account or is let back in is wiped at once |
 | For deleted accounts: the random account ID, whether the player was removed and whether they were let back in | to delete them again after a restore | you delete `removed-accounts.txt` |
 
 All members see each other's name, rank and when they joined, and who is an owner. In the
 app they also see who is online, except for members who chose to appear offline.
 
-The page for browsers sets two cookies, both only for signing in: one for the way to
-Discord and back, which lasts 10 minutes, and one that keeps the browser signed in for
-7 days. It loads nothing from anywhere else.
+The pages for browsers set three cookies, all only for signing in: one for the way to
+Discord and back, which lasts 10 minutes, one that keeps the browser signed in for 7 days,
+and after a sign-in with a password one by which the server knows the browser for a year.
+That one signs nobody in. The pages load nothing from anywhere else.
 
 What is deleted is overwritten in the database file within an hour. Backups hold
 the same as the database, so what is deleted is gone from them after 14 more backups,
 which is normally 14 days. Your own snapshots keep it for as long as you keep
-those.
+those. Only sign-ins, known browsers, invites and links for a new password are left out of
+backups.
 
-Not stored: who is online or was, parties, email addresses, passwords, IP addresses,
-messages, or anything from the game. IP addresses are held in memory for the limits on requests, for an hour
-or two at most. Access to the player's Discord account is
+**The hashes of passwords are in the backups**, because nobody with a private account could
+sign in after a restore without them. A password can't be read from its hash, but whoever
+gets hold of a backup can try guesses on their own computer, without the server's limits.
+Each guess takes a lot of memory and time, which protects good passwords but not simple ones.
+So keep the backups as private as the database, and if a copy does get out, have everyone
+with a private account change their password, also wherever else they use the same.
+
+Not stored: who is online or was, parties, email addresses, passwords themselves, IP
+addresses, messages, or anything from the game. IP addresses are held in memory for the limits on requests and on
+wrong passwords, for an hour or two at most. Access to the player's Discord account is
 given back right after reading the ID and name.
 
-The server's log has no names, IDs or addresses of players. **Your reverse proxy's log is
+The server's log has no names, IDs, passwords or addresses of players. **Your reverse proxy's log is
 another matter**: most write down each player's IP address and the address of each
-page, including invite links. Turn its access log off for this host if you don't
+page, including invite links and links for a new password. Turn its access log off for this host if you don't
 want that.
 
 Players can delete their account at any time, in the app or in a browser. The only owner can do so
@@ -422,6 +499,7 @@ after making somebody else an owner, or once nobody else has an account.
 | `DISCORD_CLIENT_SECRET` | The client secret itself, instead of a file. TrueNAS then shows it in the app's settings. |
 | `SERVER_NAME` | The name players see. Invite links also show it to who doesn't belong to the community. |
 | `WEB_PORTAL` | `"on"` or `"off"`, in quotes: whether members can use [a browser](#7-the-page-for-browsers) too. Default `on`. |
+| `PASSWORD_SIGN_IN` | `"on"` or `"off"`, in quotes: whether players can also have a [private account](#8-private-accounts), without Discord. Default `on`. |
 | `TRUSTED_PROXIES` | Addresses or ranges of your reverse proxies, separated by commas. See [Which proxy to trust](#which-proxy-to-trust). Default: all private and loopback addresses. |
 | `CLIENT_IP_HEADER` | The header with the player's address, if it isn't the last one in `X-Forwarded-For`. |
 | `LISTEN` | Default `0.0.0.0:8080`. |
@@ -437,7 +515,7 @@ cargo test --locked
 cargo test --locked --features test-discord
 ```
 
-`src/portal/` has the page for browsers, which becomes part of the program.
+`src/portal/` has the pages for browsers, which become part of the program.
 `community-panel.js` there is a copy of the one in the app's `web/`.
 
 The tests use a stand-in for Discord on 127.0.0.1, ports 5100 to 5149. The feature

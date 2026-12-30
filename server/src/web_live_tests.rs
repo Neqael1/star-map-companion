@@ -87,7 +87,7 @@ pub fn sorted(people: &[&Person]) -> Vec<String> {
 
 impl Community {
     /// The owner and so many members, on a clock that jumps over every wait.
-    async fn people(&self, count: u32) -> Vec<Person> {
+    pub async fn people(&self, count: u32) -> Vec<Person> {
         let live = self.app.store().live().clone();
         tokio::spawn(live.keep());
         let (token, id) = self.owner().await;
@@ -390,10 +390,10 @@ async fn a_party_is_told_to_its_members_with_names_that_can_be_told_apart() {
     let code = community.new_party(ada).await;
     let party = community.join(bo, &code.to_lowercase()).await.json();
     let expected = json!({
-        "code": code, "leader": ada.id, "members": [
-            { "id": ada.id, "name": "player0", "online": true },
+        "code": code, "leader": ada.id, "squads": [], "members": [
+            { "id": ada.id, "name": "player0", "online": true, "squad": null, "status": null },
             // Without a stream.
-            { "id": bo.id, "name": "player1", "online": false },
+            { "id": bo.id, "name": "player1", "online": false, "squad": null, "status": null },
         ],
     });
     assert_eq!(party, expected);
@@ -447,6 +447,11 @@ async fn the_live_connection_and_parties_are_for_members_only() {
         ("POST", "/v1/party/join"),
         ("DELETE", "/v1/party/members/x"),
         ("PUT", "/v1/party/leader"),
+        ("PUT", "/v1/live/status"),
+        ("POST", "/v1/party/squads"),
+        ("PUT", "/v1/party/squads/x"),
+        ("DELETE", "/v1/party/squads/x"),
+        ("PUT", "/v1/party/members/x/squad"),
     ] {
         for token in ["", STATE] {
             let answer = community.api(method, path, token, Some(body.clone())).await;
@@ -515,8 +520,15 @@ async fn a_browser_only_watches() {
         ("cookie", &*cookie),
         ("origin", PUBLIC_URL),
     ];
-    let answer = community.send("POST", "/v1/party", &headers, None).await;
-    answer.is_error(403, "not_allowed");
+    for (method, path) in [
+        ("POST", "/v1/party"),
+        ("PUT", "/v1/live/status"),
+        ("POST", "/v1/party/squads"),
+    ] {
+        let body = Some(json!({ "status": null, "name": "Red" }));
+        let answer = community.send(method, path, &headers, body).await;
+        answer.is_error(403, "not_allowed");
+    }
     let answer = community.send("DELETE", "/v1/session", &headers, None);
     assert_eq!(answer.await.status, StatusCode::NO_CONTENT);
     tab.ends_within(SECOND).await;

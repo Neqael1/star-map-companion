@@ -268,12 +268,21 @@ log says which rank they had.
 
 While the app runs and is signed in, it stays connected to the server. In the app,
 members then see who else is online, and can form a party of up to 50 with a code of six
-characters. A browser never counts as online.
+characters. A browser never counts as online. The leader of a party can divide it into up
+to 10 squads and choose who leads each. Everybody can change their own squad.
 
-The server knows who is connected, since when, and who is in which party. It holds this in
+The members of a party can also show each other which ship they control and where they are.
+This is **off until a player turns it on** in the app, which needs version 0.10.0 or newer.
+Nothing else from the game is sent: no missions, cargo, money or in-game name.
+
+The server knows who is connected, since when, who is in which party and squad, and the
+latest ship and place of those who share them. It holds this in
 memory only: it isn't in the database, the backups, the activity log or the server's log,
 so not even owners can look it up later. Restarting or updating the server ends all
 parties. The apps connect again by themselves, most within seconds and all within a few minutes.
+
+Ship and place, the squads and who is in a party are only told to the members of that
+party. Nobody else is, whatever their rank, and nothing shows them that something was shared.
 
 - Somebody stays online for 30 seconds after the connection ends, so that a short
   break doesn't show. The app says every minute that it is still there, so a PC that
@@ -285,8 +294,12 @@ parties. The apps connect again by themselves, most within seconds and all withi
 - Nobody can stop appearing offline more than five times in a row, and then once a
   minute, because everyone who is online is told each time. Appearing offline always works.
 - Whoever is offline for 15 minutes is out of the party. If its leader leaves, the
-  member who has been in it longest and is online leads it. Removing somebody gives the
-  party a new code.
+  member who has been in it longest and is online leads it, and the squads stay. Removing
+  somebody gives the party a new code.
+- The server forgets a player's ship and place as soon as they stop sharing them, leave the
+  party or are removed from it, sign out or get a new password. When the connection of the
+  PC that shared them ends, they go with it after the same 30 seconds, even if the player
+  is still online with another PC.
 - Signing out, being removed and deleting the account end all of it at once. After a new
   password the player has to sign in again, and keeps the place in the party meanwhile.
 
@@ -394,14 +407,14 @@ incomplete. The files in `backups` are always whole.
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.4.0 restore
+     ghcr.io/neqael1/star-map-server:0.5.0 restore
    ```
 
 3. Run the same command again with the name of the one you want at the end:
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.4.0 restore community-2026-12-27-001500.db
+     ghcr.io/neqael1/star-map-server:0.5.0 restore community-2026-12-27-001500.db
    ```
 
 4. **Start** the app.
@@ -464,7 +477,8 @@ After a restore:
 | For deleted accounts: the random account ID, whether the player was removed and whether they were let back in | to delete them again after a restore | you delete `removed-accounts.txt` |
 
 All members see each other's name, rank and when they joined, and who is an owner. In the
-app they also see who is online, except for members who chose to appear offline.
+app they also see who is online, except for members who chose to appear offline. The
+members of one party see each other's squad, and the ship and place of those who share them.
 
 The pages for browsers set three cookies, all only for signing in: one for the way to
 Discord and back, which lasts 10 minutes, one that keeps the browser signed in for 7 days,
@@ -484,8 +498,9 @@ Each guess takes a lot of memory and time, which protects good passwords but not
 So keep the backups as private as the database, and if a copy does get out, have everyone
 with a private account change their password, also wherever else they use the same.
 
-Not stored: who is online or was, parties, email addresses, passwords themselves, IP
-addresses, messages, or anything from the game. IP addresses are held in memory for the limits on requests and on
+Not stored: who is online or was, parties and squads, email addresses, passwords themselves,
+IP addresses, messages, or anything from the game. The ship and place that a player shares
+with their party are only [held in memory](#who-is-online-and-parties), and only the latest. IP addresses are held in memory for the limits on requests and on
 wrong passwords, for an hour or two at most. Access to the player's Discord account is
 given back right after reading the ID and name.
 

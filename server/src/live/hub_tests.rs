@@ -1,3 +1,7 @@
+use std::pin::pin;
+
+use serde_json::json;
+
 use super::*;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -612,4 +616,492 @@ fn appearing_online_again_and_again_comes_to_an_end() {
     show(&mut clock, "a2").unwrap();
     clock.wait(6 * 60 * SECOND);
     assert!(clock.hub.shows.left.is_empty());
+}
+
+/// Being in `place`, in a ship of that name.
+fn at(place: &str) -> Status {
+    serde_json::from_value(json!({
+        "ship": { "name": "Caterpillar", "class": "DRAK_Caterpillar" }, "place": [place],
+    }))
+    .unwrap()
+}
+
+impl Clock {
+    /// Share a status the way `Live` does.
+    fn share(&mut self, who: &Who, place: &str) -> Result<(), Problem> {
+        let (account, session) = (&who.account, &who.session);
+        self.hub.share(account, session, at(place), self.now)
+    }
+
+    /// Where the members of the party of `who` are, as far as they say.
+    fn places(&self, who: &Who) -> String {
+        let party = self.party(who);
+        let places = party.members.iter().map(|member| {
+            let status = serde_json::to_value(&member.status).unwrap();
+            status["place"][0].as_str().unwrap_or("-").to_owned()
+        });
+        places.collect::<Vec<_>>().join(" ")
+    }
+
+    fn make_squad(&mut self, by: &Who, name: &str) -> String {
+        self.change(|hub, _| hub.make_squad(&by.account, name))
+            .unwrap();
+        self.party(by).squads.last().unwrap().id.to_string()
+    }
+
+    fn put(&mut self, by: &Who, id: &str, squad: Option<&str>) -> Result<(), Problem> {
+        self.change(|hub, _| hub.put_in_squad(&by.account, id, squad))
+    }
+
+    fn give_lead(&mut self, by: &Who, squad: &str, lead: Option<&str>) -> Result<(), Problem> {
+        self.change(|hub, _| hub.change_squad(&by.account, squad, None, Some(lead)))
+    }
+
+    /// The squads of the party of `who`: name, then the members with the lead
+    /// marked. Those in none come last.
+    fn squads(&self, who: &Who) -> String {
+        let party = self.party(who);
+        let in_squad = |squad: Option<&Squad>| {
+            let members = party.members.iter();
+            let members = members.filter(|it| it.squad.as_ref() == squad.map(|squad| &squad.id));
+            let shown = members.map(|member| {
+                let leads = squad.is_some_and(|squad| squad.lead.as_ref() == Some(&member.id));
+                format!("{}{}", &member.id[1..], if leads { "*" } else { "" })
+            });
+            shown.collect::<String>()
+        };
+        let squads = party.squads.iter();
+        let mut shown: Vec<_> = squads
+            .map(|squad| format!("{}:{}", squad.name, in_squad(Some(squad))))
+            .collect();
+        shown.push(in_squad(None));
+        shown.join(" ")
+    }
+}
+
+/// Whether the stream was woken for something in the party since the last time.
+fn was_told(stream: &Opened) -> bool {
+    pin!(stream.news.notified()).enable()
+}
+
+#[test]
+fn only_the_party_is_told_what_somebody_shares() {
+    let mut clock = Clock::new();
+    let [ada, bo, cy, di] = [app(1), app(2), app(3), app(4)];
+    let streams = [&ada, &bo, &cy, &di].map(|who| clock.open(who));
+    let tab = clock.open(&browser(1, 9));
+    let code = clock.make(&ada);
+    clock.join(&bo, &code).unwrap();
+    clock.make(&di);
+    let before = [&cy, &di].map(|who| clock.hub.view(&who.account));
+
+    clock.share(&bo, "Lorville").unwrap();
+    assert_eq!(clock.places(&ada), "- Lorville");
+    let told = |streams: &[Opened]| streams.iter().map(was_told).collect::<Vec<_>>();
+    assert_eq!(told(&streams), [true, true, false, false]);
+    assert!(was_told(&tab));
+    // The same again is nothing new.
+    clock.share(&bo, "Lorville").unwrap();
+    assert_eq!(told(&streams), [false; 4]);
+    clock.hub.stop_sharing("a2", &bo.session);
+    assert_eq!(clock.places(&ada), "- -");
+    assert_eq!(told(&streams), [true, true, false, false]);
+    clock.hub.stop_sharing("a2", &bo.session);
+    assert_eq!(told(&streams), [false; 4]);
+    let after = [&cy, &di].map(|who| clock.hub.view(&who.account));
+    assert_eq!(after, before);
+
+    // Who comes later sees it at once.
+    clock.share(&bo, "Area18").unwrap();
+    clock.join(&cy, &code).unwrap();
+    assert_eq!(clock.places(&cy), "- Area18 -");
+}
+
+#[test]
+fn only_a_connected_app_in_a_party_can_share() {
+    let mut clock = Clock::new();
+    let (ada, bo) = (app(1), app(2));
+    let refused = |result: Result<(), Problem>| result.unwrap_err().describe().1;
+    assert_eq!(refused(clock.share(&ada, "x")), "bad_request");
+    let stream = clock.open(&ada);
+    assert_eq!(refused(clock.share(&ada, "x")), "bad_request");
+    let code = clock.make(&ada);
+    clock.share(&ada, "x").unwrap();
+    // Neither one that never had a stream nor one that has just lost it.
+    clock.join(&bo, &code).unwrap();
+    assert_eq!(refused(clock.share(&bo, "x")), "bad_request");
+    clock.close(&ada, &stream);
+    assert_eq!(refused(clock.share(&ada, "y")), "bad_request");
+    assert_eq!(clock.places(&ada), "x -");
+    // Nor a browser, or a session that isn't theirs.
+    let _tab = clock.open(&browser(1, 9));
+    let _bo = clock.open(&bo);
+    for session in [9, 2, 77] {
+        assert!(clock.share(&device(1, session), "y").is_err());
+    }
+    // To stop always works.
+    for who in [&bo, &app(3), &device(1, 77)] {
+        clock.hub.stop_sharing(&who.account, &who.session);
+    }
+    assert_eq!(clock.places(&ada), "x -");
+}
+
+#[test]
+fn a_status_belongs_to_the_device_that_sent_the_last_one() {
+    let mut clock = Clock::new();
+    let (here, there) = (device(1, 10), device(1, 11));
+    let first = clock.open(&here);
+    let second = clock.open(&there);
+    clock.make(&here);
+    clock.share(&here, "Lorville").unwrap();
+    // The other computer shares nothing, and neither ends it nor keeps it.
+    clock.hub.stop_sharing(&there.account, &there.session);
+    assert_eq!(clock.places(&here), "Lorville");
+    clock.close(&here, &first);
+    assert_eq!(clock.hub.next(), Some(clock.now + GRACE));
+    clock.wait(GRACE - SECOND);
+    assert_eq!(clock.places(&here), "Lorville");
+    clock.wait(SECOND);
+    assert_eq!((&*clock.crew(&here), &*clock.places(&here)), ("1*", "-"));
+
+    // A short break changes nothing.
+    let first = clock.open(&here);
+    clock.share(&here, "Lorville").unwrap();
+    clock.close(&here, &first);
+    clock.wait(GRACE - SECOND);
+    let first = clock.open(&here);
+    clock.wait(GRACE * 2);
+    assert_eq!(clock.places(&here), "Lorville");
+
+    // The last one counts, and then the first has no part in it any more.
+    clock.share(&there, "Area18").unwrap();
+    clock.hub.stop_sharing(&here.account, &here.session);
+    clock.close(&here, &first);
+    clock.wait(GRACE);
+    assert_eq!(clock.places(&here), "Area18");
+    clock.end(&[10]);
+    assert_eq!(clock.places(&here), "Area18");
+    let _first = clock.open(&device(1, 12));
+    clock.close(&there, &second);
+    clock.end(&[11]);
+    assert_eq!((&*clock.crew(&here), &*clock.places(&here)), ("1*", "-"));
+}
+
+#[test]
+fn a_status_never_outlasts_what_it_was_shared_for() {
+    type End = fn(&mut Clock, &Opened);
+    let bo = app(2);
+    // Each time Bo is still in the party afterwards, or comes back.
+    let ends: [(&str, End); 7] = [
+        ("switched off", |clock, _| {
+            clock.hub.stop_sharing("a2", &[2; 32]);
+        }),
+        ("offline", |clock, stream| {
+            clock.close(&app(2), stream);
+            clock.wait(GRACE);
+        }),
+        ("silent", |clock, _| {
+            clock.wait_silently(SILENCE);
+            clock.wait_silently(GRACE);
+        }),
+        ("left", |clock, _| {
+            clock.change(|hub, now| hub.leave("a2", now));
+        }),
+        ("removed", |clock, _| {
+            clock
+                .change(|hub, now| hub.remove("a1", "a2", now))
+                .unwrap();
+        }),
+        ("new password", |clock, _| clock.new_password("a2", &[2])),
+        ("another party", |clock, _| {
+            clock.make(&app(2));
+        }),
+    ];
+    for (why, end) in ends {
+        let mut clock = Clock::new();
+        let _ada = clock.open(&app(1));
+        let stream = clock.open(&bo);
+        let code = clock.make(&app(1));
+        clock.join(&bo, &code).unwrap();
+        clock.share(&bo, "Lorville").unwrap();
+        assert_eq!(clock.places(&bo), "- Lorville", "{why}");
+        end(&mut clock, &stream);
+        assert!(!clock.places(&app(1)).contains("Lorville"), "{why}");
+        if clock.hub.own("a2").is_ok() {
+            assert!(!clock.places(&bo).contains("Lorville"), "{why}");
+        }
+        let _again = clock.open(&device(2, 20));
+        let _ = clock.join(&bo, &clock.party(&app(1)).code);
+        assert_eq!(clock.places(&app(1)), "- -", "{why}");
+    }
+
+    // Without the account or its session there is no member either.
+    let gone: [fn(&mut Clock); 2] = [
+        |clock| clock.end(&[2]),
+        |clock| clock.change(|hub, now| hub.forget(&["a2".into()], now)),
+    ];
+    for end in gone {
+        let mut clock = Clock::new();
+        let _streams = [app(1), app(2)].map(|who| clock.open(&who));
+        let code = clock.make(&app(1));
+        clock.join(&bo, &code).unwrap();
+        clock.share(&bo, "Lorville").unwrap();
+        end(&mut clock);
+        assert_eq!(clock.places(&app(1)), "-");
+        clock.join(&bo, &code).unwrap();
+        assert_eq!(clock.places(&app(1)), "- -");
+    }
+}
+
+#[test]
+fn sharing_again_and_again_comes_to_an_end_but_not_stopping() {
+    let mut clock = Clock::new();
+    let _streams = [1, 2].map(|number| clock.open(&app(number)));
+    let code = clock.make(&app(1));
+    clock.join(&app(2), &code).unwrap();
+    for number in 0..10 {
+        clock.share(&app(1), &number.to_string()).unwrap();
+    }
+    assert_eq!(clock.share(&app(1), "x"), Err(Problem::RateLimited(3)));
+    assert_eq!(clock.places(&app(1)), "9 -");
+    clock.share(&app(2), "y").unwrap();
+    clock.hub.stop_sharing("a1", &app(1).session);
+    assert_eq!(clock.places(&app(1)), "- y");
+    // Leaving and coming back is no way around it.
+    clock.join(&app(1), "wrong").unwrap_err();
+    clock.change(|hub, now| hub.leave("a1", now));
+    clock.join(&app(1), &code).unwrap();
+    assert_eq!(clock.share(&app(1), "x"), Err(Problem::RateLimited(3)));
+    clock.wait(3 * SECOND);
+    clock.share(&app(1), "x").unwrap();
+    assert!(clock.share(&app(1), "z").is_err());
+    clock.wait(60 * SECOND);
+    assert!(clock.hub.statuses.left.is_empty());
+}
+
+#[test]
+fn a_status_is_cleaned_and_can_only_be_so_long() {
+    let checked = |status: serde_json::Value| {
+        let status: Status = serde_json::from_value(status).unwrap();
+        status.checked().map(|it| serde_json::to_value(it).unwrap())
+    };
+    let sent = json!({
+        "ship": { "name": " Drake\u{202e}  Cutter\n", "class": "", "crew": 2 },
+        "place": ["Stanton", "\u{200b}", " ", "Hurston\u{0}"],
+        "money": 7,
+    });
+    let expected = json!({
+        "ship": { "name": "Drake Cutter", "class": "" }, "place": ["Stanton", "Hurston"],
+    });
+    assert_eq!(checked(sent), Ok(expected));
+    let nowhere = json!({ "ship": null, "place": [] });
+    let nameless = json!({ "ship": { "name": " ", "class": "" }, "place": [""] });
+    assert_eq!(checked(nowhere.clone()), Ok(nowhere.clone()));
+    assert_eq!(checked(nameless), Ok(nowhere));
+
+    let (fits, long) = ("é".repeat(80), "é".repeat(81));
+    let full = json!({ "ship": { "name": fits, "class": fits }, "place": vec![&fits; 8] });
+    assert_eq!(checked(full.clone()), Ok(full));
+    // Nothing is cut off without a word.
+    let split = format!("{fits} x");
+    for wrong in [
+        json!({ "ship": { "name": long, "class": "" }, "place": [] }),
+        json!({ "ship": { "name": "", "class": long }, "place": [] }),
+        json!({ "ship": null, "place": [split] }),
+        json!({ "ship": null, "place": vec!["x"; 9] }),
+    ] {
+        assert_eq!(checked(wrong).unwrap_err().describe().1, "bad_request");
+    }
+}
+
+#[test]
+fn the_largest_party_fits_into_a_line_that_the_app_reads() {
+    let mut clock = Clock::new();
+    let who = |number: usize| Who {
+        account: format!("{number:022}").into(),
+        session: std::array::from_fn(|at| number.to_le_bytes().get(at).copied().unwrap_or(0)),
+        web: false,
+        visible: true,
+    };
+    // Far more than can be connected.
+    let _streams: Vec<_> = (0..1000).map(|number| clock.open(&who(number))).collect();
+    let widest = |length| "\u{1f680}".repeat(length);
+    let code = {
+        let name = widest(64);
+        clock.change(|hub, now| hub.make(&who(0), name, now))
+    };
+    code.unwrap();
+    let code = clock.party(&who(0)).code;
+    let squads: Vec<_> = (0..10)
+        .map(|number| clock.make_squad(&who(0), &format!("{number}{}", widest(23))))
+        .collect();
+    let status = json!({
+        "ship": { "name": widest(80), "class": widest(80) }, "place": vec![widest(80); 8],
+    });
+    let status: Status = serde_json::from_value(status).unwrap();
+    for number in 0..PARTY_SIZE {
+        let member = who(number);
+        clock
+            .change(|hub, now| hub.join(&member, widest(64), &code, now))
+            .unwrap();
+        clock
+            .put(&member, &member.account, Some(&squads[number % 10]))
+            .unwrap();
+        let status = status.clone().checked().unwrap();
+        let now = clock.now;
+        clock
+            .hub
+            .share(&member.account, &member.session, status, now)
+            .unwrap();
+    }
+    let state = clock.hub.view(&who(0).account).unwrap();
+    assert_eq!(state.party.as_ref().unwrap().members.len(), PARTY_SIZE);
+    let line = serde_json::to_vec(&state).unwrap().len();
+    assert!(line < 256 * 1024, "{line}");
+}
+
+#[test]
+fn the_leader_makes_squads_and_everybody_chooses_their_own() {
+    let mut clock = Clock::new();
+    let [ada, bo, cy] = [app(1), app(2), app(3)];
+    let _streams = [&ada, &bo, &cy].map(|who| clock.open(who));
+    let code = clock.make(&ada);
+    clock.join(&bo, &code).unwrap();
+    let red = clock.make_squad(&ada, " Red  Team ");
+    let blue = clock.make_squad(&ada, "Blue");
+    assert_eq!(clock.squads(&bo), "Red Team: Blue: 12");
+    clock.put(&bo, "a2", Some(&red)).unwrap();
+    clock.put(&ada, "a1", Some(&red)).unwrap();
+    assert_eq!(clock.squads(&bo), "Red Team:12 Blue: ");
+    // Who comes later is told all of it.
+    clock.join(&cy, &code).unwrap();
+    assert_eq!(clock.squads(&cy), "Red Team:12 Blue: 3");
+    clock.put(&ada, "a3", Some(&blue)).unwrap();
+    clock.put(&ada, "a2", Some(&blue)).unwrap();
+    assert_eq!(clock.squads(&cy), "Red Team:1 Blue:23 ");
+    clock.put(&bo, "a2", None).unwrap();
+
+    // All else is up to the leader, and who has no party has nothing to say.
+    let di = app(4);
+    let _di = clock.open(&di);
+    for (by, expected) in [(&bo, "not_allowed"), (&di, "bad_request")] {
+        let by = &*by.account;
+        let refused = [
+            clock.change(|hub, _| hub.make_squad(by, "Green")),
+            clock.change(|hub, _| hub.change_squad(by, &red, Some("Green"), None)),
+            clock.change(|hub, _| hub.change_squad(by, &red, None, None)),
+            clock.change(|hub, _| hub.delete_squad(by, &red)),
+            clock.change(|hub, _| hub.put_in_squad(by, "a3", None)),
+            clock.change(|hub, _| hub.put_in_squad(by, "a9", None)),
+        ];
+        for refused in refused {
+            assert_eq!(refused.unwrap_err().describe().1, expected);
+        }
+    }
+    // What isn't in this party isn't told apart from what doesn't exist.
+    clock.make(&di);
+    let other = clock.make_squad(&di, "Other");
+    for wrong in [&*other, "x"] {
+        let refused = [
+            clock.put(&ada, "a1", Some(wrong)),
+            clock.change(|hub, _| hub.change_squad("a1", wrong, Some("Green"), None)),
+            clock.change(|hub, _| hub.delete_squad("a1", wrong)),
+        ];
+        assert_eq!(refused, [Err(Problem::NotFound); 3]);
+    }
+    for stranger in ["a4", "a9"] {
+        let refused = clock.put(&ada, stranger, Some(&red));
+        assert_eq!(refused, Err(Problem::NotFound));
+    }
+    assert_eq!(clock.squads(&cy), "Red Team:1 Blue:3 2");
+}
+
+#[test]
+fn a_squad_is_led_by_somebody_who_is_in_it() {
+    let mut clock = Clock::new();
+    let [ada, bo, cy] = [app(1), app(2), app(3)];
+    let _streams = [&ada, &bo, &cy].map(|who| clock.open(who));
+    let code = clock.make(&ada);
+    clock.join(&bo, &code).unwrap();
+    clock.join(&cy, &code).unwrap();
+    let red = clock.make_squad(&ada, "Red");
+    let blue = clock.make_squad(&ada, "Blue");
+    let mut refused = Vec::new();
+    clock.put(&cy, "a3", Some(&blue)).unwrap();
+    for id in ["a2", "a3", "a9"] {
+        refused.push(clock.give_lead(&ada, &red, Some(id)).unwrap_err());
+    }
+    assert_eq!(refused[0].describe().1, "bad_request");
+    assert!(refused.iter().all(|it| *it == refused[0]));
+
+    let lead_red = |clock: &mut Clock| {
+        clock.put(&bo, "a2", Some(&red)).unwrap();
+        clock.give_lead(&ada, &red, Some("a2")).unwrap();
+        assert_eq!(clock.squads(&ada), "Red:2* Blue:3 1");
+    };
+    lead_red(&mut clock);
+    // Staying is not leaving.
+    clock.put(&bo, "a2", Some(&red)).unwrap();
+    clock.give_lead(&ada, &red, None).unwrap();
+    assert_eq!(clock.squads(&ada), "Red:2 Blue:3 1");
+    lead_red(&mut clock);
+    clock.put(&bo, "a2", Some(&blue)).unwrap();
+    clock.put(&bo, "a2", Some(&red)).unwrap();
+    assert_eq!(clock.squads(&ada), "Red:2 Blue:3 1");
+    lead_red(&mut clock);
+    clock.change(|hub, now| hub.leave("a2", now));
+    clock.join(&bo, &code).unwrap();
+    assert_eq!(clock.squads(&ada), "Red: Blue:3 12");
+
+    // Without the squad its members are still there, and without its leader the
+    // party still has its squads.
+    clock.put(&bo, "a2", Some(&red)).unwrap();
+    clock.change(|hub, _| hub.delete_squad("a1", &red)).unwrap();
+    assert_eq!(clock.squads(&ada), "Blue:3 12");
+    clock.give_lead(&ada, &blue, Some("a3")).unwrap();
+    clock.end(&[1]);
+    assert_eq!(clock.crew(&cy), "3* 2");
+    assert_eq!(clock.squads(&cy), "Blue:3* 2");
+    clock.make_squad(&cy, "Red");
+}
+
+#[test]
+fn squads_have_different_names_and_there_are_only_so_many() {
+    let mut clock = Clock::new();
+    let ada = app(1);
+    let _stream = clock.open(&ada);
+    clock.make(&ada);
+    let red = clock.make_squad(&ada, "Red");
+    let rename = |clock: &mut Clock, name: &str| {
+        clock.change(|hub, _| hub.change_squad("a1", &red, Some(name), Some(None)))
+    };
+    let long = "é".repeat(25);
+    let split = format!("{} x", "é".repeat(24));
+    for wrong in [
+        "",
+        " \u{200b}",
+        "\u{3164}",
+        "RED",
+        "r\u{200d}ed ",
+        &long,
+        &split,
+    ] {
+        let made = clock.change(|hub, _| hub.make_squad("a1", wrong));
+        assert_eq!(made.unwrap_err().describe().1, "bad_request", "{wrong}");
+    }
+    // Its own name is no other's.
+    rename(&mut clock, "RED").unwrap();
+    rename(&mut clock, &long[..48]).unwrap();
+    for number in 2..=10 {
+        clock.make_squad(&ada, &format!("Squad {number}"));
+    }
+    let made = clock.change(|hub, _| hub.make_squad("a1", "One more"));
+    assert_eq!(made.unwrap_err().describe().1, "bad_request");
+    // All or nothing.
+    let changed =
+        clock.change(|hub, _| hub.change_squad("a1", &red, Some("New"), Some(Some("a1"))));
+    assert!(changed.is_err() && rename(&mut clock, "squad 7").is_err());
+    let party = clock.party(&ada);
+    assert_eq!(*party.squads[0].name, long[..48]);
+    assert_eq!(*party.squads[9].name, *"Squad 10");
 }

@@ -10,6 +10,7 @@
   <link rel="preload" href="/fonts/barlow-400.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/fonts/barlow-condensed-600.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/feedback.js"></script>
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -35,6 +36,7 @@
     <symbol id="i-earnings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v10M15 9.2c-.6-.8-1.7-1.2-3-1.2-1.7 0-2.9.8-2.9 2s1.2 1.7 2.9 2 3 .8 3 2.1-1.3 2-3 2c-1.4 0-2.5-.5-3.1-1.4"/></symbol>
     <symbol id="i-update" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14"/></symbol>
     <symbol id="i-community" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 19.5c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5M15.5 5.2a3 3 0 0 1 0 5.6M17.5 14.4c2.1.8 3.5 2.6 3.5 5.1"/></symbol>
+    <symbol id="i-report" viewBox="0 0 24 24"><path d="M5 4.5h14a1.5 1.5 0 0 1 1.5 1.5v9.5A1.5 1.5 0 0 1 19 17h-6.5L8 20.5V17H5a1.5 1.5 0 0 1-1.5-1.5V6A1.5 1.5 0 0 1 5 4.5zM12 7.5v4M12 14v.1"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
   </svg>
 
@@ -51,8 +53,9 @@
       <a href="#earnings" data-nav="earnings"><svg class="icon" aria-hidden="true"><use href="#i-earnings"/></svg><span>Earnings</span></a>
     </nav>
     <div class="app-actions">
+      <button type="button" id="open-feedback" class="button quiet" aria-label="Report a problem" title="Report a problem"><svg class="icon" aria-hidden="true"><use href="#i-report"/></svg><span>Report a problem</span></button>
       <button type="button" id="open-community" class="button quiet" aria-label="Community" title="Community"><svg class="icon" aria-hidden="true"><use href="#i-community"/></svg><span id="community-online" class="badge" aria-hidden="true" hidden></span></button>
-      <button type="button" id="open-update" class="button quiet" aria-label="App updates" title="App updates"><svg class="icon" aria-hidden="true"><use href="#i-update"/></svg><span id="update-label"></span></button>
+      <button type="button" id="open-update" class="button quiet" aria-label="App updates" title="App updates"><span class="update-icon"><svg class="icon" aria-hidden="true"><use href="#i-update"/></svg></span><span id="update-label"></span></button>
       <button type="button" id="open-telemetry" class="button quiet connection" data-phase="idle"><i aria-hidden="true"></i><span id="connection-label">Connect game</span></button>
       <button type="button" id="open-mobile" class="button quiet" aria-label="Open on phone"><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg><span>Phone</span></button>
     </div>
@@ -95,6 +98,7 @@
         <div id="plan-empty" class="empty" hidden>
           <p id="route-status" role="status"></p>
           <a href="#missions" id="plan-empty-action" class="button">Go to missions</a>
+          <button type="button" id="route-report" class="button" hidden>Report a problem</button>
         </div>
         <div class="terminal finish">
           <label for="end-location">Finish</label>
@@ -344,6 +348,7 @@
     <div class="dialog-body"><ol id="runs-list" class="runs"></ol><ul id="runs-problems" class="runs-problems"></ul></div>
     <div class="dialog-foot">
       <p id="runs-feedback" role="status"></p>
+      <button type="button" id="runs-report" class="button quiet" hidden>Report a problem</button>
       <button type="button" id="cancel-runs" class="button quiet">Cancel</button>
       <button type="button" id="apply-runs" class="button primary">Use these runs</button>
     </div>
@@ -361,6 +366,7 @@
         <button type="button" id="install-update" class="button primary" hidden>Install it</button>
         <a id="update-link" class="button" target="_blank" rel="noopener" hidden>What's new</a>
         <button type="button" id="check-update" class="button">Check now</button>
+        <button type="button" id="update-report" class="button" hidden>Report a problem</button>
       </div>
       <p id="restart-note" class="note" hidden>Your plan is kept. Phones need to scan the code again, and a game passphrase you chose not to remember has to be entered again.</p>
       <label class="switch"><input type="checkbox" role="switch" id="auto-update">Install updates automatically</label>
@@ -391,7 +397,7 @@
           <p id="community-host" class="note"></p>
           <div class="telemetry-controls"><button type="submit" id="community-continue" class="button primary" aria-describedby="community-host">Sign in</button></div>
         </form>
-        <p id="community-privacy" class="note">You sign in on a page in your browser, with Discord or with a private account, whichever that community offers. With Discord, its server stores your Discord name and ID and never gets your Discord password. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game unless you share your ship and location with a party, or post or claim a haul. Other members see your name, rank and when you joined, and the community's activity log keeps what was done for 90 days.</p>
+        <p id="community-privacy" class="note">You sign in on a page in your browser, with Discord or with a private account, whichever that community offers. With Discord, its server stores your Discord name and ID and never gets your Discord password. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game unless you share your ship and location with a party, post or claim a haul, or send a problem report. Other members see your name, rank and when you joined, and the community's activity log keeps what was done for 90 days.</p>
         <p id="community-live-privacy" class="note">If the server shows who is online, other members see when this app is running, unless you choose to appear offline. In a party, you can let its members see your ship and location. That is off for each community and account until you switch it on there, and the server never saves it.</p>
         <p id="community-hauls-privacy" class="note">If the community has hauls, you can post a mission there for others to help with. You see everything that is sent before you post it. If you claim a part, members see that and which of its stops you completed. The server saves all this, and deletes it 30 days after the haul is closed at the latest.</p>
       </div>
@@ -400,6 +406,7 @@
         <button type="button" id="community-cancel" class="button" hidden>Cancel</button>
         <button type="button" id="community-updates" class="button primary" hidden>Open App updates</button>
         <button type="button" id="community-forget" class="button" hidden>Use a different server</button>
+        <button type="button" id="community-report" class="button quiet" hidden>Report a problem</button>
       </div>
       <div id="community-live" class="community-block" hidden>
         <section id="community-online-section" class="setting" aria-labelledby="community-online-title">
@@ -545,6 +552,93 @@
         <button type="submit" id="post-send" class="button primary">Post</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="feedback-dialog" aria-labelledby="feedback-title">
+    <div class="dialog-head">
+      <h2 id="feedback-title" tabindex="-1">Report a problem</h2>
+      <button type="button" id="feedback-close" class="icon-button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div id="feedback-write">
+      <div id="feedback-fields" class="dialog-body">
+        <div id="feedback-kept" class="community-confirm" hidden>
+          <p id="feedback-kept-text"></p>
+          <div class="community-row-actions"><button type="button" id="feedback-new" class="button">Start again</button></div>
+        </div>
+        <div class="feedback-about">
+          <label class="field">What is it about?
+            <select id="feedback-kind">
+                <option value="mission">A mission or its places</option>
+                <option value="cargo">Cargo and loading</option>
+                <option value="route">Route and map</option>
+                <option value="community">Community</option>
+                <option value="other">Something else</option>
+                <option value="idea">An idea</option>
+            </select>
+          </label>
+          <label id="feedback-mission-field" class="field" hidden>Which mission?<select id="feedback-mission"></select></label>
+        </div>
+        <label class="field"><span id="feedback-what-label">What happened?</span><textarea id="feedback-what" rows="3" maxlength="4000"></textarea></label>
+        <label id="feedback-expected-field" class="field">What did you expect? (optional)<textarea id="feedback-expected" rows="1" maxlength="2000"></textarea></label>
+        <div class="feedback-add" role="group" aria-labelledby="feedback-picture-title">
+          <p id="feedback-picture-title">Screenshot (optional)</p>
+          <div class="telemetry-controls">
+            <button type="button" id="feedback-paste" class="button" hidden>Paste</button>
+            <button type="button" id="feedback-pick" class="button">Choose a picture</button>
+          </div>
+          <input id="feedback-pick-file" type="file" accept="image/jpeg,image/png,image/webp" aria-label="Picture" hidden>
+          <div id="feedback-picture" class="feedback-picture" hidden>
+            <img id="feedback-thumbnail" alt="The picture that will be sent">
+            <div><p id="feedback-picture-size"></p><p class="note">Names and chat in it stay visible.</p><button type="button" id="feedback-unpick" class="button">Remove the picture</button></div>
+          </div>
+        </div>
+        <fieldset class="feedback-pieces">
+          <legend>Send along</legend>
+          <label id="feedback-with-plan-row" class="check"><input type="checkbox" id="feedback-with-plan"><span>My ship and plan, without what anything pays</span></label>
+          <label id="feedback-with-log-row" class="check"><input type="checkbox" id="feedback-with-log"><span>What the game's log says about this mission</span></label>
+          <label id="feedback-with-errors-row" class="check"><input type="checkbox" id="feedback-with-errors"><span id="feedback-with-errors-count"></span></label>
+          <label id="feedback-with-from-row" class="check"><input type="checkbox" id="feedback-with-from"><span>Tell the developer who I am</span></label>
+        </fieldset>
+        <section id="feedback-shown" class="setting" aria-labelledby="feedback-shown-title">
+          <h3 id="feedback-shown-title">What will be sent</h3>
+          <p id="feedback-shown-note"></p>
+          <dl id="feedback-report" class="feedback-report"></dl>
+          <details id="feedback-raw"><summary>Show it word for word</summary><pre id="feedback-raw-text" tabindex="0" aria-label="The report word for word"></pre></details>
+        </section>
+        <section id="feedback-other-ways" class="setting" aria-labelledby="feedback-others-title" hidden>
+          <h3 id="feedback-others-title">Other ways</h3>
+          <div id="feedback-others" class="telemetry-controls">
+            <button type="button" id="feedback-file" class="button" hidden>Save as a file</button>
+            <button type="button" id="feedback-public" class="button" hidden>Report in public…</button>
+          </div>
+        </section>
+      </div>
+      <div id="feedback-actions" class="dialog-foot">
+        <p id="feedback-who"></p>
+        <p id="feedback-pieces"></p>
+        <p id="feedback-status" role="status"></p>
+        <button type="button" id="feedback-send" class="button primary">Send</button>
+      </div>
+    </div>
+    <div id="feedback-public-step" hidden>
+      <div class="dialog-body">
+        <p class="warning">Everybody on the internet can read this, and see that it comes from your GitHub account.</p>
+        <p id="feedback-public-name" class="warning" hidden>The report that you save as a file has your name in it. To keep that out of public, go back and untick "Tell the developer who I am" before you save and attach it.</p>
+        <p>You need a GitHub account. This text goes to GitHub when you open it, and is public once you submit it there:</p>
+        <pre id="feedback-public-text" tabindex="0" aria-label="The public report"></pre>
+        <p id="feedback-public-missing" class="note"></p>
+      </div>
+      <div class="dialog-foot">
+        <p id="feedback-public-said" role="status"></p>
+        <button type="button" id="feedback-back" class="button">Back</button>
+        <a id="feedback-public-link" class="button primary" target="_blank" rel="noopener noreferrer">Open GitHub</a>
+      </div>
+    </div>
+    <div id="feedback-sent" class="dialog-body" hidden>
+      <p id="feedback-sent-text"></p>
+      <p id="feedback-sent-answer"></p>
+      <div class="telemetry-controls"><button type="button" id="feedback-done" class="button primary">Close</button></div>
+    </div>
   </dialog>
 
   <dialog id="mobile-dialog" aria-labelledby="mobile-title">

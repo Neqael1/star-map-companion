@@ -34,6 +34,7 @@ use super::{
     unexpected,
 };
 use crate::{
+    feedback::words::Community as Private,
     settings::HaulProgress,
     shared_plan::{Claim, Current, SharedPlan},
 };
@@ -749,6 +750,27 @@ impl Community {
             || data.is_some_and(|data| data.phase == Phase::Unsupported),
             |known| !known,
         )
+    }
+
+    /// The names of everybody who has posted or flies one of the hauls, and what
+    /// the hauls are called.
+    pub(super) fn add_words_of_hauls(&self, key: &Key, known: &mut Private) {
+        let Some(data) = self.hauls_for(key) else {
+            return;
+        };
+        let listed = || data.board.iter().flat_map(Board::all);
+        let posters = listed().filter_map(|haul| haul.poster.as_ref());
+        let whole = data.whole.values().flat_map(|haul| {
+            let holders = haul.parts.iter().filter_map(|part| part.holder.as_ref());
+            haul.poster.iter().chain(holders)
+        });
+        let names: HashSet<_> = posters.chain(whole).map(|person| &person.name).collect();
+        known.members.extend(names.into_iter().cloned());
+        let titles = listed().map(|haul| &haul.title);
+        let titles: HashSet<_> = titles
+            .chain(data.whole.values().map(|haul| &haul.title))
+            .collect();
+        known.titles.extend(titles.into_iter().cloned());
     }
 
     async fn signed_in_otherwise(&self, key: &Key) {

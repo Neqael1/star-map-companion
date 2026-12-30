@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod community;
+mod feedback;
 mod game_log;
 mod https;
 mod instance;
@@ -29,6 +30,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use feedback::{Feedback, Side};
 use mission::{Action, Mission};
 use mobile_share::{MobileShare, ShareInvite};
 use serde::{Deserialize, Serialize};
@@ -699,12 +701,16 @@ async fn logged_hauls(
     let hauls = missions
         .into_iter()
         .filter_map(|mission| {
-            let template = mission.template.to_ascii_lowercase();
-            (template.contains("cargohauling") || template.contains("haulcargo"))
-                .then(|| map_logged_mission(&catalog, mission))
+            is_hauling_template(&mission.template).then(|| map_logged_mission(&catalog, mission))
         })
         .collect();
     Ok(Json(GameLogHauls { hauls, ended }))
+}
+
+/// Whether the game calls a kind of contract like those about hauling.
+fn is_hauling_template(template: &str) -> bool {
+    let template = template.to_ascii_lowercase();
+    template.contains("cargohauling") || template.contains("haulcargo")
 }
 
 async fn recent_missions(
@@ -974,6 +980,24 @@ fn common_routes() -> Router<Arc<Catalog>> {
             }),
         )
         .route(
+            "/feedback.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/feedback.js"),
+                )
+            }),
+        )
+        .route(
+            "/update-news.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/update-news.js"),
+                )
+            }),
+        )
+        .route(
             "/live-telemetry.js",
             get(|| async {
                 (
@@ -1230,6 +1254,7 @@ fn mobile_app(
     catalog: Arc<Catalog>,
     telemetry: TelemetryService,
     shared_plan: &SharedPlan,
+    feedback: &Feedback,
 ) -> Router {
     common_routes()
         .route(
@@ -1239,7 +1264,16 @@ fn mobile_app(
         .route("/api/mobile-telemetry", get(telemetry_status))
         .layer(Extension(telemetry))
         .merge(shared_plan.routes())
+        .merge(feedback.routes(Side::Paired))
         .with_state(catalog)
+}
+
+/// What brings its own routes along.
+struct Services<'a> {
+    shared_plan: &'a SharedPlan,
+    updater: &'a update::Updater,
+    community: &'a community::Community,
+    feedback: &'a Feedback,
 }
 
 /// Everything the player can do on this computer, at `host` only.
@@ -1247,14 +1281,12 @@ fn desktop_app(
     host: String,
     catalog: Arc<Catalog>,
     telemetry: TelemetryService,
-    shared_plan: &SharedPlan,
     sharing: PhoneSharing,
-    updater: &update::Updater,
-    community: &community::Community,
+    services: &Services,
 ) -> Router {
     common_routes()
-        .merge(updater.routes())
-        .merge(community.routes())
+        .merge(services.updater.routes())
+        .merge(services.community.routes())
         .route("/", get(|| async { Html(PAGE) }))
         .route("/api/recent-missions", get(recent_missions))
         .route(
@@ -1280,7 +1312,8 @@ fn desktop_app(
         .layer(DefaultBodyLimit::max(16_384))
         .layer(Extension(telemetry))
         .layer(Extension(sharing))
-        .merge(shared_plan.routes())
+        .merge(services.shared_plan.routes())
+        .merge(services.feedback.routes(Side::Computer))
         .with_state(catalog)
         .layer(middleware::from_fn_with_state(host, check_host))
 }
@@ -1320,7 +1353,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let telemetry = TelemetryService::new();
     let shared_plan = SharedPlan::open(address.port());
     let community = community::Community::new(address.port());
-    let mobile_app = mobile_app(catalog.clone(), telemetry.clone(), &shared_plan);
+    let feedback = Feedback::new(catalog.clone(), &shared_plan, &community);
+    let mobile_app = mobile_app(catalog.clone(), telemetry.clone(), &shared_plan, &feedback);
     let sharing = PhoneSharing {
         share: MobileShare::default(),
         mobile_app,
@@ -1331,10 +1365,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         address.to_string(),
         catalog,
         telemetry.clone(),
-        &shared_plan,
         sharing,
-        &updater,
-        &community,
+        &Services {
+            shared_plan: &shared_plan,
+            updater: &updater,
+            community: &community,
+            feedback: &feedback,
+        },
     );
     let url = format!("http://{address}");
     println!("Star Map Companion → {url}");

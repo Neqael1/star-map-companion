@@ -675,10 +675,11 @@ dependencies = [
 
 [[package]]
 name = "star-map-server"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "argon2",
  "axum",
+ "base64ct",
  "getrandom 0.4.4",
  "http-body-util",
  "hyper",

@@ -5,6 +5,7 @@
 //! It looks inside the plan for one thing only: which stops are finished in the
 //! parts of community hauls that the player flies, see `flown`. Nothing else in
 //! the plan means anything here, and nothing in it is ever changed or logged.
+//! What a report about a problem may have of it is decided in `feedback`.
 
 use std::{
     collections::BTreeMap,
@@ -31,7 +32,7 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 const DEFAULT_PORT: u16 = 4173;
 const SAVE_ERROR: &str = "Could not save the plan on this computer. Check that the disk isn't full and the settings folder is writable.";
 
-type Plan = Map<String, Value>;
+pub type Plan = Map<String, Value>;
 
 /// The saved file and the answer to a request have the same content.
 #[derive(Default, Deserialize, Serialize)]
@@ -167,6 +168,11 @@ impl SharedPlan {
     /// Told of every change to the plan.
     pub fn watch(&self) -> watch::Receiver<Current> {
         self.0.current.subscribe()
+    }
+
+    /// The whole plan as it is now, for a report that the player makes.
+    pub fn plan(&self) -> Option<Plan> {
+        self.0.current.borrow().stored.plan.clone()
     }
 
     /// The parts of hauls in the plan. One can be divided into several trips. A

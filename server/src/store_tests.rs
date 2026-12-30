@@ -873,6 +873,8 @@ fn backups_let_nobody_in() {
     );
 }
 
+#[path = "store_feedback_tests.rs"]
+mod feedback;
 #[path = "store_hauls_tests.rs"]
 mod hauls;
 #[path = "store_private_tests.rs"]

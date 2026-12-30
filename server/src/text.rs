@@ -19,6 +19,29 @@ pub fn clean(text: &str, limit: usize) -> String {
     cut.trim_end().to_owned()
 }
 
+/// Text of more than one line, as it is but for what could hide or reorder it.
+/// All that some program takes for the end of a line is the same one after this.
+pub fn clean_lines(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    let characters = text.chars();
+    let characters = characters.map(|it| if ends_line(it) { '\n' } else { it });
+    characters.filter(|it| is_harmless(*it)).collect()
+}
+
+/// Whether some program might begin a new line here.
+pub fn ends_line(character: char) -> bool {
+    matches!(
+        character,
+        '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Whether it may stay in text of more than one line.
+pub fn is_harmless(character: char) -> bool {
+    let is_layout = matches!(character, '\n' | '\t');
+    is_layout || !character.is_control() && !ends_line(character) && !is_invisible(character)
+}
+
 /// How cleaned text looks, to compare it with other text: without a difference
 /// in case, and without what `clean` leaves although it may show nothing.
 pub fn look(text: &str) -> String {
@@ -87,6 +110,17 @@ mod tests {
         assert_eq!(clean("\u{200b}\u{feff}\u{7f}", 32), "");
         assert_eq!(clean("👩\u{200d}🚀", 32), "👩\u{200d}🚀");
         assert_eq!(clean("ab cd", 3), "ab");
+    }
+
+    #[test]
+    fn longer_text_keeps_its_layout() {
+        let text = "\u{1b}[31ma\r\n\n  b\tc\rd\u{202e}\u{0}";
+        assert_eq!(clean_lines(text), "[31ma\n\n  b\tc\nd");
+        // Whatever some program takes for the end of a line is one.
+        assert_eq!(
+            clean_lines("a\u{85}b\u{2028}c\u{2029}d\u{b}e\u{c}f"),
+            "a\nb\nc\nd\ne\nf"
+        );
     }
 
     #[test]

@@ -4,6 +4,11 @@
 mod discord;
 #[path = "common/folder.rs"]
 mod folder;
+#[cfg(feature = "test-discord")]
+#[path = "common/github.rs"]
+mod github;
+#[cfg(feature = "test-discord")]
+use discord as fake_discord;
 
 use std::{
     io::{BufRead, BufReader, Read},
@@ -87,13 +92,17 @@ impl Server {
     }
 
     /// Stop as Docker does. Returns the rest of the log.
-    fn stop(mut self) -> String {
+    fn stop(self) -> String {
+        self.stop_within(Duration::from_secs(6))
+    }
+
+    fn stop_within(mut self, time: Duration) -> String {
         let started = Instant::now();
         let id = self.process.id().to_string();
         assert!(Command::new("kill").arg(id).status().unwrap().success());
         let status = self.process.wait().unwrap();
         assert!(status.success(), "{status}");
-        assert!(started.elapsed() < Duration::from_secs(6));
+        assert!(started.elapsed() < time);
         self.lines.iter().collect::<Vec<_>>().join("\n")
     }
 }
@@ -161,6 +170,145 @@ async fn a_missing_setting_is_one_clear_sentence() {
     let mut command = command(&folder, address, &[]);
     let output = command.env("DATA_DIR", "/nowhere").output().unwrap();
     assert!(text(&output).starts_with("The data folder /nowhere can't be used"));
+}
+
+#[tokio::test]
+async fn settings_for_feedback_are_checked_without_showing_the_token() {
+    let folder = Folder::new();
+    let address = free_address();
+    let (repository, token) = ("octocat/feedback", "github_pat_secret");
+    for (repository, token, told) in [
+        (repository, "", "FEEDBACK_TOKEN is missing."),
+        ("", token, "FEEDBACK_REPOSITORY is missing."),
+        ("feedback", token, "FEEDBACK_REPOSITORY must be"),
+    ] {
+        let mut command = command(&folder, address, &[]);
+        command.env("FEEDBACK_REPOSITORY", repository);
+        let output = command.env("FEEDBACK_TOKEN", token).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let said = text(&output);
+        assert!(said.starts_with(told), "{said}");
+        assert!(said.lines().count() == 1 && !said.contains("secret"));
+    }
+}
+
+/// Whoever could set these would get the server's secrets.
+#[cfg(not(feature = "test-discord"))]
+#[test]
+fn a_normal_build_knows_no_stand_ins() {
+    let program = std::fs::read(env!("CARGO_BIN_EXE_star-map-server")).unwrap();
+    for name in ["TEST_DISCORD_URL", "TEST_GITHUB_URL"] {
+        let is_there = |bytes: &[u8]| bytes == name.as_bytes();
+        assert!(!program.windows(name.len()).any(is_there), "{name}");
+    }
+    let real = b"https://api.github.com";
+    assert!(program.windows(real.len()).any(|bytes| bytes == real));
+}
+
+/// Give the first account a session of an app, as if somebody had signed in.
+#[cfg(feature = "test-discord")]
+fn add_owner(folder: &Folder, token: &str) {
+    use ring::digest::{SHA256, digest};
+
+    let database = rusqlite::Connection::open(folder.0.join("community.db")).unwrap();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let add = "INSERT INTO accounts (id, discord_id, name, role, joined_at, last_seen_at,
+                   seen_before, rank)
+               VALUES ('ada', '90001', 'Ada', 'owner', ?1, ?1, ?1, 'member')";
+    database.execute(add, [now]).unwrap();
+    let hash = digest(&SHA256, token.as_bytes());
+    let add = "INSERT INTO sessions (token_hash, account, device, last_used_at)
+               VALUES (?1, 'ada', 'PC', ?2)";
+    let added = database.execute(add, rusqlite::params![hash.as_ref(), now]);
+    added.unwrap();
+}
+
+#[cfg(feature = "test-discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_survives_a_stop_in_the_middle() {
+    use github::{Act, Fail, FakeGitHub, REPOSITORY, TOKEN};
+
+    let github = FakeGitHub::start().await;
+    let folder = Folder::new();
+    let address = free_address();
+    let made = command(&folder, address, &["owner-invite"]).output();
+    assert!(made.unwrap().status.success());
+    let token = "t".repeat(43);
+    add_owner(&folder, &token);
+    let start = || {
+        let mut command = command(&folder, address, &[]);
+        command
+            .env("FEEDBACK_REPOSITORY", REPOSITORY)
+            .env("FEEDBACK_TOKEN", TOKEN)
+            .env("TEST_GITHUB_URL", &github.url);
+        Server::start(&mut command)
+    };
+    let mut logs = String::new();
+
+    // A GitHub that doesn't answer keeps nobody from using the server.
+    github.fail(Act::Look, Fail::Hang, usize::MAX);
+    let server = start();
+    server.wait_for("Star Map community server");
+    while !github.has_seen(Act::Look) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let status = get(address, "/v1/status", "").await;
+    assert!(status.contains(r#""feedback":false"#), "{status}");
+    logs += &server.stop();
+
+    github.recover();
+    github.set("private", false.into());
+    let server = start();
+    logs += &server.wait_for("Others can read the repository octocat/feedback");
+    logs += &server.stop();
+
+    github.set("private", true.into());
+    let body = r#"{"report":{"format":1,"id":"the-id-of-a-report","kind":"idea",
+        "what":"A purple button","app":{"version":"1","system":"linux","device":"phone"}}}"#;
+    let request = format!(
+        "POST /v1/feedback HTTP/1.1\r\nHost: a\r\nx-star-map-api: 1\r\n\
+         Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    github.fail(Act::OpenIssue, Fail::Hang, usize::MAX);
+    let server = start();
+    server.wait_for("Feedback reports go to the private repository octocat/feedback.");
+    assert!(
+        get(address, "/v1/status", "")
+            .await
+            .contains(r#""feedback":true"#)
+    );
+    let sending = tokio::spawn(ask(address, request.clone()));
+    while !github.has_seen(Act::OpenIssue) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Docker waits for ten seconds.
+    logs += &server.stop_within(Duration::from_secs(10));
+    sending.abort();
+    assert_eq!((github.files().len(), github.issues().len()), (1, 0));
+
+    github.recover();
+    let server = start();
+    server.wait_for("Feedback reports go to");
+    let deadline = Instant::now() + 2 * PATIENCE;
+    loop {
+        // At first the issue may still be on its way, as far as the server knows.
+        let answer = ask(address, request.clone()).await;
+        if answer.starts_with("HTTP/1.1 201") {
+            assert!(answer.ends_with(r#"{"id":"the-id-of-a-report"}"#));
+            break;
+        }
+        assert!(answer.contains("feedback_unavailable"), "{answer}");
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert!(ask(address, request).await.starts_with("HTTP/1.1 200"));
+    assert_eq!((github.files().len(), github.issues().len()), (1, 1));
+    logs += &server.stop();
+    for secret in [TOKEN, &token, "purple", "the-id-of", "Ada", "github_pat"] {
+        assert!(!logs.contains(secret), "{logs}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

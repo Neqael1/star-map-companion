@@ -1,23 +1,13 @@
 //! Asks Discord who a player is. The access this needs is given back at once
 //! and never stored.
 
-use std::{fmt::Display, net::SocketAddr, sync::Arc, time::Duration};
+use std::{fmt::Display, time::Duration};
 
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Method, Request, StatusCode, Uri, body::Bytes, client::conn::http1, header};
-use hyper_util::rt::TokioIo;
+use hyper::{Method, Request, StatusCode, body::Bytes, header};
 use serde::{Deserialize, de::DeserializeOwned};
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-    time::timeout,
-};
-use tokio_rustls::{
-    TlsConnector,
-    rustls::{self, ClientConfig, RootCertStore, pki_types::ServerName},
-};
+use tokio::time::timeout;
 
-use crate::text;
+use crate::{https, text};
 
 const AUTHORIZE: &str = "https://discord.com/oauth2/authorize";
 const API: &str = "https://discord.com/api/v10";
@@ -28,11 +18,7 @@ const USER_AGENT: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     ")"
 );
-/// Shipped builds only speak HTTPS to Discord. Tests use a stand-in on this
-/// computer, and so does a build with this feature.
-const LOCAL_SERVER: bool = cfg!(any(test, feature = "test-discord"));
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Together these stay below the time a request to this server may take.
 const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -82,8 +68,7 @@ impl Discord {
     #[cfg(any(test, feature = "test-discord"))]
     #[cfg_attr(not(feature = "test-discord"), allow(dead_code))]
     pub fn replaced_by(self, url: &str) -> Result<Self, String> {
-        let here = url.parse::<Uri>().is_ok_and(|url| is_local(&url));
-        if !here || url.ends_with('/') {
+        if !https::is_stand_in(url) {
             return Err("TEST_DISCORD_URL must look like http://127.0.0.1:5100.".into());
         }
         Ok(Self {
@@ -180,44 +165,30 @@ impl Discord {
         token: Option<&str>,
         body: String,
     ) -> Result<Bytes, String> {
-        let url: Uri = format!("{}{path}", self.api).parse().map_err(unreachable)?;
-        let (mut sender, connection) = http1::handshake(TokioIo::new(connect(&url).await?))
-            .await
-            .map_err(unreachable)?;
-        tokio::spawn(connection);
         let mut request = Request::builder()
             .method(method)
-            .uri(url.path())
-            .header(
-                header::HOST,
-                url.authority().map_or("", |authority| authority.as_str()),
-            )
+            .uri(format!("{}{path}", self.api))
             .header(header::USER_AGENT, USER_AGENT)
-            .header(header::ACCEPT, "application/json")
-            .header(header::CONNECTION, "close");
+            .header(header::ACCEPT, "application/json");
         if let Some(token) = token {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
         if !body.is_empty() {
             request = request.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
         }
-        let request = request
-            .body(Full::new(Bytes::from(body)))
+        let request = request.body(body.into()).map_err(unreachable)?;
+        let answer = https::send(request, ANSWER_LIMIT)
+            .await
             .map_err(unreachable)?;
-        let response = sender.send_request(request).await.map_err(unreachable)?;
-        match response.status() {
-            StatusCode::OK => {}
-            StatusCode::UNAUTHORIZED => {
-                return Err(
-                    "Discord refused the client ID or secret (401). Check DISCORD_CLIENT_ID and \
-                     the client secret."
-                        .into(),
-                );
-            }
-            status => return Err(format!("Discord refused a request ({status}).")),
+        match answer.status {
+            StatusCode::OK => Ok(answer.body),
+            StatusCode::UNAUTHORIZED => Err(
+                "Discord refused the client ID or secret (401). Check DISCORD_CLIENT_ID and the \
+                 client secret."
+                    .into(),
+            ),
+            status => Err(format!("Discord refused a request ({status}).")),
         }
-        let answer = Limited::new(response.into_body(), ANSWER_LIMIT);
-        Ok(answer.collect().await.map_err(unreachable)?.to_bytes())
     }
 }
 
@@ -233,52 +204,4 @@ fn form(fields: &[(&str, &str)]) -> String {
 fn unreachable(_: impl Display) -> String {
     "Discord could not be reached. Check that this server can use the internet and look up names."
         .into()
-}
-
-fn is_local(url: &Uri) -> bool {
-    LOCAL_SERVER && url.scheme_str() == Some("http") && url.host() == Some("127.0.0.1")
-}
-
-trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
-
-async fn connect(url: &Uri) -> Result<Box<dyn Stream>, String> {
-    let secure = !is_local(url);
-    let host = url.host().unwrap_or_default();
-    let port = url.port_u16().unwrap_or(443);
-    let mut addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(unreachable)?
-        .collect();
-    // Containers often have no IPv6 even where the lookup finds an address.
-    addresses.sort_by_key(SocketAddr::is_ipv6);
-    let mut stream = None;
-    for address in addresses {
-        if let Ok(Ok(connected)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await {
-            stream = Some(connected);
-            break;
-        }
-    }
-    let stream = stream.ok_or_else(|| unreachable("no address answered"))?;
-    if !secure {
-        return Ok(Box::new(stream));
-    }
-    let roots = RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    // Deprecated only for lacking post-quantum key exchange. What is sent here
-    // is worthless long before anyone could break this one.
-    #[expect(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(unreachable)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let name = ServerName::try_from(host.to_owned()).map_err(unreachable)?;
-    let stream = TlsConnector::from(Arc::new(config))
-        .connect(name, stream)
-        .await
-        .map_err(unreachable)?;
-    Ok(Box::new(stream))
 }

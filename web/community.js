@@ -2,6 +2,7 @@
 import { createCommunityHauls, hasHauls, withHauls } from "./community-hauls.js";
 import { createCommunityLive, withOnline } from "./community-live.js";
 import { createCommunityPanel, sectionsFor } from "./community-panel.js";
+import { rememberError, reportProblem } from "./feedback.js";
 
 export * from "./community-panel.js";
 
@@ -86,6 +87,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, haulsCha
   let latest = 0; // Only the newest answer is shown, so a slow check can't undo a newer action.
   let busy = false;
   let problem = "";
+  let fault = false; // The problem came from the app or the server, not from what the player did.
   let signInUrl = null;
   let tabOpened = false;
   let section = "online";
@@ -96,15 +98,29 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, haulsCha
   };
 
   async function call(path, method = "GET", body) {
-    const response = await fetch("/api/community" + path, {
-      method, cache: "no-store",
-      ...body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
-    });
+    // Only which part of the community it was is remembered for a report, and the kind of refusal. The rest can have names in it.
+    const failed = (why) => rememberError("Community, " + (path.split(/[/?]/)[1] || "status") + ": " + why);
+    let response;
+    try {
+      response = await fetch("/api/community" + path, {
+        method, cache: "no-store",
+        ...body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+      });
+    } catch (error) {
+      failed("no answer from the app");
+      throw error;
+    }
     const result = response.status === 204 ? {} : await response.json().catch(() => undefined);
     if (!response.ok || result === undefined) {
-      throw Object.assign(new Error(result?.message ?? result?.error ?? "The companion could not reach the community."), { code: result?.code });
+      failed(result?.code || "status " + response.status);
+      throw Object.assign(new Error(result?.message ?? result?.error ?? "The companion could not reach the community."), { code: result?.code, refused: response.status < 500 && result !== undefined });
     }
     return result;
+  }
+
+  function trouble(error) {
+    problem = error.message;
+    fault = !error.refused;
   }
 
   function showHost() {
@@ -150,6 +166,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, haulsCha
     if (!view?.remove || !account) $("community-delete-confirm").hidden = true;
     $("community-forget").hidden = !view?.forget;
     $("community-updates").hidden = !view?.updates;
+    $("community-report").hidden = !(problem && fault || ["unreachable", "server_outdated"].includes(status?.state));
     // A server without ranks shows its owner the three lists below the account.
     const signedIn = view?.account && status.state === "signed_in" ? status.account : null;
     const lists = tabbed ? !["online", "hauls", "account"].includes(section) && section : view?.owner && "all";
@@ -204,7 +221,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, haulsCha
     } catch (error) {
       // Said in this window only: the rest of the app is unaffected.
       if (request === latest && !status) {
-        problem = error.message;
+        trouble(error);
         render();
       }
     }
@@ -224,7 +241,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, haulsCha
       latest += 1;
       show(next);
     } catch (error) {
-      problem = error.message;
+      trouble(error);
       render();
     }
     busy = false;
@@ -319,6 +336,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, haulsCha
     const kind = describe(status).form;
     const link = field.value.trim();
     if (kind !== "remembered" && !link) {
+      fault = false;
       problem = kind === "invite" ? "Paste your invite link first." : "Paste an invite link or a server address first.";
       field.setAttribute("aria-invalid", "true");
       render();
@@ -333,6 +351,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, haulsCha
   $("community-sign-out").addEventListener("click", () => void act(() => call("/sign-out", "POST", { everywhere: false })));
   $("community-sign-out-all").addEventListener("click", () => void act(() => call("/sign-out", "POST", { everywhere: true })));
   $("community-forget").addEventListener("click", () => void act(() => call("", "DELETE")));
+  $("community-report").addEventListener("click", () => reportProblem({ kind: "community" }));
   $("community-updates").addEventListener("click", () => {
     dialog.close();
     $("open-update").click();

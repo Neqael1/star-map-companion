@@ -17,6 +17,7 @@
   --unload: #ffb45c;
   --jump: #a7b4ff;
   --danger: #ff8f84;
+  --news: #ff4d42;
   --sign: "Barlow Condensed", "Arial Narrow", "Segoe UI", system-ui, sans-serif;
   --control: 36px;
   --tabbar: 0px;
@@ -62,6 +63,8 @@ p:empty { display: none; }
 .button.quiet { background: none; color: var(--muted); padding-inline: 10px; }
 .button.quiet:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
 .button .icon { width: 18px; height: 18px; }
+.update-icon { position: relative; display: flex; }
+#open-update:not(.quiet) .update-icon::after { content: ""; position: absolute; top: -4px; right: -5px; width: 11px; height: 11px; border: 2px solid var(--panel); border-radius: 50%; background: var(--news); }
 .icon-button[aria-pressed=true] { background: var(--ink); color: var(--ground); }
 
 input:not([type=checkbox], [type=radio]), select, textarea {
@@ -109,7 +112,7 @@ progress {
 .appbar { display: flex; align-items: center; gap: 24px; padding: 8px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
 .brand { display: flex; flex: none; align-items: center; gap: 10px; font: 600 1.3rem/1 var(--sign); white-space: nowrap; svg { width: 24px; height: 24px; } }
 .tabs {
-  display: flex; gap: 4px;
+  display: flex; flex: none; gap: 4px;
   a {
     display: flex; flex: none; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px; border-radius: 6px; color: var(--muted); text-decoration: none; font-weight: 500;
     &:hover { color: var(--ink); }
@@ -117,8 +120,10 @@ progress {
   }
 }
 .badge { min-width: 20px; padding: 1px 6px; border-radius: 10px; background: var(--hover); color: var(--ink); font-size: .87rem; text-align: center; font-variant-numeric: tabular-nums; }
-.app-actions { display: flex; gap: 4px; margin-left: auto; }
+.app-actions { display: flex; gap: 4px; min-width: 0; margin-left: auto; }
 .connection {
+  /* Where the bar is full this label gives way, and its colour tells what a cut one can't. */
+  flex: 0 1 auto; span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   i { width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--muted); }
   &[data-phase=connected] i { background: var(--ink); border-color: var(--ink); }
   &:is([data-phase=blocked], [data-phase=offline], [data-phase=ended]) { color: var(--danger); i { border-color: var(--danger); } }
@@ -344,6 +349,29 @@ dialog::backdrop { background: #080b0ecc; }
 .mobile-share-preview { display: grid; justify-items: center; gap: 16px; .field { width: 100%; } }
 .mobile-share-qr { width: min(100%, 240px); overflow: hidden; background: #fff; border-radius: 8px; canvas { height: auto; } }
 
+/* Reporting a problem */
+#feedback-dialog {
+  scroll-padding: 90px 0 150px;
+  #feedback-title:focus { outline-offset: 4px; }
+  #feedback-what-label { font-size: .93rem; font-weight: 500; }
+  [aria-disabled=true] { opacity: .45; cursor: default; }
+  #feedback-who, #feedback-pieces { flex: 1 1 100%; color: var(--muted); }
+  #feedback-pieces { margin-top: -4px; }
+  .dialog-body > p { color: var(--ink); &.warning { color: var(--unload); font-size: 1rem; } &.note { color: var(--muted); } }
+  pre { max-height: 320px; margin: 0; padding: 12px 14px; overflow: auto; border-radius: 8px; background: var(--ground); font: .87rem/1.45 ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+  summary { min-height: var(--control); align-content: center; font-weight: 500; }
+}
+.feedback-about { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; &:empty { display: none; } }
+.feedback-add { display: grid; gap: 8px; > p { font-size: .93rem; font-weight: 500; } }
+.feedback-picture { display: flex; flex-wrap: wrap; gap: 12px; img { max-width: min(100%, 220px); max-height: 150px; border-radius: 6px; background: var(--ground); object-fit: contain; } > div { display: grid; flex: 1 1 180px; align-content: start; justify-items: start; gap: 6px; } }
+.feedback-pieces { legend { margin-bottom: 4px; font-size: .93rem; font-weight: 500; } .check { min-height: var(--control); } }
+.feedback-report {
+  display: grid; grid-template-columns: minmax(0, 116px) minmax(0, 1fr); gap: 8px 14px; margin: 0; font-size: .93rem;
+  dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+}
+@media (max-height: 500px) { #feedback-dialog .dialog-foot { position: static; } }
+#feedback-shown[data-old=true] :is(.feedback-report, #feedback-raw) { opacity: .45; }
+
 /* Moving cargo and runs */
 .bay-choices { display: grid; gap: 6px; legend { margin-bottom: 8px; font-weight: 600; } label { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 2px 12px; min-height: 48px; padding: 8px 12px; border-radius: 8px; background: var(--raised); &:has(:checked) { box-shadow: inset 0 0 0 1.5px var(--ink); } &:has(:disabled) { background: none; box-shadow: inset 0 0 0 1px var(--line); color: var(--muted); } span:last-child { color: var(--muted); font-size: .9rem; } } }
 #move-split summary { font-weight: 500; }
@@ -389,9 +417,13 @@ dialog::backdrop { background: #080b0ecc; }
   .plan-scroll > * { max-width: 640px; margin-inline: auto; }
   .sign { padding-inline: max(20px, calc((100% - 600px) / 2)); }
 }
-@media (max-width: 1199px) { .brand span, #open-mobile span { display: none; } .appbar { gap: 12px; } }
-@media (max-width: 999px) { #update-label { display: none; } }
-@media (min-width: 700px) and (max-width: 799px) { .tabs .icon { display: none; } }
+/* The app bar has room for the longest labels at every width. No button is ever left out, only its words. */
+@media (max-width: 1399px) { #open-feedback span { display: none; } }
+@media (max-width: 1239px) { .brand span, #open-mobile span { display: none; } .appbar { gap: 12px; } }
+@media (max-width: 1119px) { .tabs a { padding-inline: 8px; } }
+@media (max-width: 1059px) { #update-label { display: none; } }
+@media (min-width: 700px) and (max-width: 939px) { .appbar { gap: 8px; padding-inline: 10px; } .tabs, .app-actions { gap: 0; } .tabs a { padding-inline: 6px; } .tabs .icon { display: none; } }
+@media (max-width: 429px), (min-width: 700px) and (max-width: 719px) { #open-community { position: relative; } #community-online { position: absolute; top: 0; left: calc(50% + 2px); min-width: 16px; padding: 0 4px; font-size: .75rem; line-height: 16px; } }
 /* Phones: the views move to a bar within reach of the thumb */
 @media (max-width: 699px) {
   :root { --tabbar: calc(58px + env(safe-area-inset-bottom, 0px)); }
@@ -404,7 +436,7 @@ dialog::backdrop { background: #080b0ecc; }
   #open-update.quiet { display: none; }
   .appbar:has(#open-update:not(.quiet, [hidden])) .brand span { display: none; }
   /* On the narrowest phones the name gives way to the Community button. */
-  @media (max-width: 429px) { .appbar:has(#open-community:not([hidden])) .brand span { display: none; } }
+  @media (max-width: 459px) { .appbar:has(#open-community:not([hidden])) .brand span { display: none; } }
   .tabs {
     position: fixed; z-index: 10; inset: auto 0 0; height: var(--tabbar); padding: 4px 8px env(safe-area-inset-bottom, 0px); background: var(--panel); border-top: 1px solid var(--line);
     a { position: relative; flex: 1 1 0; flex-direction: column; justify-content: center; gap: 2px; padding: 0; font-size: .87rem; line-height: 1.1; }
@@ -431,11 +463,14 @@ dialog::backdrop { background: #080b0ecc; }
   #cargo-diagram { width: 100%; }
   .cargo-bay-selector { display: flex; overflow-x: auto; margin-inline: -16px; padding-inline: 16px; scrollbar-width: none; button { flex: none; min-width: 84px; padding-inline: 12px; } }
   .crate-sizes { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  @media (max-width: 429px) { .feedback-report { grid-template-columns: minmax(0, 1fr); gap: 0; dd { margin-bottom: 8px; } } #feedback-dialog .dialog-foot { gap: 6px 8px; padding-block: 10px; p { font-size: .87rem; line-height: 1.35; } } }
 }
 @media (pointer: coarse) {
   :root { --control: 44px; }
   input:not([type=checkbox], [type=radio]), select, textarea { min-height: 44px; font-size: 16px; }
   input[type=checkbox]:not([role=switch]) { width: 22px; height: 22px; }
+  .app-actions .button { min-width: var(--control); }
+  .tabs a { min-width: var(--control); min-height: var(--control); justify-content: center; }
   .mission-check { margin: -12px -13px; padding: 12px 11px 12px 13px; }
   .mission-detail h3 label { display: block; min-height: 32px; }
   .segmented button, .chips button, .task-controls .button, .legs .button { min-height: 40px; }

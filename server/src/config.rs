@@ -5,7 +5,7 @@ use std::{env, fs, net::SocketAddr, path::PathBuf};
 
 use axum::http::Uri;
 
-use crate::{discord::Discord, limits::Proxies, text};
+use crate::{discord::Discord, github::Repository, limits::Proxies, text};
 
 const PRIVATE_NETWORKS: &str =
     "127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, ::1, fc00::/7";
@@ -26,6 +26,8 @@ pub struct Config {
     pub data: PathBuf,
     pub proxies: Proxies,
     pub discord: Discord,
+    /// Where feedback reports from players go, if anywhere.
+    pub feedback: Option<Repository>,
 }
 
 /// Looks a setting up by name. Tests use their own instead of the environment.
@@ -57,6 +59,12 @@ impl Config {
             Some(url) => discord.replaced_by(&url)?,
             None => discord,
         };
+        let feedback = feedback(settings)?;
+        #[cfg(feature = "test-discord")]
+        let feedback = match settings("TEST_GITHUB_URL") {
+            Some(url) => feedback.map(|it| it.replaced_by(&url)).transpose()?,
+            None => feedback,
+        };
         let name = settings("SERVER_NAME").map(|name| text::clean(&name, 60));
         Ok(Self {
             origin: origin(&public_url),
@@ -75,6 +83,7 @@ impl Config {
                 settings("CLIENT_IP_HEADER").as_deref(),
             )?,
             discord,
+            feedback,
         })
     }
 }
@@ -135,31 +144,26 @@ fn origin(public_url: &str) -> String {
     origin.unwrap_or(public_url).to_owned()
 }
 
+/// A secret from the setting `name`, or from the file that `name` with `_FILE`
+/// at its end says. No error shows it.
+fn secret(settings: Settings, name: &str) -> Result<Option<String>, String> {
+    let file = format!("{name}_FILE");
+    match (settings(name), settings(&file)) {
+        (Some(_), Some(_)) => Err(format!("Set either {name} or {file}, not both.")),
+        (None, Some(path)) => {
+            let secret = fs::read_to_string(&path)
+                .map_err(|error| format!("{file} ({path}) could not be read: {error}."))?;
+            Ok(Some(secret.trim().to_owned()))
+        }
+        (secret, None) => Ok(secret),
+    }
+}
+
 fn client_secret(settings: Settings) -> Result<String, String> {
-    let secret = match (
-        settings("DISCORD_CLIENT_SECRET"),
-        settings("DISCORD_CLIENT_SECRET_FILE"),
-    ) {
-        (Some(secret), None) => secret,
-        (None, Some(path)) => fs::read_to_string(&path)
-            .map_err(|error| {
-                format!("DISCORD_CLIENT_SECRET_FILE ({path}) could not be read: {error}.")
-            })?
-            .trim()
-            .to_owned(),
-        (None, None) => {
-            return Err(
-                "DISCORD_CLIENT_SECRET is missing. Set it, or set DISCORD_CLIENT_SECRET_FILE \
-                 to a file that holds it."
-                    .into(),
-            );
-        }
-        (Some(_), Some(_)) => {
-            return Err(
-                "Set either DISCORD_CLIENT_SECRET or DISCORD_CLIENT_SECRET_FILE, not both.".into(),
-            );
-        }
-    };
+    let secret = secret(settings, "DISCORD_CLIENT_SECRET")?.ok_or(
+        "DISCORD_CLIENT_SECRET is missing. Set it, or set DISCORD_CLIENT_SECRET_FILE to a file \
+         that holds it.",
+    )?;
     if secret.is_empty() || !secret.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(
             "The Discord client secret must be one line, copied from the OAuth2 page of your \
@@ -168,6 +172,24 @@ fn client_secret(settings: Settings) -> Result<String, String> {
         );
     }
     Ok(secret)
+}
+
+fn feedback(settings: Settings) -> Result<Option<Repository>, String> {
+    let token = secret(settings, "FEEDBACK_TOKEN")?;
+    match (settings("FEEDBACK_REPOSITORY"), token) {
+        (None, None) => Ok(None),
+        (Some(name), Some(token)) => Repository::new(name, &token).map(Some),
+        (Some(_), None) => Err(
+            "FEEDBACK_TOKEN is missing. Set it, or set FEEDBACK_TOKEN_FILE to a file that holds \
+             it. Without feedback reports, take FEEDBACK_REPOSITORY away."
+                .into(),
+        ),
+        (None, Some(_)) => Err(
+            "FEEDBACK_REPOSITORY is missing. It is the private repository for feedback reports, \
+             such as octocat/feedback. Without them, take the token away."
+                .into(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -219,6 +241,46 @@ mod tests {
         }
         let problem = read(&[("DISCORD_CLIENT_SECRET", "two words")]).err();
         assert!(!problem.unwrap().contains("two words"));
+    }
+
+    #[test]
+    fn feedback_needs_a_repository_and_a_token_or_neither() {
+        let read = |changes: &[(&str, &str)]| read(changes).map(|config| config.feedback);
+        assert!(read(&[]).unwrap_or_else(|e| panic!("{e}")).is_none());
+        let folder = crate::folder::Folder::new();
+        let file = folder.0.join("token");
+        fs::write(&file, "github_pat_secret\n").unwrap();
+        let file = file.to_str().unwrap();
+        let name = ("FEEDBACK_REPOSITORY", "octocat/feedback");
+        let token = ("FEEDBACK_TOKEN", "github_pat_secret");
+        for right in [token, ("FEEDBACK_TOKEN_FILE", file)] {
+            let feedback = read(&[name, right]).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(feedback.unwrap().name(), "octocat/feedback");
+        }
+        for (wrong, named) in [
+            (vec![name], "FEEDBACK_TOKEN "),
+            (vec![token], "FEEDBACK_REPOSITORY "),
+            (
+                vec![name, token, ("FEEDBACK_TOKEN_FILE", file)],
+                "FEEDBACK_TOKEN_FILE",
+            ),
+            (
+                vec![name, ("FEEDBACK_TOKEN_FILE", "/nowhere")],
+                "FEEDBACK_TOKEN_FILE",
+            ),
+            (
+                vec![name, ("FEEDBACK_TOKEN", "github_pat_secret 2")],
+                "FEEDBACK_TOKEN ",
+            ),
+            (
+                vec![("FEEDBACK_REPOSITORY", "feedback"), token],
+                "FEEDBACK_REPOSITORY ",
+            ),
+        ] {
+            let problem = read(&wrong).err().unwrap();
+            assert!(problem.contains(named), "{problem}");
+            assert!(!problem.contains("secret"), "{problem}");
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ The app opens in your default browser and keeps running in the system tray when 
 
 ### Updates
 
-The app asks GitHub for a newer release shortly after it starts and every few hours after that. A new version is downloaded in the background, checked against the SHA-256 that GitHub publishes for it, and used the next time the app starts. It never restarts by itself. Restarting keeps your plan, but phones have to pair again. When one is ready, the update button at the top offers **Restart now**. Turn off **Install updates automatically** there to be told about updates without installing them. The version you had before is kept beside the app with `.previous` in its name.
+The app asks GitHub for a newer release shortly after it starts and every few hours after that. A new version is downloaded in the background, checked against the SHA-256 that GitHub publishes for it, and used the next time the app starts. It never restarts by itself. Restarting keeps your plan, but phones have to pair again. When one is ready, the update button at the top gets a red dot, a short message says so once, and the button offers **Restart now**. Turn off **Install updates automatically** there to be told about updates without installing them. The version you had before is kept beside the app with `.previous` in its name.
 
 If the app can't write to its own folder, it links to the release page instead. Set `STAR_MAP_NO_UPDATE=1` to turn update checks off. To go back a version, turn automatic updates off first. If the app is ever missing after a power cut during an update on Windows, rename `star-map-companion.previous.exe` back to `star-map-companion.exe`. Versions up to 0.5.0 can't update themselves, so install the next one by hand.
 
@@ -128,13 +128,29 @@ This needs a community server with version 0.6.0 or newer; on older ones, nothin
 
 ### What a community knows
 
-The server keeps your Discord ID and display name, or your username and a hash of your password. It also keeps your rank, the days you joined and were last seen, and what kind of device you use. Other members see your name, rank and when you joined. Owners, and members who may remove others, also see on which day you were last there, once that day is over. That's so even if you appear offline. An activity log keeps for 90 days who joined, was removed or changed something. The server gets nothing from the game, unless you share your ship and location with a party or post or claim a [haul](#hauls). **Delete account** removes it all, also your name from the log, except the title and note of hauls you posted. Copies can stay in the server's backups for about 14 days.
+The server keeps your Discord ID and display name, or your username and a hash of your password. It also keeps your rank, the days you joined and were last seen, and what kind of device you use. Other members see your name, rank and when you joined. Owners, and members who may remove others, also see on which day you were last there, once that day is over. That's so even if you appear offline. An activity log keeps for 90 days who joined, was removed or changed something. The server gets nothing from the game, unless you share your ship and location with a party, post or claim a [haul](#hauls), or send a [problem report](#report-a-problem). **Delete account** removes it all, also your name from the log, except the title and note of hauls you posted. Copies can stay in the server's backups for about 14 days.
 
 The app keeps your sign-in in the system keyring. If the server is down, you stay signed in and the rest of the app works as usual. A browser stays signed in for 7 days.
 
 While the app runs, other programs and other people signed in to the same PC can reach its page, including **Community**. On a shared PC, sign out when you're done.
 
 To run a community yourself with Docker, see [server/README.md](server/README.md).
+
+## Report a problem
+
+Choose **Report a problem** at the top of any screen, on the computer or a paired phone. It also works when the planner doesn't start. Where the app couldn't place a stop, has no cargo listed, or shows an error, a button beside that opens the same window with the mission and the problem filled in, so all that's left is to send it. Otherwise write what happened. You can paste or choose a screenshot, and share an idea in the same way.
+
+The window shows the whole report before it goes anywhere, in words and word for word, and what you see is what is sent. Untick what you'd rather leave out. Nothing is ever sent by itself. There are three ways:
+
+- **Send privately**, if you're signed in to a community whose server takes reports. It passes the report on to a private place and keeps no copy. Only the people who look after Star Map Companion for that community can read it. You don't need another account. This needs a community server with version 0.7.0 or newer, where the owner has set it up.
+- **Report in public** opens a new issue on GitHub, filled in with the short facts. You need a GitHub account, and everybody on the internet can read it once you submit it there. The app shows the text and asks first. Your plan, the log lines and the screenshot aren't part of it.
+- **Save as a file**, to attach to an issue or give to somebody yourself. The screenshot isn't in the file.
+
+If a report can't be sent, for example because your community can't be reached, it stays in the window and you can try again without it arriving twice. Only if you load the page again in between can it be a second report; the window tells you. What you wrote and ticked is kept until it is sent, you start again, or you close the page. If the page is only loaded again, add the screenshot again.
+
+- **What is in a report:** what you wrote, the app's version, your operating system and browser, and which screen was open. Unless you untick them, also your ship and plan, the page's last errors, and, for a mission, what `Game.log` says about that one contract. A screenshot goes along only if you add one. The app makes it smaller and writes it anew, so nothing hidden in the file is left, but names and chat in the picture stay visible.
+- **What the app leaves out:** names and account numbers of players in the game, your balance, earnings and rewards, your community's address and members, party codes, invite links, keys, and the user name in file paths. What you write yourself is sent as you wrote it, except that your community's address, party codes, invite and password links, and the user name in file paths are replaced.
+- **Your name** in the community goes along only if you tick **Tell the developer who I am**. No answer comes back through the app, but then they know whom to ask.
 
 ## Game log imports
 

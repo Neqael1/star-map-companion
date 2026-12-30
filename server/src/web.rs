@@ -1,6 +1,7 @@
 //! The routes. The app and the page for browsers talk JSON to most of them. A
 //! player's browser opens the sign-in and invite addresses.
 
+mod feedback;
 mod hauls;
 mod private;
 
@@ -28,6 +29,7 @@ use tokio::time::timeout;
 use crate::{
     caller::{ATTEMPT_COOKIE, Caller, KNOWN_COOKIE, Known, Portal, WEB_COOKIE, cookie, set_cookie},
     config::Config,
+    feedback::Feedback,
     guesses::{Guesser, Guesses},
     limits::{Crowding, Limiter, Rate, Shared, client_key},
     live,
@@ -109,6 +111,8 @@ pub struct App {
     guesses: Guesses,
     hashing: Hashing,
     crowding: Crowding,
+    /// If reports from players can be passed on.
+    feedback: Option<Feedback>,
     told_no_client: Once,
     told_overlooked: Once,
     /// How far a test has moved the clock.
@@ -117,8 +121,9 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config: Config, database: Database) -> Self {
+    pub fn new(mut config: Config, database: Database) -> Self {
         Self {
+            feedback: config.feedback.take().map(Feedback::new),
             config,
             store: Store::new(database),
             attempts: Pending::new(),
@@ -148,6 +153,10 @@ impl App {
         &self.store
     }
 
+    pub fn feedback(&self) -> Option<&Feedback> {
+        self.feedback.as_ref()
+    }
+
     /// Forget who isn't signing in any more, and from where requests came.
     pub fn tidy(&self) {
         let now = self.now();
@@ -162,9 +171,12 @@ impl App {
             limit.tidy(Instant::now());
         }
         self.guesses.tidy(Instant::now());
+        if let Some(feedback) = &self.feedback {
+            feedback.tidy();
+        }
     }
 
-    fn now(&self) -> u64 {
+    pub fn now(&self) -> u64 {
         let now = unix_time();
         #[cfg(test)]
         let now = now + self.skipped.load(std::sync::atomic::Ordering::Relaxed);
@@ -243,6 +255,7 @@ pub fn router(app: Arc<App>) -> Router {
     let api = api
         .merge(live::routes())
         .merge(hauls::routes())
+        .merge(feedback::routes())
         .route_layer(middleware::from_fn(check_version));
     let mut pages = portal::routes(&app.config.name, portal, private);
     if !portal {
@@ -302,6 +315,11 @@ async fn guard(
         });
     }
     let still_here = path == live::HERE;
+    let time = if path == feedback::PATH {
+        feedback::REQUEST_TIME
+    } else {
+        REQUEST_TIME
+    };
     let limiter = if signing_in {
         &app.sign_in_limit
     } else if still_here {
@@ -328,7 +346,7 @@ async fn guard(
     };
     request.extensions_mut().insert(Client(client_key(client)));
     let answer = match &allowed {
-        Ok(_) => timeout(REQUEST_TIME, next.run(request))
+        Ok(_) => timeout(time, next.run(request))
             .await
             .map_err(|_| Problem::Unavailable),
         Err(seconds) => Err(Problem::RateLimited(*seconds)),
@@ -429,6 +447,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "api": { "min": API_MIN, "max": API_MAX },
         "portal": app.config.portal,
+        "feedback": app.feedback.as_ref().is_some_and(Feedback::is_ready),
     }))
 }
 

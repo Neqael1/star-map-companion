@@ -29,6 +29,8 @@ pub enum Problem {
     BadRequest(&'static str),
     /// Not a `BadRequest`, because the same request may well arrive next time.
     TooSlow,
+    /// Only feedback reports can't go anywhere. All else works.
+    FeedbackUnavailable,
     Unavailable,
 }
 
@@ -120,6 +122,12 @@ impl Problem {
                 StatusCode::REQUEST_TIMEOUT,
                 "too_slow",
                 "The rest of this request didn't arrive in time. Try again.",
+            ),
+            Self::FeedbackUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "feedback_unavailable",
+                "Reports can't be passed on at the moment. Try again later, or save this one as a \
+                 file.",
             ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,

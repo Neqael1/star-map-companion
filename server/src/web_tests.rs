@@ -7,6 +7,7 @@ use super::*;
 use crate::{
     fake_discord::{CLIENT_ID, CLIENT_SECRET, FakeDiscord, fields},
     folder::Folder,
+    github::Repository,
     pending::{FIRST_USE, PATIENCE},
     store::DAY,
 };
@@ -75,6 +76,15 @@ impl Community {
     }
 
     async fn set_up(name: &str, portal: &str, private: &str) -> Self {
+        Self::set_up_with(name, portal, private, None).await
+    }
+
+    async fn set_up_with(
+        name: &str,
+        portal: &str,
+        private: &str,
+        feedback: Option<Repository>,
+    ) -> Self {
         let discord = FakeDiscord::start().await;
         let folder = Folder::new();
         let config = |setting: &str| {
@@ -91,6 +101,7 @@ impl Community {
         };
         let mut config = Config::read(&config).unwrap_or_else(|problem| panic!("{problem}"));
         config.discord = config.discord.replaced_by(&discord.url).unwrap();
+        config.feedback = feedback;
         let mut database = Database::open(&folder.0, unix_time()).unwrap();
         let invite = database.owner_invite(unix_time()).unwrap();
         Self {
@@ -633,6 +644,7 @@ async fn the_app_must_speak_a_known_version() {
         "version": env!("CARGO_PKG_VERSION"),
         "api": { "min": 1, "max": 1 },
         "portal": true,
+        "feedback": false,
     });
     assert_eq!(status.json(), expected);
     let health = community.send("GET", "/healthz", &[], None).await;
@@ -1195,6 +1207,8 @@ async fn nothing_secret_is_written_down() {
     }
 }
 
+#[path = "web_feedback_tests.rs"]
+mod feedback;
 #[path = "web_hauls_tests.rs"]
 mod hauls;
 #[path = "web_live_tests.rs"]

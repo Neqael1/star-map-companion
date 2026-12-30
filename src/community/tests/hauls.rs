@@ -1074,7 +1074,8 @@ async fn a_stop_ticked_anywhere_is_sent_once_with_nothing_else() {
     // On a phone, while no page is open.
     let catalog = Arc::new(Catalog::load().unwrap());
     let telemetry = TelemetryService::disconnected();
-    let phone = crate::mobile_app(catalog, telemetry, &pilot.plan);
+    let feedback = Feedback::with(catalog.clone(), &pilot.plan, &pilot.app.community, || None);
+    let phone = crate::mobile_app(catalog, telemetry, &pilot.plan, &feedback);
     pilot
         .plans_on(&phone, json!([mission(&claim, &["everus"])]))
         .await;
@@ -2074,4 +2075,46 @@ async fn changes_by_others_are_fetched_at_a_pace() {
     let most = started.elapsed().as_millis() / NEWS_EVERY.as_millis() + 1;
     let asked = fake.seen(LIST) - before;
     assert!(asked as u128 <= most, "{asked} of {most}");
+}
+
+#[tokio::test]
+async fn a_report_knows_whom_to_leave_out() {
+    let app = App::new("hauls-private");
+    let known = app.community.private_words();
+    assert!(
+        known.members.is_empty()
+            && known.names.is_empty()
+            && known.hosts.is_empty()
+            && known.codes.is_empty()
+    );
+
+    let mut haul = haul("h1", &["p1"]);
+    haul["title"] = json!("Jo's big one");
+    haul["poster"]["name"] = json!("Poster Jo");
+    let fake = Fake::hauls(vec![haul]).await;
+    let state = json!({"type": "state", "online": ["a1"], "visible": true, "hauls": 7,
+        "party": {"code": "K7M2QX", "leader": "a1", "members": [
+            {"id": "a1", "name": "Mira", "online": true},
+            {"id": "a4", "name": "Party Zoe", "online": true}]}});
+    fake.greet(&format!("{state}\n"));
+    let pilot = Pilot::new("private-words", &fake).await;
+    let host = fake.address.strip_prefix("http://").unwrap();
+    let all = async || {
+        let known = pilot.app.community.private_words();
+        let has = |list: &[String], name: &str| list.iter().any(|it| it == name);
+        has(&known.names, "Test Org")
+            && has(&known.hosts, host)
+            && has(&known.codes, "K7M2QX")
+            && ["Mira", "Party Zoe", "Poster Jo"]
+                .iter()
+                .all(|it| has(&known.members, it))
+    };
+    // The page reads the hauls once somebody looks at them.
+    pilot.reads(7).await;
+    eventually("known", all).await;
+    let titled = async || {
+        let known = pilot.app.community.private_words();
+        known.titles == ["Jo's big one"]
+    };
+    eventually("titled", titled).await;
 }

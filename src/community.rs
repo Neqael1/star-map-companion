@@ -8,9 +8,11 @@
 //! Everything else in the companion works without any of this.
 mod hauls;
 mod live;
+pub mod reports;
 mod share;
 
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -148,6 +150,20 @@ impl Address {
     }
 }
 
+/// The host of what the player gives for a link, with a port that isn't the usual
+/// one, also if it can't be used for another reason.
+fn host_in(link: &str) -> Option<String> {
+    if let Ok((address, _)) = Address::parse(link) {
+        return Some(address.host().to_owned());
+    }
+    let rest = link.split_once("://").map_or(link, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#', '\\']).next()?;
+    let host = host.rsplit('@').next()?.trim().to_lowercase();
+    let known = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | ':');
+    let is_host = host.contains('.') && host.len() <= 260 && host.chars().all(known);
+    is_host.then_some(host)
+}
+
 fn is_invite(code: &str) -> bool {
     code.len() == 12 && code.bytes().all(|b| b.is_ascii_alphanumeric())
 }
@@ -270,6 +286,40 @@ struct Inner {
     live: live::Live,
     share: share::Share,
     hauls: hauls::Hauls,
+    reports: reports::Reports,
+    tried: Mutex<Tried>,
+}
+
+/// Every server that the player has tried since the start, as an error can still
+/// say something about one when that is long over.
+#[derive(Default)]
+struct Tried {
+    hosts: VecDeque<String>,
+    names: VecDeque<String>,
+}
+
+impl Tried {
+    /// More than anybody tries. Only the latest are remembered.
+    const MOST: usize = 100;
+
+    fn add(list: &mut VecDeque<String>, text: String) {
+        list.retain(|it| *it != text);
+        if list.len() >= Self::MOST {
+            list.pop_front();
+        }
+        list.push_back(text);
+    }
+
+    fn add_link(&mut self, link: &str) {
+        if let Some(host) = host_in(link) {
+            Self::add(&mut self.hosts, host);
+        }
+    }
+
+    fn add_server(&mut self, server: &Server) {
+        Self::add(&mut self.hosts, server.address.host().to_owned());
+        Self::add(&mut self.names, server.name.clone());
+    }
 }
 
 #[derive(Serialize)]
@@ -369,6 +419,15 @@ fn unexpected(address: &Address) -> Trouble {
     ))
 }
 
+/// Said by a proxy in front of the server, in its own way.
+fn too_large() -> Trouble {
+    Trouble::Refused {
+        code: "too_large".into(),
+        message: "This is too big for the way to the community's server.".into(),
+        wait: None,
+    }
+}
+
 /// Text from the server, without anything that could garble the page.
 fn plain(text: &str, limit: usize) -> String {
     let garbles = |c: &char| {
@@ -431,7 +490,7 @@ fn base64url(bytes: &[u8]) -> String {
     text
 }
 
-fn secret() -> Result<String, String> {
+pub fn secret() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| "Could not start a secure sign-in.")?;
     Ok(base64url(&bytes))
@@ -531,6 +590,10 @@ impl Community {
             });
         }
         let share = share::Share::new(settings.as_deref());
+        let mut tried = Tried::default();
+        if let Some(server) = &state.server {
+            tried.add_server(server);
+        }
         Self(Arc::new(Inner {
             port,
             settings,
@@ -543,6 +606,8 @@ impl Community {
             live: live::Live::default(),
             share,
             hauls: hauls::Hauls::default(),
+            reports: reports::Reports::default(),
+            tried: Mutex::new(tried),
         }))
     }
 
@@ -614,11 +679,21 @@ impl Community {
             .layer(Extension(self.clone()))
     }
 
+    /// Nobody is signed in and nothing is kept, for tests.
+    #[cfg(test)]
+    pub fn none() -> Self {
+        Self::with(4173, None, Vault::new(|_| Err(())), Duration::from_secs(1))
+    }
+
     /// Tell the tasks in the background that the sign-in is another one now.
     fn wake(&self) {
         self.0.wake.notify_one();
         self.0.live.wake();
         self.0.hauls.wake();
+    }
+
+    fn tried(&self) -> MutexGuard<'_, Tried> {
+        self.0.tried.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -683,6 +758,19 @@ impl Community {
         request: Option<(Uri, Request<Full<Bytes>>)>,
         limit: u64,
     ) -> Result<Value, Trouble> {
+        self.send_within(address, key, request, limit, self.0.patience)
+            .await
+    }
+
+    /// The same for a request that takes longer than others.
+    async fn send_within(
+        &self,
+        address: &Address,
+        key: Option<&Key>,
+        request: Option<(Uri, Request<Full<Bytes>>)>,
+        limit: u64,
+        patience: Duration,
+    ) -> Result<Value, Trouble> {
         let unreachable = || {
             Trouble::Unreachable(format!(
                 "Could not reach the community server at {}. Check the internet connection or try again later.",
@@ -691,7 +779,7 @@ impl Community {
         };
         let asking = async {
             let (url, request) = request.ok_or_else(|| unexpected(address))?;
-            let response = https::send(&url, request)
+            let response = https::send_within(&url, request, patience)
                 .await
                 .map_err(|_| unreachable())?;
             let status = response.status();
@@ -701,11 +789,14 @@ impl Community {
                     address.host()
                 )));
             }
-            if status.is_server_error() {
-                return Err(Trouble::Unreachable(format!(
+            let broken = || {
+                Trouble::Unreachable(format!(
                     "The community server at {} has a problem right now. Try again later.",
                     address.host()
-                )));
+                ))
+            };
+            if status.is_server_error() && status != StatusCode::SERVICE_UNAVAILABLE {
+                return Err(broken());
             }
             let wait = asked_to_wait(response.headers());
             let mut answer = Vec::new();
@@ -715,13 +806,26 @@ impl Community {
             })
             .await
             .map_err(|error| match error {
+                _ if status.is_server_error() => broken(),
                 https::BodyError::TooLarge => unexpected(address),
                 _ => unreachable(),
             })?;
+            if status.is_server_error() {
+                // The server itself is fine if it says that something else isn't.
+                let answer: Value = serde_json::from_slice(&answer).unwrap_or_default();
+                let is_known = answer["error"] == "feedback_unavailable"
+                    && !key.is_some_and(|key| answer.to_string().contains(&*key.token));
+                let refusal = is_known.then(|| refusal(status, &answer, wait)).flatten();
+                return Err(refusal.unwrap_or_else(broken));
+            }
             let answer = if answer.is_empty() && status.is_success() {
                 Value::Null
             } else {
-                serde_json::from_slice(&answer).map_err(|_| unexpected(address))?
+                let answer = serde_json::from_slice(&answer);
+                if answer.is_err() && status != StatusCode::PAYLOAD_TOO_LARGE {
+                    return Err(unexpected(address));
+                }
+                answer.unwrap_or_default()
             };
             // Whatever it says, the key must not reach the page.
             if key.is_some_and(|key| answer.to_string().contains(&*key.token)) {
@@ -730,10 +834,16 @@ impl Community {
             if status.is_success() {
                 Ok(answer)
             } else {
-                Err(refusal(status, &answer, wait).unwrap_or_else(|| unexpected(address)))
+                Err(refusal(status, &answer, wait).unwrap_or_else(|| {
+                    if status == StatusCode::PAYLOAD_TOO_LARGE {
+                        too_large()
+                    } else {
+                        unexpected(address)
+                    }
+                }))
             }
         };
-        timeout(self.0.patience, asking)
+        timeout(patience, asking)
             .await
             .unwrap_or_else(|_| Err(unreachable()))
     }
@@ -974,6 +1084,9 @@ impl Community {
     /// return the page to open in the browser.
     async fn sign_in(&self, link: Option<&str>) -> Result<String, String> {
         let link = link.map(str::trim).filter(|link| !link.is_empty());
+        if let Some(link) = link {
+            self.tried().add_link(link);
+        }
         let given = link.map(Address::parse).transpose()?;
         let (address, invite, turn) = {
             let mut state = self.state();
@@ -1022,6 +1135,7 @@ impl Community {
         if state.turn != turn {
             return Err(STOPPED.into());
         }
+        self.tried().add_server(&server);
         state.server = Some(server.clone());
         state.returned = None;
         state.attempt = Some(Attempt {
@@ -1080,6 +1194,7 @@ impl Community {
         let (address, invite) = if is_invite(link) {
             (None, Some(link.to_owned()))
         } else {
+            self.tried().add_link(link);
             let (address, invite) = Address::parse(link)?;
             (Some(address), invite)
         };
@@ -1389,7 +1504,7 @@ fn refusal(status: StatusCode, answer: &Value, wait: Option<Duration>) -> Option
 
 /// Browsers leave `Origin` out of some requests that other sites cause, but
 /// say where they come from in this header.
-async fn refuse_other_sites(request: Request, next: Next) -> Response {
+pub async fn refuse_other_sites(request: Request, next: Next) -> Response {
     let site = request.headers().get("sec-fetch-site");
     if site.is_some_and(|site| site != "same-origin" && site != "none") {
         return StatusCode::FORBIDDEN.into_response();
@@ -1823,11 +1938,13 @@ async fn read_log(
 mod tests {
     mod hauls;
     mod live;
+    mod reports;
     mod share;
 
     use super::*;
     use crate::{
-        Catalog, MobileShare, PhoneSharing, SharedPlan, TelemetryService, update::Updater,
+        Catalog, Feedback, MobileShare, PhoneSharing, Services, SharedPlan, TelemetryService,
+        update::Updater,
     };
     use axum::body::Body;
     use http_body_util::BodyExt;
@@ -1905,6 +2022,7 @@ mod tests {
         hold: Option<Arc<Notify>>,
         live: live::Script,
         hauls: hauls::Script,
+        reports: reports::Script,
     }
 
     #[derive(Clone)]
@@ -1978,6 +2096,11 @@ mod tests {
                 .unwrap_or_default()
                 .to_owned();
             let line = format!("{} {}", head.method, head.uri);
+            // Before the request is counted, so that nothing is waited for from
+            // there to the answer, unless that is held: a test that has seen a
+            // request may change the script for the next one.
+            let body = body.collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
             let (fault, hold) = {
                 let mut script = self.script();
                 script.seen.push(format!("{line} {token}"));
@@ -2005,17 +2128,18 @@ mod tests {
                 }
                 Some(Fault::Endless) => return Body::new(Endless(None)).into_response(),
             }
-            let body = body.collect().await.unwrap().to_bytes();
-            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
             let mut script = self.script();
             let account = (script.account.clone())
                 .unwrap_or_else(|| json!({"id": "a1", "name": "Mira", "role": "owner"}));
             if line == "GET /v1/status" {
                 let (min, max) = script.api.unwrap_or((1, 1));
-                return json_answer(
-                    200,
-                    json!({"name": "Test Org", "version": "0.1.0", "api": {"min": min, "max": max}}),
-                );
+                let mut answer = json!({"name": "Test Org", "version": "0.1.0",
+                    "api": {"min": min, "max": max}});
+                // Servers from before there were reports say nothing about them.
+                if let Some(takes) = script.reports.takes {
+                    answer["feedback"] = takes.into();
+                }
+                return json_answer(200, answer);
             }
             if line == "POST /v1/session" {
                 let refuse = |status, code: &str| {
@@ -2046,8 +2170,14 @@ mod tests {
             if !script.tokens.contains(&token) {
                 return json_answer(401, json!({"error": "signed_out", "message": "x"}));
             }
-            script.sent.push((line.clone(), body.clone()));
+            // The app says that by itself, at any time.
+            if line != "POST /v1/live/here" {
+                script.sent.push((line.clone(), body.clone()));
+            }
             if let Some(answer) = script.live.answer(&line, &token) {
+                return answer;
+            }
+            if let Some(answer) = script.reports.answer(&line, &body) {
                 return answer;
             }
             if let Some(answer) = script.hauls.answer(&line, &body, &account) {
@@ -2145,7 +2275,8 @@ mod tests {
         let catalog = Arc::new(Catalog::load().unwrap());
         let telemetry = TelemetryService::disconnected();
         let plan = SharedPlan::load(None);
-        let phone = crate::mobile_app(catalog.clone(), telemetry.clone(), &plan);
+        let feedback = Feedback::with(catalog.clone(), &plan, community, || None);
+        let phone = crate::mobile_app(catalog.clone(), telemetry.clone(), &plan, &feedback);
         let sharing = PhoneSharing {
             share: MobileShare::default(),
             mobile_app: phone.clone(),
@@ -2155,10 +2286,13 @@ mod tests {
             HOST.into(),
             catalog,
             telemetry,
-            &plan,
             sharing,
-            &Updater::new(),
-            community,
+            &Services {
+                shared_plan: &plan,
+                updater: &Updater::new(),
+                community,
+                feedback: &feedback,
+            },
         );
         (phone, desktop)
     }

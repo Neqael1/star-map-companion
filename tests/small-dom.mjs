@@ -19,7 +19,12 @@ class Element extends EventTarget {
     this.append(...nodes);
   }
   #insert(at, nodes) {
-    for (const node of nodes) if (node instanceof Element) node.parentElement = this;
+    for (const node of nodes) if (node instanceof Element) {
+      // A node that is somewhere else moves.
+      const before = node.parentElement?.children;
+      if (before?.includes(node)) before.splice(before.indexOf(node), 1);
+      node.parentElement = this;
+    }
     this.children.splice(at, 0, ...nodes);
   }
   append(...nodes) { this.#insert(this.children.length, nodes); }

@@ -1,5 +1,6 @@
 //! Accounts, sessions and invites in one SQLite file, and its backups. Ranks,
-//! hauls and the activity log, in the same file, have modules of their own.
+//! hauls, the activity log and feedback reports, in the same file, have modules
+//! of their own.
 //!
 //! `DATA_DIR` holds `community.db`, a folder `backups`, and
 //! `removed-accounts.txt`. The last one stays out of the backups on purpose: it
@@ -8,6 +9,7 @@
 //! players were let back in, so that such a database doesn't block them again.
 
 mod activity;
+mod feedback;
 mod hauls;
 mod presence;
 mod private;
@@ -35,6 +37,7 @@ use self::{
 };
 pub use self::{
     activity::Page,
+    feedback::Entry,
     hauls::{Board, Haul, NewHaul, Outcome, Progress},
     private::{KNOWN_DAYS, Login, Reset},
     ranks::{Permission, Permissions, ShownRank},
@@ -54,6 +57,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema-3.sql"),
     include_str!("schema-4.sql"),
     include_str!("schema-5.sql"),
+    include_str!("schema-6.sql"),
 ];
 
 /// The version since which members can appear offline.
@@ -747,8 +751,8 @@ impl Database {
         Ok(change.commit()?)
     }
 
-    /// Forget sessions, invites, closed hauls and what was done, once they have
-    /// run out.
+    /// Forget sessions, invites, closed hauls, what was done and which reports
+    /// were sent, once they have run out.
     pub fn tidy(&mut self, now: u64) -> Result<(), Problem> {
         self.connection.execute(
             "DELETE FROM sessions WHERE last_used_at < ?1 OR web_until <= ?2",
@@ -759,6 +763,7 @@ impl Database {
         private::tidy(&self.connection, now)?;
         activity::tidy(&self.connection, now)?;
         hauls::tidy(self, now)?;
+        feedback::tidy(&self.connection, now)?;
         // What was deleted can still be read in SQLite's log until it is emptied.
         let empty_log = "PRAGMA wal_checkpoint(TRUNCATE)";
         self.connection.query_row(empty_log, [], |_| Ok(()))?;
@@ -898,9 +903,10 @@ fn block(change: &Transaction, id: &str, by_owner: bool, now: u64) -> rusqlite::
 }
 
 /// Delete an account and all that belongs to it. Hauls outlast it, without its
-/// name. Returns how many there were.
+/// name, and so do feedback reports until they have arrived. Returns how many there were.
 fn delete_account(connection: &Connection, id: &str, now: u64) -> rusqlite::Result<usize> {
     hauls::forget_account(connection, id, now)?;
+    feedback::forget_account(connection, id)?;
     connection.execute("DELETE FROM accounts WHERE id = ?1", [id])
 }
 

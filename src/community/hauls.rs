@@ -8,7 +8,7 @@ pub mod progress;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::Duration,
 };
 
@@ -22,14 +22,14 @@ use hyper::body::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    sync::watch,
+    sync::{Mutex as AsyncMutex, watch},
     time::{Instant, sleep_until, timeout},
 };
 
 use super::{
     ApiError, Community, Key, RECHECK, Trouble, WHOLE, is_id,
     live::{Heard, wait_after},
-    plain,
+    plain, request,
     share::{changed, fingerprint},
     unexpected,
 };
@@ -40,6 +40,8 @@ use crate::{
 
 /// Without a live connection, the server is asked again no sooner than this.
 pub const ASK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 60_000 });
+/// News that others cause is fetched no more often than this.
+pub const NEWS_EVERY: Duration = Duration::from_millis(if cfg!(test) { 700 } else { 5_000 });
 /// For so long after the page has asked, news is fetched before it asks again.
 const INTEREST: Duration = Duration::from_secs(10 * 60);
 /// How long the page may wait for an answer that is on its way.
@@ -53,6 +55,13 @@ pub const CLOSED_LIMIT: usize = 500;
 pub const PART_LIMIT: usize = 200;
 pub const STOP_LIMIT: usize = 50;
 pub const ENTRY_LIMIT: usize = 50;
+/// The longest list the server can send has 250 hauls, with twelve places each
+/// and names that take four bytes for each letter: about 1.6 MB.
+const BOARD_LIMIT: u64 = 4 * 1024 * 1024;
+/// How many whole hauls are kept, and how much text they may have in all. A
+/// player can hold parts in 200 open hauls with up to 160 KB each.
+pub const WHOLE_LIMIT: usize = if cfg!(test) { 30 } else { 300 };
+pub const WHOLE_BYTES: usize = if cfg!(test) { 2 } else { 40 } * 1024 * 1024;
 /// How many places a summary names.
 const PLACES: usize = 6;
 
@@ -397,10 +406,16 @@ struct Data {
     /// Whole hauls by their ID: those that concern the player, and others that
     /// the page has looked at since the last list.
     whole: HashMap<String, Haul>,
+    /// How long each of them is.
+    lengths: HashMap<String, usize>,
     /// Those that came after the server was last asked for the list.
     fresh: HashSet<String>,
     /// Hauls that the plan still has, but the server hasn't.
     gone: HashSet<String>,
+    /// Those there was no room for.
+    left_out: HashSet<String>,
+    /// The last revision that the live connection told of.
+    heard: Option<u64>,
     /// When the page last wanted to know, and when the server was last asked.
     asked: Option<Instant>,
     tried: Option<Instant>,
@@ -447,11 +462,16 @@ impl Data {
             self.stream = heard.stream;
             self.rest = Rest::default();
             self.reports.retry();
+            if self.heard != heard.hauls {
+                // The server may have been restored from a backup.
+                self.reports.check_again();
+            }
         }
+        self.heard = heard.hauls;
         if heard.hauls.is_none() {
             self.phase = Phase::Unsupported;
             self.board = None;
-            self.whole.clear();
+            self.keep_whole(|_| false);
         } else if self.phase == Phase::Unsupported && self.rest.until.is_none() {
             self.phase = Phase::Loading;
         }
@@ -481,14 +501,15 @@ impl Data {
                     let mut open = self.board.iter().flat_map(|board| &board.open);
                     !self.whole.contains_key(id)
                         && !self.gone.contains(id)
+                        && !self.left_out.contains(id)
                         && !open.any(|haul| haul.id == *id)
                 };
-                let reason = self.dirty
-                    || self.phase != Phase::Ready
-                    || behind
-                    || planned.iter().any(unknown);
-                if !reason {
-                    return Due::Never;
+                if !self.dirty && self.phase == Phase::Ready {
+                    if !behind && !planned.iter().any(unknown) {
+                        return Due::Never;
+                    }
+                    // Many players can change something at the same time.
+                    at = at.max(self.tried.map(|tried| tried + NEWS_EVERY));
                 }
             }
             None => {
@@ -515,8 +536,25 @@ impl Data {
         if let Some(board) = &mut self.board {
             board.place(haul.summary(me));
         }
-        self.fresh.insert(haul.id.clone());
-        self.whole.insert(haul.id.clone(), haul.clone());
+        self.lengths.remove(&haul.id);
+        self.whole.remove(&haul.id);
+        let length = json!(haul).to_string().len();
+        if self.has_room(length) {
+            self.fresh.insert(haul.id.clone());
+            self.lengths.insert(haul.id.clone(), length);
+            self.whole.insert(haul.id.clone(), haul.clone());
+        }
+    }
+
+    /// Only a server that means harm could ever fill it.
+    fn has_room(&self, length: usize) -> bool {
+        self.whole.len() < WHOLE_LIMIT
+            && self.lengths.values().sum::<usize>() + length <= WHOLE_BYTES
+    }
+
+    fn keep_whole(&mut self, keep: impl Fn(&Haul) -> bool) {
+        self.whole.retain(|_, haul| keep(haul));
+        self.lengths.retain(|id, _| self.whole.contains_key(id));
     }
 }
 
@@ -527,6 +565,8 @@ pub struct Hauls {
     /// Told when the server has been asked for the list.
     answered: watch::Sender<()>,
     data: Mutex<Data>,
+    /// Held while something is saved, so that the last state is what stays.
+    saving: Arc<AsyncMutex<()>>,
 }
 
 impl Default for Hauls {
@@ -536,6 +576,7 @@ impl Default for Hauls {
             wake: watch::Sender::new(()),
             answered: watch::Sender::new(()),
             data: Mutex::default(),
+            saving: Arc::default(),
         }
     }
 }
@@ -581,6 +622,8 @@ enum Job {
     Board,
     /// Tell the server what the player has done.
     Progress,
+    /// Save what has to be told later, even while the server is slow.
+    Keep,
 }
 
 /// Everything that can give a job something to do.
@@ -617,11 +660,16 @@ async fn follow(community: Community, plan: SharedPlan, job: Job) {
     };
     loop {
         let again = match community.signed_in_as() {
+            _ if matches!(job, Job::Keep) => {
+                community.keep_settled().await;
+                None
+            }
             Some((key, me)) => {
                 let work = async {
                     match job {
                         Job::Board => community.keep_board(&key, &me).await,
                         Job::Progress => community.report_progress(&key, &me, &plan).await,
+                        Job::Keep => None,
                     }
                 };
                 tokio::select! {
@@ -635,9 +683,6 @@ async fn follow(community: Community, plan: SharedPlan, job: Job) {
                 None
             }
         };
-        if matches!(job, Job::Progress) {
-            community.keep_settled(&plan).await;
-        }
         ears.wait(again).await;
     }
 }
@@ -648,7 +693,7 @@ impl Community {
     pub fn haul(&self, plan: &SharedPlan) {
         if self.0.hauls.plan.set(plan.clone()).is_ok() {
             self.remember_settled(plan);
-            for job in [Job::Board, Job::Progress] {
+            for job in [Job::Board, Job::Progress, Job::Keep] {
                 tokio::spawn(follow(self.clone(), plan.clone(), job));
             }
         }
@@ -716,16 +761,20 @@ impl Community {
             data.tried = Some(Instant::now());
             match answer {
                 Ok((mut board, wanted)) => {
+                    let missing =
+                        |id: &String| !data.whole.contains_key(id) && !data.gone.contains(id);
+                    data.left_out = wanted.iter().filter(|id| missing(id)).cloned().collect();
                     // What came meanwhile may be newer than the list. Anything
                     // older would be wrong by now.
-                    data.whole.retain(|id, haul| {
-                        let mut listed = board.all().filter(|it| it.id == *id);
-                        wanted.contains(id)
-                            || (data.fresh.contains(id)
+                    let fresh = std::mem::take(&mut data.fresh);
+                    data.keep_whole(|haul| {
+                        let mut listed = board.all().filter(|it| it.id == haul.id);
+                        wanted.contains(&haul.id)
+                            || (fresh.contains(&haul.id)
                                 && listed.all(|it| it.version <= haul.version))
                     });
                     for haul in data.whole.values() {
-                        if data.fresh.contains(&haul.id) {
+                        if fresh.contains(&haul.id) {
                             board.place(haul.summary(me));
                         }
                     }
@@ -737,7 +786,7 @@ impl Community {
                 Err(trouble) if trouble.code() == "not_found" => {
                     data.phase = Phase::Unsupported;
                     data.board = None;
-                    data.whole.clear();
+                    data.keep_whole(|_| false);
                     data.rest.failed(Some(RECHECK));
                 }
                 Err(trouble) => {
@@ -758,10 +807,11 @@ impl Community {
         me: &str,
         planned: &HashSet<String>,
     ) -> Result<(Board, HashSet<String>), Trouble> {
-        let board: Board = self
-            .read(&key.address, Method::GET, "/v1/hauls", Some(key), None)
-            .await?;
-        let board = board.checked().ok_or_else(|| unexpected(&key.address))?;
+        let request = request(&key.address, Method::GET, "/v1/hauls", Some(key), None);
+        let asking = self.send(&key.address, Some(key), request, BOARD_LIMIT);
+        let board = serde_json::from_value::<Board>(asking.await?).ok();
+        let board = board.and_then(Board::checked);
+        let board = board.ok_or_else(|| unexpected(&key.address))?;
         let mut wanted: HashMap<String, Option<u64>> = HashMap::new();
         for haul in &board.open {
             let posted = haul.poster.as_ref().is_some_and(|poster| poster.id == me);
@@ -775,7 +825,16 @@ impl Community {
                 wanted.insert(id.clone(), listed.map(|haul| haul.version));
             }
         }
-        for (id, version) in &wanted {
+        if let Some(mut data) = self.hauls_for(key) {
+            let data = &mut *data;
+            let fresh = std::mem::take(&mut data.fresh);
+            data.keep_whole(|haul| wanted.contains_key(&haul.id) || fresh.contains(&haul.id));
+            data.fresh = fresh;
+        }
+        // Should there not be room for all, those in the plan matter most.
+        let mut order: Vec<_> = wanted.iter().collect();
+        order.sort_by_key(|(id, _)| (!planned.contains(*id), *id));
+        for (id, version) in order {
             let known = {
                 let Some(data) = self.hauls_for(key) else {
                     break;
@@ -784,6 +843,7 @@ impl Community {
                 // A closed haul doesn't change any more.
                 whole.is_some_and(|haul| version.map_or(!haul.is_open(), |it| haul.version >= it))
                     || data.gone.contains(id)
+                    || (whole.is_none() && !data.has_room(0))
             };
             if known {
                 continue;
@@ -793,9 +853,14 @@ impl Community {
                 break;
             };
             match answer {
-                Ok(haul) => data.learn(&haul, me),
+                Ok(haul) => {
+                    data.learn(&haul, me);
+                    if !data.whole.contains_key(id) {
+                        break;
+                    }
+                }
                 Err(trouble) if trouble.code() == "not_found" => {
-                    data.whole.remove(id);
+                    data.keep_whole(|haul| haul.id != *id);
                     data.gone.insert(id.clone());
                 }
                 Err(trouble) => return Err(trouble),
@@ -875,7 +940,8 @@ impl Community {
         let data = &mut *data;
         shown.state = data.phase;
         if let Some(plan) = self.0.hauls.plan.get() {
-            shown.unsent = data.unsent(&plan.flown(), &ours).count();
+            let flown = data.note_plan(plan);
+            shown.unsent = data.unsent(&flown, &ours).count();
         }
         if let Some(board) = &data.board {
             shown.revision = Some(board.revision);
@@ -917,6 +983,7 @@ impl Community {
         })?;
         let me = self.signed_in_as().map(|(_, me)| me).unwrap_or_default();
         let is_change = method != Method::GET;
+        let is_freed = method == Method::DELETE;
         let path = match id {
             Some(id) => format!("/v1/hauls/{id}{rest}"),
             None => "/v1/hauls".into(),
@@ -933,6 +1000,9 @@ impl Community {
         if let Some(mut data) = self.hauls_for(&key) {
             if let Ok(haul) = &answer {
                 data.learn(haul, &me);
+                if is_freed && let Some(plan) = self.0.hauls.plan.get() {
+                    data.give_back(plan, &fingerprint(&key.address, &me), haul);
+                }
             }
             // Also after a failure: something else may be so than the page shows.
             data.dirty |= is_change;
@@ -1102,4 +1172,38 @@ async fn close_haul(
     known(&[&id])?;
     let body = Some(json!(request));
     pass_on(community, Method::PUT, Some(id), "/close".into(), body).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_news_from_others_has_to_wait() {
+        let now = Instant::now();
+        let heard = |revision| {
+            Some(Heard {
+                stream: 1,
+                hauls: Some(revision),
+            })
+        };
+        let none = HashSet::new();
+        let mut data = Data {
+            asked: Some(now),
+            ..Data::default()
+        };
+        assert!(data.due(heard(5), &none) == Due::Now, "the first time");
+        data.phase = Phase::Ready;
+        data.tried = Some(now);
+        data.answered = Some((1, 5));
+        data.board = Some(Board {
+            revision: 5,
+            open: Vec::new(),
+            closed: Vec::new(),
+        });
+        assert!(data.due(heard(5), &none) == Due::Never);
+        assert!(data.due(heard(6), &none) == Due::At(now + NEWS_EVERY));
+        data.dirty = true;
+        assert!(data.due(heard(6), &none) == Due::Now, "the player did it");
+    }
 }

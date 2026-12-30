@@ -613,7 +613,8 @@ impl Community {
     /// The companion is closing.
     pub async fn close(&self) {
         self.0.share.on.send_replace(None);
-        let _ = timeout(LAST_WORD, self.stop_sharing()).await;
+        let stopping = timeout(LAST_WORD, self.stop_sharing());
+        let _ = tokio::join!(stopping, self.keep_settled());
     }
 
     async fn save_sharing(&self, account: Option<String>) -> Result<(), String> {

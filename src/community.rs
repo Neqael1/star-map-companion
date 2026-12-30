@@ -671,6 +671,18 @@ impl Community {
         key: Option<&Key>,
         body: Option<&Value>,
     ) -> Result<Value, Trouble> {
+        let request = request(address, method, path, key, body);
+        self.send(address, key, request, ANSWER_LIMIT).await
+    }
+
+    /// The same for a request that is ready, with another limit for the answer.
+    async fn send(
+        &self,
+        address: &Address,
+        key: Option<&Key>,
+        request: Option<(Uri, Request<Full<Bytes>>)>,
+        limit: u64,
+    ) -> Result<Value, Trouble> {
         let unreachable = || {
             Trouble::Unreachable(format!(
                 "Could not reach the community server at {}. Check the internet connection or try again later.",
@@ -678,8 +690,7 @@ impl Community {
             ))
         };
         let asking = async {
-            let (url, request) =
-                request(address, method, path, key, body).ok_or_else(|| unexpected(address))?;
+            let (url, request) = request.ok_or_else(|| unexpected(address))?;
             let response = https::send(&url, request)
                 .await
                 .map_err(|_| unreachable())?;
@@ -698,7 +709,7 @@ impl Community {
             }
             let wait = asked_to_wait(response.headers());
             let mut answer = Vec::new();
-            https::read_body(response, ANSWER_LIMIT, |piece| {
+            https::read_body(response, limit, |piece| {
                 answer.extend_from_slice(piece);
                 Ok::<_, ()>(())
             })
@@ -1301,7 +1312,11 @@ impl Community {
     }
 
     async fn delete_account(&self) -> Result<(), String> {
+        let account = self.account();
         self.act(Method::DELETE, "/v1/me", None).await?;
+        if let Some(account) = account {
+            self.forget_left(Some(&account)).await;
+        }
         {
             let mut state = self.state();
             state.session = None;
@@ -1326,6 +1341,7 @@ impl Community {
             state.server = None;
             state.message = None;
         }
+        self.forget_left(None).await;
         self.keep().await.map_err(str::to_owned)
     }
 }

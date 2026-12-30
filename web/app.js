@@ -18,6 +18,7 @@ import { createPlanSync } from "/plan-sync.js";
 import { bindCommunity } from "/community.js";
 import { ignoreHeldKeys } from "/community-hauls.js";
 import { describePlanner, rememberError, reportProblem, updateProblem } from "/feedback.js";
+import { updateNews } from "/update-news.js";
 import {
   answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, partNote, partOf, payDelivered, payEnded, payFinished, postKey, postReason, rewardText, tidyHauls, wholeQuestion,
 } from "/hauls.js";
@@ -2211,6 +2212,8 @@ function renderEarnings() {
 
 let runningVersion = null;
 let updateTimer;
+let saidUpdate = null; // The last version the player was told about.
+const updateNewsKey = "star-map-update-news";
 let reportedUpdate = ""; // What failed about the update, if the app can be at fault.
 
 function renderUpdate(status) {
@@ -2223,9 +2226,12 @@ function renderUpdate(status) {
   }
   const ready = phase === "installed";
   const available = phase === "available" || phase === "failed" && Boolean(latest) && latest !== version;
-  $("update-label").textContent = ready ? "Restart to update" : available ? "Update available" : "";
-  $("open-update").classList.toggle("quiet", !ready && !available);
-  $("open-update").setAttribute("aria-label", $("update-label").textContent || "App updates");
+  const label = ready ? "Restart to update" : available ? "Update available" : "";
+  $("update-label").textContent = label;
+  $("open-update").classList.toggle("quiet", !label);
+  $("open-update").setAttribute("aria-label", label || "App updates");
+  $("open-update").title = label || "App updates";
+  announceUpdate(status);
   const problem = updateProblem(status);
   if (problem && problem !== reportedUpdate) rememberError(problem);
   reportedUpdate = problem;
@@ -2248,9 +2254,31 @@ function renderUpdate(status) {
   $("auto-update").disabled = phase === "off" || !canInstall;
 }
 
+function toldUpdate() {
+  try {
+    return localStorage.getItem(updateNewsKey);
+  } catch {
+    return null;
+  }
+}
+
+/** Say once about each version that it is there, when the player can see it. It never takes the place of another message. */
+function announceUpdate(status) {
+  if (document.hidden || !$("toast").hidden || document.querySelector("dialog[open]")) return;
+  const news = updateNews(status, saidUpdate ?? toldUpdate());
+  if (!news) return;
+  try {
+    localStorage.setItem(updateNewsKey, news.key);
+  } catch {
+    // Without storage it is said again when the page is loaded again.
+  }
+  saidUpdate = news.key;
+  toast(news.text, openUpdates, "Show");
+}
+
 async function updateRequest(path = "", options) {
   clearTimeout(updateTimer);
-  let delay = 10 * 60_000;
+  let delay = 60_000; // The companion on this computer answers from memory.
   try {
     const response = await fetch("/api/update" + path, { cache: "no-store", ...options });
     const result = await response.json().catch(() => null);
@@ -2285,14 +2313,17 @@ async function restartForUpdate() {
   $("restart-update").disabled = false;
 }
 
+function openUpdates() {
+  hideToast();
+  $("update-dialog").showModal();
+  void updateRequest();
+}
+
 function bindUpdates() {
   $("open-update").hidden = pairedView || replayView;
   if (pairedView || replayView) return;
   const dialog = $("update-dialog");
-  $("open-update").addEventListener("click", () => {
-    dialog.showModal();
-    void updateRequest();
-  });
+  $("open-update").addEventListener("click", openUpdates);
   $("close-update").addEventListener("click", () => dialog.close());
   $("check-update").addEventListener("click", () => {
     $("update-status").textContent = "Checking…";
@@ -2306,6 +2337,10 @@ function bindUpdates() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ automatic: $("auto-update").checked }),
   }));
+  // Whoever comes back from the game is told at once.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && $("update-status").textContent !== "Restarting…") void updateRequest();
+  });
   void updateRequest();
 }
 

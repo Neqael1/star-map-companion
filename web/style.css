@@ -17,6 +17,7 @@
   --unload: #ffb45c;
   --jump: #a7b4ff;
   --danger: #ff8f84;
+  --news: #ff4d42;
   --sign: "Barlow Condensed", "Arial Narrow", "Segoe UI", system-ui, sans-serif;
   --control: 36px;
   --tabbar: 0px;
@@ -62,6 +63,8 @@ p:empty { display: none; }
 .button.quiet { background: none; color: var(--muted); padding-inline: 10px; }
 .button.quiet:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
 .button .icon { width: 18px; height: 18px; }
+.update-icon { position: relative; display: flex; }
+#open-update:not(.quiet) .update-icon::after { content: ""; position: absolute; top: -4px; right: -5px; width: 11px; height: 11px; border: 2px solid var(--panel); border-radius: 50%; background: var(--news); }
 .icon-button[aria-pressed=true] { background: var(--ink); color: var(--ground); }
 
 input:not([type=checkbox], [type=radio]), select, textarea {

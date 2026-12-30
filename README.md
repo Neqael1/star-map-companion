@@ -13,7 +13,7 @@ The app opens in your default browser and keeps running in the system tray when 
 
 ### Updates
 
-The app asks GitHub for a newer release shortly after it starts and every few hours after that. A new version is downloaded in the background, checked against the SHA-256 that GitHub publishes for it, and used the next time the app starts. It never restarts by itself. Restarting keeps your plan, but phones have to pair again. When one is ready, the update button at the top offers **Restart now**. Turn off **Install updates automatically** there to be told about updates without installing them. The version you had before is kept beside the app with `.previous` in its name.
+The app asks GitHub for a newer release shortly after it starts and every few hours after that. A new version is downloaded in the background, checked against the SHA-256 that GitHub publishes for it, and used the next time the app starts. It never restarts by itself. Restarting keeps your plan, but phones have to pair again. When one is ready, the update button at the top gets a red dot, a short message says so once, and the button offers **Restart now**. Turn off **Install updates automatically** there to be told about updates without installing them. The version you had before is kept beside the app with `.previous` in its name.
 
 If the app can't write to its own folder, it links to the release page instead. Set `STAR_MAP_NO_UPDATE=1` to turn update checks off. To go back a version, turn automatic updates off first. If the app is ever missing after a power cut during an update on Windows, rename `star-map-companion.previous.exe` back to `star-map-companion.exe`. Versions up to 0.5.0 can't update themselves, so install the next one by hand.
 

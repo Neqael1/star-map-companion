@@ -37,6 +37,8 @@ const state = {
   pins: {},
   // Whether to use the ship being flown, and the last one that was applied.
   autoShip: true, boarded: null,
+  // The start and the ship, if the player chose them by hand and not the game. Only those may be in a report.
+  chosenStart: null, chosenShip: null,
   earnings: [],
   // Contracts divided over several trips, as they were before, by mission id.
   splits: {},
@@ -259,6 +261,8 @@ function restore(saved) {
     state.earnings = Array.isArray(saved.earnings) ? saved.earnings : [];
     state.autoShip = saved.autoShip !== false;
     state.boarded = saved.boarded ?? null;
+    state.chosenStart = saved.chosenStart ?? null;
+    state.chosenShip = saved.chosenShip ?? null;
     state.missions = saved.missions.filter((mission) => mission && typeof mission.title === "string")
       .map(({ pickup, picked_up, delivery, delivered, ...mission }) => ({
         ...mission,
@@ -275,9 +279,9 @@ function restore(saved) {
 
 /** Everything about the plan that is saved and shared between devices. */
 function planData() {
-  const { start, end, ship, placements, missions, followGame, dismissedContract, pins, autoShip, boarded, earnings, splits, hauls } = state;
+  const { start, end, ship, placements, missions, followGame, dismissedContract, pins, autoShip, boarded, chosenStart, chosenShip, earnings, splits, hauls } = state;
   return {
-    start, end, ship, placements, missions, followGame, dismissedContract, pins, autoShip, boarded, earnings, splits,
+    start, end, ship, placements, missions, followGame, dismissedContract, pins, autoShip, boarded, chosenStart, chosenShip, earnings, splits,
     ...(hauls && { hauls }),
     dismissedHauls: [...state.dismissedHauls].slice(-MAX_DISMISSED),
   };
@@ -973,7 +977,9 @@ function renderTask(visit, action, loading, canFinish) {
   }
   // What the player typed in themselves isn't the app's mistake.
   if (unlisted && fromGame(mission)) {
-    controls.append(reportButton(mission, "cargo", "The cargo isn't listed. " + (isPickup ? "Pick up at " : "Deliver to ") + name(action.location) + "."));
+    // The place may only be known from telemetry, which isn't filled in for others.
+    const place = mission.telemetry ? "" : " " + (isPickup ? "Pick up at " : "Deliver to ") + name(action.location) + ".";
+    controls.append(reportButton(mission, "cargo", "The cargo isn't listed." + place));
   }
   if (controls.childElementCount) body.append(controls);
   task.append(body);
@@ -1424,9 +1430,10 @@ function renderMissions() {
   renderSelection();
 }
 
-function setStart(id) {
+function setStart(id, byHand = false) {
   if (!locations.has(id)) return;
   state.start = id;
+  state.chosenStart = byHand ? id : null;
   $("start").value = id;
   replan();
 }
@@ -1435,7 +1442,7 @@ function setManualStart(id) {
   if (!locations.has(id)) return;
   state.followGame = false;
   renderLocationFollow();
-  setStart(id);
+  setStart(id, true);
 }
 
 function followGameLocation() {
@@ -1802,8 +1809,9 @@ function editMission(mission) {
 }
 
 /** Plan with another ship. The space it has decides which order of stops works. */
-function setShip(id) {
+function setShip(id, byHand = false) {
   state.ship = $("cargo-ship").value = id;
+  state.chosenShip = byHand ? id : null;
   renderSelection();
   replan();
 }
@@ -1824,9 +1832,9 @@ function useFlownShip(vehicle) {
     toast("You're flying the " + ship.name + ", but your cargo is aboard the " + (ships.get(state.ship)?.name ?? "other ship") + ".",
       () => setShip(ship.id), "Use the " + ship.name);
   } else if (action === "switch") {
-    const before = state.ship;
+    const { ship: before, chosenShip } = state;
     setShip(ship.id);
-    toast("Now planning for the " + ship.name, before && (() => setShip(before)));
+    toast("Now planning for the " + ship.name, before && (() => setShip(before, before === chosenShip)));
   } else persist();
 }
 
@@ -2422,7 +2430,7 @@ function bind() {
     state.end = $("end-location").value;
     replan();
   });
-  $("cargo-ship").addEventListener("change", () => setShip($("cargo-ship").value));
+  $("cargo-ship").addEventListener("change", () => setShip($("cargo-ship").value, true));
   $("auto-ship").addEventListener("change", () => {
     state.autoShip = $("auto-ship").checked;
     state.boarded = null;

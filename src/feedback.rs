@@ -15,7 +15,7 @@ mod text;
 pub mod words;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -41,9 +41,10 @@ use crate::{
     game_log::{self, Recent},
     is_hauling_template, map_logged_mission,
     shared_plan::{Plan, SharedPlan},
+    telemetry::SHARED_TELEMETRY,
     update::REPOSITORY,
 };
-use plan::{Cleaner, contract_of, known_ship};
+use plan::{Cleaner, Logged, contract_of, known_ship};
 use text::{cut, length, short, written};
 use words::Words;
 
@@ -373,7 +374,8 @@ fn missing(haul: &LoggedHaul) -> String {
 fn fingerprint(kind: Kind, haul: Option<&LoggedHaul>, mission: Option<&Value>) -> Option<String> {
     let kind = json!(kind);
     let kind = kind.as_str()?;
-    let tracked = mission.and_then(|it| it["telemetry"]["definition"].as_str());
+    let tracked = mission.filter(|_| SHARED_TELEMETRY);
+    let tracked = tracked.and_then(|it| it["telemetry"]["definition"].as_str());
     let definition = haul.map(|haul| &*haul.definition);
     let definition = definition.filter(|it| !it.is_empty()).or(tracked)?;
     let known = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
@@ -409,6 +411,30 @@ impl Shared {
         plan::has_contract(&plan, id) || is_open()
     }
 
+    /// What the log says of the contracts in `plan` that were tracked, to tell it
+    /// from what only telemetry says. For a paired device it is as with `is_shown`.
+    fn logged(&self, side: Side, recent: &Recent, plan: &Plan) -> HashMap<String, Logged> {
+        let mut found = HashMap::new();
+        let mut wanted = plan::tracked_contracts(plan);
+        let own = self.plan.plan().unwrap_or_default();
+        for has_ended in [false, true] {
+            if SHARED_TELEMETRY || wanted.is_empty() {
+                break;
+            }
+            for logged in game_log::parse_lines_with(recent.text.lines(), has_ended) {
+                let is_open = !has_ended && is_hauling_template(&logged.template);
+                let is_shown = is_open || plan::has_contract(&own, &logged.id);
+                if wanted.contains(&*logged.id) && (side == Side::Computer || is_shown) {
+                    wanted.remove(&*logged.id);
+                    let id = logged.id.clone();
+                    let haul = map_logged_mission(&self.catalog, logged);
+                    found.insert(id, haul.into());
+                }
+            }
+        }
+        found
+    }
+
     /// Put a report together. Blocks while the game's log is read.
     fn make(
         &self,
@@ -430,7 +456,8 @@ impl Shared {
         let plan = plan.unwrap_or_default();
         let asked = request.mission.as_deref().filter(|id| !id.is_empty());
         let found = asked.and_then(|id| plan::find(&plan, id));
-        let mut cleaner = Cleaner::new(&self.catalog, &words);
+        let logged = self.logged(side, &recent, &plan);
+        let mut cleaner = Cleaner::new(&self.catalog, &words, &plan, &logged);
         let mission = found.map(|(mission, is_theirs)| cleaner.mission(mission, is_theirs));
         // One that isn't in the plan may still be in the log.
         let contract = match found {
@@ -457,6 +484,11 @@ impl Shared {
         let browser = request.browser.as_deref().unwrap_or_default();
         let browser = cut(&short(browser, 200), 200).to_owned();
         let some = |text: String| Some(text).filter(|text| !text.is_empty());
+        let ship = request.ship.as_deref().and_then(known_ship);
+        let ship = ship.filter(|ship| {
+            // Only together with the plan can be told who has chosen it.
+            SHARED_TELEMETRY || cleaner.ship().and_then(known_ship) == Some(*ship)
+        });
         let report = Report {
             format: FORMAT,
             id: crate::community::secret()
@@ -475,14 +507,10 @@ impl Shared {
                 browser: some(browser),
             },
             screen: some(screen),
-            ship: request
-                .ship
-                .as_deref()
-                .and_then(known_ship)
-                .map(str::to_owned),
+            ship: ship.map(str::to_owned),
             fingerprint: fingerprint(request.kind, haul.as_ref(), found.map(|it| it.0)),
             mission,
-            plan: request.with.plan.then(|| cleaner.plan(&plan)),
+            plan: request.with.plan.then(|| cleaner.plan()),
             errors: request.problems(&words),
             log,
             from: player.map(|name| short(&name, 64)),
@@ -494,6 +522,10 @@ impl Shared {
             ));
         }
         let left_out = [
+            (
+                cleaner.is_untracked,
+                "What comes from game telemetry, or may, is left out, such as your ship, where you are or the contract you track. Write it above if it matters.",
+            ),
             (
                 cleaner.is_cut,
                 "The plan is very long, so a part of it is left out.",

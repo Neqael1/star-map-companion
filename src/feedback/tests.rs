@@ -106,7 +106,8 @@ async fn a_report_has_what_was_asked_for_and_nothing_else() {
         "expected": "", "screen": "Missions <b>", "ship": "AEGS_Avenger_Titan",
         "browser": "Firefox 140\n", "device": "phone", "mission": "m1",
         "errors": [{"at": 1.5, "text": "At C:\\Users\\Jane\\x.log: gone"}, {"at": "x"}, null, 7],
-        "plan": {"start": "everus", "earnings": [1], "missions": [{"id": "m1", "title": "Small Haul",
+        "plan": {"start": "everus", "chosenStart": "everus", "ship": "avenger-titan",
+            "chosenShip": "avenger-titan", "earnings": [1], "missions": [{"id": "m1", "title": "Small Haul",
             "reward": 5, "pickups": [], "deliveries": [], "log": {"id": CONTRACT}}]},
         "with": {"plan": true, "log": true, "errors": true, "from": true},
     });
@@ -133,7 +134,7 @@ async fn a_report_has_what_was_asked_for_and_nothing_else() {
             "screen": "Missions b", "ship": "Aegis Avenger Titan",
             "fingerprint": "mission/aaaa-1/delivery-1-unknown",
             "mission": mission,
-            "plan": {"start": "everus", "end": "", "ship": "", "missions": [mission],
+            "plan": {"start": "everus", "end": "", "ship": "avenger-titan", "missions": [mission],
                 "splits": {}, "pins": {}},
             "errors": [{"at": 1, "text": "At [path]: gone"}],
             "log": {"contract": CONTRACT, "lines": null}, "from": null,
@@ -174,6 +175,60 @@ async fn a_report_can_be_about_a_contract_that_is_not_in_the_plan() {
         (&report["log"], &report["fingerprint"]),
         (&Value::Null, &Value::Null)
     );
+}
+
+/// Whether telemetry may go to others decides whether it is in a report. What is
+/// shown is what is saved, and what a public report is made from.
+#[tokio::test]
+async fn telemetry_is_only_in_a_report_if_it_may_be_shared() {
+    let rig = Rig::new();
+    let stop = |place: &str| json!({"location": place, "completed": false});
+    let telemetry = json!({"key": "k", "title": "Secret run", "definition": "SECRET-1",
+        "objective": "Take 3/8 SCU to Lorville", "completed": 3, "total": 8});
+    let request = json!({
+        "kind": "mission", "what": "x", "ship": "Aegis Avenger Titan", "mission": "m1",
+        "plan": {"start": "lorville", "ship": "avenger-titan", "missions": [
+            {"id": "m1", "title": "Secret run", "pickups": [], "deliveries": [stop("lorville")],
+                "telemetry": telemetry},
+            {"id": "m2", "title": "Small Haul", "pickups": [stop("area18")],
+                "deliveries": [stop("lorville")], "log": {"id": CONTRACT},
+                "telemetry": {"key": "l", "title": "Small Haul", "objective": "to Lorville"}},
+        ]},
+        "with": {"plan": true, "log": true},
+    });
+    let (_, answer) = rig.post(DRAFT, &request).await;
+    let report = &answer["report"];
+    let id = report["id"].as_str().unwrap();
+    let (_, file) = rig.get(&format!("/api/feedback/{id}/file")).await;
+    assert_eq!(file, *report);
+    let (_, public) = rig.get(&format!("/api/feedback/{id}/public")).await;
+    let public = decoded(public["url"].as_str().unwrap());
+    assert_eq!(public.contains("Titan"), SHARED_TELEMETRY);
+    let all = (report.to_string() + &public).to_lowercase();
+    for word in ["secret", "lorville", "titan", "telemetry"] {
+        assert_eq!(all.contains(word), SHARED_TELEMETRY, "{word}: {all}");
+    }
+    let left_out = answer["left_out"].as_array().unwrap();
+    assert_eq!(left_out.len(), usize::from(!SHARED_TELEMETRY));
+    // The log has this one as well: its title, and where the pickup is.
+    let logged = &report["plan"]["missions"][1];
+    assert_eq!(logged["title"], "Small Haul");
+    assert_eq!(logged["pickups"][0]["location"], "area18");
+    let fingerprint = if SHARED_TELEMETRY {
+        json!("mission/secret-1/not-in-log")
+    } else {
+        Value::Null
+    };
+    assert_eq!(report["fingerprint"], fingerprint);
+
+    // The ship can't be told from telemetry without the plan it was chosen in.
+    let mut request = request;
+    request["plan"]["chosenShip"] = json!("hammerhead");
+    let report = rig.draft(request.clone()).await;
+    assert_eq!(report["ship"].is_string(), SHARED_TELEMETRY);
+    request["plan"]["chosenShip"] = json!("avenger-titan");
+    let report = rig.draft(request).await;
+    assert_eq!(report["ship"], "Aegis Avenger Titan");
 }
 
 #[tokio::test]
@@ -374,6 +429,7 @@ async fn the_public_address_has_the_facts_and_is_never_too_long() {
         let report = rig
             .draft(
                 json!({"kind": "mission", "what": what, "expected": expected,
+                "plan": {"ship": "avenger-titan", "chosenShip": "avenger-titan"},
                 "ship": "avenger-titan", "browser": "\u{1f680}".repeat(100), "mission": CONTRACT,
                 "screen": "é".repeat(40), "with": {"plan": true, "log": true}}),
             )
@@ -583,7 +639,9 @@ async fn a_paired_device_gets_the_log_only_of_what_it_is_shown() {
         (&over, false),
     ] {
         // Asked for as it is, and through a plan that the device made up.
-        let made_up = json!({"missions": [mission(contract)]});
+        let mut made_up = json!({"missions": [mission(contract)]});
+        made_up["missions"][0]["title"] = json!("Small Haul");
+        made_up["missions"][0]["telemetry"] = json!({"title": "Small Haul"});
         for (mission, plan) in [(&**contract, Value::Null), ("m1", made_up)] {
             let body = json!({"kind": "mission", "what": "x", "mission": mission, "plan": plan,
                 "with": {"log": true}});
@@ -593,6 +651,10 @@ async fn a_paired_device_gets_the_log_only_of_what_it_is_shown() {
                 assert_eq!(log.is_object(), gets_it, "{contract} {mission}");
                 let read = draft["report"]["fingerprint"] == "mission/aaaa-1/delivery-1-unknown";
                 assert_eq!(read, gets_it, "{contract} {mission}");
+                // A title that is only known from telemetry says that the log lacks it.
+                let title = draft["report"]["mission"]["title"].as_str();
+                let is_kept = title.is_none_or(|title| title == "Small Haul");
+                assert_eq!(is_kept, gets_it || title.is_none() || SHARED_TELEMETRY);
             }
         }
     }

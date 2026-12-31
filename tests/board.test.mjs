@@ -157,7 +157,7 @@ screen("the board works where no hologram can be drawn", async () => {
 
 screen("models are read one after the other, the player's own first, and one that doesn't come holds up nobody", async () => {
   const reads = [];
-  const page = await board({ me: flying(), party: party(member("a", "ready"), member("b", "ready", { card: { ship: { id: "cyclone", name: "Tumbril Cyclone" }, state: "ready", at: 1 } })) }, {
+  const page = await board({ me: flying(), party: party(member("a", "ready"), member("b", "ready", { card: { ship: { id: "hammerhead", name: "Aegis Hammerhead" }, state: "ready", at: 1 } })) }, {
     loads: (model) => new Promise((done, fail) => reads.push({ model, done, fail })),
   });
   const read = () => reads.map(({ model }) => model);
@@ -167,9 +167,15 @@ screen("models are read one after the other, the player's own first, and one tha
   reads[0].fail(new Error("no model"));
   await page.loaded();
   assert.deepEqual(read().slice(1), ["/models/cutter.glb"]);
+  // Somebody has gone, and somebody else changed, before it was their turn.
+  const cyclone = (state) => member("c", state, { card: { ship: { id: "cyclone", name: "Tumbril Cyclone" }, state, at: 1 } });
+  await page.see({ party: party(member("a", "ready"), cyclone("need-help")) });
+  await page.see({ party: party(member("a", "ready"), cyclone("damaged")) });
   await page.wait(3000);
   await page.loaded();
   assert.deepEqual(read().slice(2), ["/models/cyclone.glb"]);
+  assert.equal(page.tiles.length, 3);
+  assert.equal(page.tiles[2].states[0].tone, "warning");
 });
 
 screen("without a ship it says why, and only the computer can connect the game", async () => {

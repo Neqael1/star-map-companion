@@ -336,6 +336,7 @@ body > main { grid-row: 3; }
 
 .board-share { display: grid; gap: 6px; summary { color: var(--muted); } details p { margin-top: 6px; } .switch { min-height: var(--control); } }
 .board-trouble { margin-bottom: 12px; color: var(--danger); font-weight: 600; font-size: 1.07rem; }
+.board-party > .note { margin-bottom: 12px; }
 .board-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 232px), 1fr)); gap: 12px; }
 .board-tile { display: grid; align-content: start; border: 1.5px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--panel); &[data-tone=danger] { border-color: var(--danger); } &[data-tone=warning] { border-color: var(--unload); } &[data-tone=offline] { opacity: .75; } }
 .board-tile-ship { height: 132px; background: radial-gradient(ellipse 60% 60% at 50% 55%, #1c3344, transparent), #0d1217; }
@@ -374,6 +375,10 @@ body > main { grid-row: 3; }
   background: var(--ink); color: var(--ground); font-weight: 500; box-shadow: 0 12px 32px #0008;
   button { &:focus-visible { outline-color: var(--ground); outline-offset: -2px; } min-height: 36px; margin-right: -10px; padding: 0 10px; border: 0; border-radius: 6px; background: none; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; &:hover { background: #0002; } }
 }
+
+/* On the status board, it leaves the buttons free that somebody in trouble needs. */
+[data-view=status] .toast { top: 64px; bottom: auto; }
+.board-alone .toast { top: 12px; }
 
 /* Dialogs */
 dialog { width: min(calc(100% - 32px), 560px); max-height: min(calc(100dvh - 32px), 860px); padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: inherit; overflow: hidden auto; overscroll-behavior: contain; scrollbar-color: var(--edge) transparent; }

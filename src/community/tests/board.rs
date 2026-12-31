@@ -180,7 +180,7 @@ async fn waiting_ends_with_a_change_after_a_while_and_with_the_app() {
     let (game, says) = TelemetryService::showing();
     says(true, None);
     let board = Board::new(&game, &Community::none());
-    let device = Device(board.routes().with_state(()));
+    let device = Device(board.routes(crate::feedback::Side::Computer).with_state(()));
     let known = device.board().await;
     tokio::time::pause();
     let started = Instant::now();
@@ -198,7 +198,7 @@ async fn waiting_ends_with_a_change_after_a_while_and_with_the_app() {
 
     // It is told of a change, and doesn't have to look for it.
     let board = Board::new(&game, &Community::none());
-    let device = Device(board.routes().with_state(()));
+    let device = Device(board.routes(crate::feedback::Side::Computer).with_state(()));
     let mut known = device.board().await;
     for (enabled, vitals, expected) in [
         (true, healthy(5), "live"),

@@ -704,6 +704,8 @@ pub async fn follow(community: Community) {
     let live = &community.0.live;
     loop {
         community.mend_stream();
+        // Whoever signs in next, there or elsewhere, gets a connection of their own.
+        community.0.line.hang_up();
         let Some(key) = community.current_key() else {
             live.forget();
             live.wake.notified().await;
@@ -741,6 +743,8 @@ async fn stay_connected(community: &Community, key: &Key) {
             }
         };
         live.lose();
+        // Whatever has happened to the stream may have happened to this too.
+        community.0.line.hang_up();
         failures = if started.elapsed() >= HEALTHY {
             1
         } else {
@@ -872,7 +876,8 @@ async fn say_here(community: &Community, key: &Key) -> Option<(StatusCode, Value
     let patience = community.0.patience;
     let path = "/v1/live/here";
     let (url, request) = request(&key.address, Method::POST, path, Some(key), None)?;
-    let sending = timeout(patience, https::send(&url, request));
+    let line = &community.0.line;
+    let sending = timeout(patience, line.send_within(&url, request, patience));
     let response = sending.await.ok()?.ok()?;
     Some((response.status(), read(response, patience).await?))
 }

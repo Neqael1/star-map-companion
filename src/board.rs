@@ -13,7 +13,7 @@ use axum::{
     Extension, Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Query},
-    http::header,
+    http::{StatusCode, header},
     middleware,
     response::IntoResponse,
     routing::{get, put},
@@ -28,6 +28,7 @@ use tokio::{
 use crate::{
     ApiError,
     community::{BoardParty, Card, Community, Contact, refuse_other_sites},
+    feedback::Side,
     telemetry::SHARED_TELEMETRY,
     telemetry_service::TelemetryService,
     vitals::Vitals,
@@ -39,6 +40,7 @@ const WAIT: Duration = Duration::from_secs(5);
 /// server has been gone for too long, so look now and then.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 const MAX_BODY_BYTES: usize = 4096;
+const ONLY_ON_THE_COMPUTER: &str = "Sharing your live status can only be switched on in the app on your computer. You can switch it off here at any time.";
 
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -99,7 +101,7 @@ impl Board {
     }
 
     /// For both the desktop and the paired devices.
-    pub fn routes<S: Clone + Send + Sync + 'static>(&self) -> Router<S> {
+    pub fn routes<S: Clone + Send + Sync + 'static>(&self, side: Side) -> Router<S> {
         Router::new()
             .route("/api/board", get(read_board))
             .route("/api/board/card", put(change_card))
@@ -107,6 +109,7 @@ impl Board {
             .route("/api/hulls", get(read_hulls))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .layer(middleware::from_fn(refuse_other_sites))
+            .layer(Extension(side))
             .layer(Extension(self.clone()))
     }
 
@@ -211,8 +214,14 @@ struct SharingRequest {
 
 async fn change_sharing(
     Extension(board): Extension<Board>,
+    Extension(side): Extension<Side>,
     Json(request): Json<SharingRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    // Whoever holds a paired phone isn't always the one whose computer it is.
+    if SHARED_TELEMETRY && request.on && side == Side::Paired {
+        let answer = json!({"error": ONLY_ON_THE_COMPUTER, "code": "only_on_computer"});
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(answer)));
+    }
     board.0.community.share_vitals(request.on).await?;
     Ok(Json(board.look().1))
 }

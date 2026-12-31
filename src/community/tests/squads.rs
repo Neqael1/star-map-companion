@@ -217,8 +217,30 @@ async fn neither_a_phone_nor_another_site_can_share() {
         let response = router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), expected, "{site}");
         let on = expected == StatusCode::OK;
-        assert_eq!(settings::shares_as(&app.file).is_some(), on);
+        assert_eq!(settings::shares_place_as(&app.file).is_some(), on);
     }
+}
+
+#[tokio::test]
+async fn what_was_agreed_to_before_the_pause_does_not_count_afterwards() {
+    let fake = Fake::live(&state_with(squads(json!(null)))).await;
+    let mut app = App::new("share-long-ago");
+    app.sign_in(&fake).await;
+    let kept = fs::read_to_string(&app.file).unwrap();
+    let mut kept: Value = serde_json::from_str(&kept).unwrap();
+    // As 0.13 leaves it for this account. No version in between has ever run.
+    kept["shares_as"] = json!(app.community.account().unwrap());
+    fs::write(&app.file, kept.to_string()).unwrap();
+    app.restart();
+    assert!(!fs::read_to_string(&app.file).unwrap().contains("shares_as"));
+    app.community.start();
+    let (game, say) = TelemetryService::scripted();
+    app.community.share(&game);
+    say(at_lorville("Mule"), Duration::ZERO);
+    app.in_party().await;
+    sleep(A_WHILE).await;
+    assert_eq!(app.live().await["share"]["on"], false);
+    assert_eq!(fake.seen(STATUS), 0);
 }
 
 #[cfg(not(feature = "shared-telemetry"))]
@@ -228,17 +250,21 @@ async fn nothing_is_shared_whatever_was_chosen_before() {
     let mut app = App::new("paused-chosen");
     app.sign_in(&fake).await;
     let mira = app.community.account();
-    settings::set_shares_as(&app.file, mira.clone()).unwrap();
+    settings::set_shares_place_as(&app.file, mira.clone()).unwrap();
     app.restart();
     app.community.start();
     // Whoever wants to share again one day has to say so then.
-    assert!(!fs::read_to_string(&app.file).unwrap().contains("shares_as"));
+    assert!(
+        !fs::read_to_string(&app.file)
+            .unwrap()
+            .contains("shares_place_as")
+    );
     let (game, say) = TelemetryService::scripted();
     app.community.share(&game);
     say(at_lorville("Mule"), Duration::ZERO);
     app.in_party().await;
     // Not even if it gets into the file while the app runs.
-    settings::set_shares_as(&app.file, mira).unwrap();
+    settings::set_shares_place_as(&app.file, mira).unwrap();
     let problem = app.refused("PUT", SHARE, json!({"on": true})).await;
     assert_eq!(problem, PAUSED);
     let answer = app.act("PUT", SHARE, json!({"on": false})).await;

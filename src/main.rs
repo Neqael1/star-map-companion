@@ -1198,7 +1198,7 @@ fn mobile_app(
         .route("/api/mobile-telemetry", get(telemetry_status))
         .layer(Extension(telemetry))
         .merge(shared_plan.routes())
-        .merge(board.routes())
+        .merge(board.routes(Side::Paired))
         .merge(feedback.routes(Side::Paired))
         .with_state(catalog)
 }
@@ -1249,7 +1249,7 @@ fn desktop_app(
         .layer(Extension(telemetry))
         .layer(Extension(sharing))
         .merge(services.shared_plan.routes())
-        .merge(services.board.routes())
+        .merge(services.board.routes(Side::Computer))
         .merge(services.feedback.routes(Side::Computer))
         .with_state(catalog)
         .layer(middleware::from_fn_with_state(host, check_host))

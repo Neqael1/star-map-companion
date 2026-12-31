@@ -6,7 +6,10 @@ use super::{
     squads::{SHARE, STATUS},
     *,
 };
-use crate::vitals::Vitals;
+use crate::{
+    community::share::{VITALS_AGAIN, VITALS_LONGEST, VITALS_PATIENCE},
+    vitals::Vitals,
+};
 
 const SENT: &str = "PUT /v1/live/vitals";
 
@@ -78,7 +81,7 @@ async fn playing(name: &str, fake: &Fake) -> (App, [Device; 2], Says) {
 async fn sharing(name: &str, fake: &Fake) -> (App, [Device; 2], Says) {
     let (app, devices, says) = playing(name, fake).await;
     says(true, vitals(hammerhead(90)));
-    assert_eq!(devices[0].shares(true).await["sharing"], true);
+    assert_eq!(devices[1].shares(true).await["sharing"], true);
     fake.is_told_vitals(hammerhead(90)).await;
     fake.shows_vitals(hammerhead(90));
     (app, devices, says)
@@ -97,7 +100,7 @@ async fn vitals_are_sent_only_once_the_player_agrees_and_only_they_are() {
     assert_eq!(fake.seen(SENT), 0);
     ship(false).await;
 
-    let board = phone.shares(true).await;
+    let board = desktop.shares(true).await;
     assert_eq!(board["sharing"], true);
     assert_eq!(desktop.board().await["sharing"], true);
     fake.is_told_vitals(hammerhead(90)).await;
@@ -123,9 +126,9 @@ async fn vitals_are_sent_only_where_they_are_taken() {
     for (name, party_there) in [("none", json!(null)), ("old", squads(json!(null)))] {
         let fake = Fake::live(&state_with(party_there)).await;
         let name = format!("vitals-{name}");
-        let (_app, [phone, _], says) = playing(&name, &fake).await;
+        let (_app, [_, desktop], says) = playing(&name, &fake).await;
         says(true, vitals(hammerhead(90)));
-        phone.shares(true).await;
+        desktop.shares(true).await;
         sleep(A_WHILE).await;
         assert_eq!(fake.seen(SENT), 0, "{name}");
         fake.say(&state_with(party()));
@@ -159,9 +162,126 @@ async fn the_party_is_told_the_last_of_many_changes_and_nothing_twice() {
 }
 
 #[tokio::test]
+async fn vitals_that_stay_the_same_are_sent_again_now_and_then() {
+    let fake = Fake::live(&state_with(party())).await;
+    let (_app, [_, desktop], _says) = sharing("vitals-same", &fake).await;
+    let (started, before) = (Instant::now(), fake.vitals().len());
+    let repeats = async |count: usize| {
+        let again = async || {
+            // A stream that says nothing would be opened again, and that is told.
+            fake.say("{\"type\":\"ping\"}\n");
+            fake.vitals().len() >= before + count
+        };
+        eventually("again", again).await;
+        let least = VITALS_AGAIN * count as u32 - A_WHILE;
+        let waited = started.elapsed();
+        assert!((least..least + A_WHILE * 2).contains(&waited), "{waited:?}");
+    };
+    repeats(1).await;
+    // Also if the server has forgotten them meanwhile.
+    fake.shows_vitals(Value::Null);
+    repeats(2).await;
+    assert_eq!(fake.opened(), 1);
+    assert!(fake.vitals().iter().all(|it| *it == hammerhead(90)));
+    desktop.shares(false).await;
+    let sent = fake.vitals().len();
+    sleep(VITALS_AGAIN + A_WHILE).await;
+    assert_eq!(fake.vitals().len(), sent);
+}
+
+#[tokio::test]
+async fn new_vitals_get_there_soon_after_a_disturbance() {
+    let fake = Fake::live(&state_with(party())).await;
+    let (_app, _devices, says) = sharing("vitals-trouble", &fake).await;
+    for (health, count) in [(80, 14), (70, 3)] {
+        let before = fake.seen(SENT);
+        if count > 10 {
+            fake.script().live.vitals = Some(Fault::Status(502, "gone"));
+        } else {
+            fake.fault(Some(Fault::Silent));
+        }
+        says(true, vitals(hammerhead(health)));
+        let tries = async || {
+            // The stream itself is fine.
+            fake.say("{\"type\":\"ping\"}\n");
+            fake.seen(SENT) >= before + count
+        };
+        eventually(&format!("{count} tries"), tries).await;
+        fake.script().live.vitals = None;
+        fake.fault(None);
+        let started = Instant::now();
+        let sent = fake.vitals().len();
+        eventually("sent", async || fake.vitals().len() > sent).await;
+        let longest = VITALS_PATIENCE + VITALS_LONGEST + A_WHILE;
+        assert!(started.elapsed() < longest, "{:?}", started.elapsed());
+        assert_eq!(fake.vitals().last(), Some(&hammerhead(health)));
+    }
+}
+
+#[tokio::test]
+async fn vitals_do_not_need_a_connection_each() {
+    let fake = Fake::live(&state_with(party())).await;
+    let (app, _devices, says) = sharing("vitals-line", &fake).await;
+    let (sent, opened) = (fake.vitals().len(), fake.script().connections);
+    for health in 0..20 {
+        says(true, vitals(hammerhead(health)));
+        fake.is_told_vitals(hammerhead(health)).await;
+    }
+    let sent = fake.vitals().len() - sent;
+    let opened = fake.script().connections - opened;
+    // What else the app says there may need one at the same moment.
+    assert!(sent >= 20 && opened <= sent / 3, "{opened} for {sent}");
+
+    // It ends with the stream, after a sleep for example, and with the sign-in.
+    let line = &app.community.0.line;
+    assert!(line.is_open());
+    fake.fault(Some(Fault::Busy(300)));
+    fake.hang_up();
+    eventually("lost", async || app.live().await["connected"] == false).await;
+    sleep(A_WHILE).await;
+    assert!(!line.is_open());
+    fake.fault(None);
+    let (app, _devices, says) = sharing("vitals-line-out", &fake).await;
+    says(true, vitals(hammerhead(1)));
+    let line = &app.community.0.line;
+    eventually("open", async || line.is_open()).await;
+    let out = json!({"everywhere": false});
+    app.act("POST", "/api/community/sign-out", out).await;
+    sleep(A_WHILE).await;
+    assert!(!line.is_open());
+}
+
+#[tokio::test]
+async fn a_phone_can_only_switch_it_off() {
+    let fake = Fake::live(&state_with(party())).await;
+    let (app, [phone, desktop], says) = playing("vitals-phone", &fake).await;
+    says(true, vitals(hammerhead(90)));
+    let refused = async || {
+        let (status, answer) = phone.send("PUT", SHARING, r#"{"on": true}"#).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(answer["code"], "only_on_computer");
+        assert!(
+            answer["error"]
+                .as_str()
+                .unwrap()
+                .contains("on your computer")
+        );
+    };
+    refused().await;
+    assert_eq!(desktop.board().await["sharing"], false);
+    assert_eq!(settings::shares_vitals_as(&app.file), None);
+    desktop.shares(true).await;
+    fake.is_told_vitals(hammerhead(90)).await;
+    phone.shares(false).await;
+    assert_eq!(fake.vitals().last(), Some(&Value::Null));
+    refused().await;
+    assert_eq!(settings::shares_vitals_as(&app.file), None);
+}
+
+#[tokio::test]
 async fn whoever_could_not_stop_sharing_vitals_is_told_so() {
     let fake = Fake::live(&state_with(party())).await;
-    let (app, [phone, _], _says) = sharing("vitals-stuck", &fake).await;
+    let (app, [phone, desktop], _says) = sharing("vitals-stuck", &fake).await;
     fake.script().live.vitals = Some(Fault::Status(500, "oops"));
     let body = json!({"on": false}).to_string();
     let (status, answer) = phone.send("PUT", SHARING, &body).await;
@@ -181,7 +301,7 @@ async fn whoever_could_not_stop_sharing_vitals_is_told_so() {
     fake.script().live.vitals = None;
     eventually("back", async || app.live().await["connected"] == true).await;
 
-    phone.shares(true).await;
+    desktop.shares(true).await;
     fake.is_told_vitals(hammerhead(90)).await;
     fake.fault(Some(Fault::Status(502, "gone")));
     let out = json!({"everywhere": false});
@@ -209,8 +329,8 @@ async fn closing_the_app_takes_the_vitals_back_and_so_does_the_next_start() {
 #[tokio::test]
 async fn nobody_agrees_without_an_account() {
     let app = App::new("vitals-nobody");
-    let [phone, _] = devices(&app, TelemetryService::disconnected());
-    let (status, answer) = phone.send("PUT", SHARING, r#"{"on": true}"#).await;
+    let [_, desktop] = devices(&app, TelemetryService::disconnected());
+    let (status, answer) = desktop.send("PUT", SHARING, r#"{"on": true}"#).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(answer["code"], "signed_out");
 }

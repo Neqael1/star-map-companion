@@ -19,7 +19,7 @@ use axum::{
     routing::{get, post, put},
 };
 use hyper::body::Bytes;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex as AsyncMutex, watch},
@@ -27,7 +27,7 @@ use tokio::{
 };
 
 use super::{
-    ApiError, Community, Key, RECHECK, Trouble, WHOLE, is_id,
+    ApiError, Community, Key, RECHECK, Trouble, WHOLE, finish_or_trouble, is_id,
     live::{Heard, wait_after},
     plain, request,
     share::{changed, fingerprint},
@@ -1065,18 +1065,7 @@ impl Community {
         rest: &str,
         body: Option<&Value>,
     ) -> Result<Haul, Trouble> {
-        let key = self.key().await.map_err(|message| {
-            let gone = self.state().session.is_none();
-            if gone {
-                Trouble::Refused {
-                    code: "signed_out".into(),
-                    message,
-                    wait: None,
-                }
-            } else {
-                Trouble::Unreachable(message)
-            }
-        })?;
+        let key = self.key_or_trouble().await?;
         let me = self.signed_in_as().map(|(_, me)| me).unwrap_or_default();
         let is_change = method != Method::GET;
         let is_freed = method == Method::DELETE;
@@ -1084,9 +1073,7 @@ impl Community {
             Some(id) => format!("/v1/hauls/{id}{rest}"),
             None => "/v1/hauls".into(),
         };
-        let asking = self.ask(&key.address, method, &path, Some(&key), body);
-        let answer = asking.await;
-        self.note(&key, answer.as_ref().err()).await;
+        let answer = self.act_with(&key, method, &path, body).await;
         let answer = answer.and_then(|answer| {
             let haul = serde_json::from_value::<Haul>(answer).ok();
             haul.and_then(|haul| haul.checked(&me))
@@ -1131,7 +1118,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
 type HaulAnswer = Result<Json<Haul>, ApiError>;
 
 /// The page has to tell some refusals from others, so they come with their code.
-fn refuse(trouble: Trouble) -> ApiError {
+pub fn refuse(trouble: Trouble) -> ApiError {
     let code = match trouble.code() {
         "" => "unreachable".into(),
         code => code.to_owned(),
@@ -1152,23 +1139,28 @@ async fn pass_on(
         let asking = community.ask_about_haul(method, id.as_deref(), &rest, body.as_ref());
         asking.await
     };
-    let answer = tokio::spawn(work).await.unwrap_or_else(|_| {
-        let message = "The companion could not finish this. Try again.";
-        Err(Trouble::Unreachable(message.into()))
-    });
-    answer.map(Json).map_err(refuse)
+    finish_or_trouble(work).await.map(Json).map_err(refuse)
 }
 
 /// An ID goes into a path, so it must not be able to lead anywhere else.
-fn known(ids: &[&str]) -> Result<(), ApiError> {
+pub fn known_ids(ids: &[&str]) -> Result<(), ApiError> {
     if ids.iter().all(|id| is_id(id)) {
         return Ok(());
     }
-    Err(refuse(Trouble::Refused {
-        code: "not_found".into(),
-        message: "This haul doesn't exist any more.".into(),
-        wait: None,
-    }))
+    let message = "This haul doesn't exist any more.";
+    Err(refuse(Trouble::refused("not_found", message)))
+}
+
+/// What came with a request that can do without. What can't be read must not
+/// count as nothing: it may have been said to prevent something.
+pub fn read_if_any<T: DeserializeOwned>(request: &[u8]) -> Result<Option<T>, ApiError> {
+    if request.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice(request).map_err(|_| {
+        let message = "The companion didn't understand this request.";
+        refuse(Trouble::refused("bad_request", message))
+    })
 }
 
 async fn read_hauls(Extension(community): Extension<Community>) -> Json<Shown> {
@@ -1180,7 +1172,7 @@ async fn read_haul(
     Extension(community): Extension<Community>,
     Path(id): Path<String>,
 ) -> HaulAnswer {
-    known(&[&id])?;
+    known_ids(&[&id])?;
     pass_on(community, Method::GET, Some(id), String::new(), None).await
 }
 
@@ -1207,11 +1199,8 @@ async fn post_haul(
 ) -> HaulAnswer {
     let body = json!(haul);
     if body.to_string().len() > POST_LIMIT {
-        return Err(refuse(Trouble::Refused {
-            code: "bad_request".into(),
-            message: "This haul is too big for the server. Post it in two halves.".into(),
-            wait: None,
-        }));
+        let message = "This haul is too big for the server. Post it in two halves.";
+        return Err(refuse(Trouble::refused("bad_request", message)));
     }
     pass_on(community, Method::POST, None, String::new(), Some(body)).await
 }
@@ -1220,7 +1209,7 @@ async fn claim_part(
     Extension(community): Extension<Community>,
     Path((id, part)): Path<(String, String)>,
 ) -> HaulAnswer {
-    known(&[&id, &part])?;
+    known_ids(&[&id, &part])?;
     let rest = format!("/parts/{part}/claim");
     pass_on(community, Method::POST, Some(id), rest, None).await
 }
@@ -1236,22 +1225,9 @@ async fn free_part(
     Path((id, part)): Path<(String, String)>,
     request: Bytes,
 ) -> HaulAnswer {
-    known(&[&id, &part])?;
-    let claim = if request.is_empty() {
-        None
-    } else {
-        // What can't be read must not free the part of whoever has it now.
-        let request = serde_json::from_slice::<Option<FreeRequest>>(&request);
-        let request = request.map_err(|_| {
-            refuse(Trouble::Refused {
-                code: "bad_request".into(),
-                message: "The companion didn't understand this request.".into(),
-                wait: None,
-            })
-        })?;
-        request.and_then(|request| request.claim)
-    };
-    claim.iter().try_for_each(|claim| known(&[claim]))?;
+    known_ids(&[&id, &part])?;
+    let claim = read_if_any::<FreeRequest>(&request)?.and_then(|request| request.claim);
+    claim.iter().try_for_each(|claim| known_ids(&[claim]))?;
     let body = claim.map(|claim| json!({ "claim": claim }));
     let rest = format!("/parts/{part}/claim");
     pass_on(community, Method::DELETE, Some(id), rest, body).await
@@ -1267,7 +1243,7 @@ async fn close_haul(
     Path(id): Path<String>,
     Json(request): Json<CloseRequest>,
 ) -> HaulAnswer {
-    known(&[&id])?;
+    known_ids(&[&id])?;
     let body = Some(json!(request));
     pass_on(community, Method::PUT, Some(id), "/close".into(), body).await
 }

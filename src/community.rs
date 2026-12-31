@@ -350,6 +350,15 @@ enum Trouble {
 }
 
 impl Trouble {
+    /// Refused without asking the server.
+    fn refused(code: &str, message: impl Into<String>) -> Self {
+        Self::Refused {
+            code: code.into(),
+            message: message.into(),
+            wait: None,
+        }
+    }
+
     fn into_message(self) -> String {
         match self {
             Self::Unreachable(message) | Self::Refused { message, .. } => message,
@@ -1418,12 +1427,35 @@ impl Community {
         )
     }
 
+    /// The same for a page that has to tell the reasons from each other.
+    async fn key_or_trouble(&self) -> Result<Key, Trouble> {
+        self.key().await.map_err(|message| {
+            let gone = self.state().session.is_none();
+            if gone {
+                Trouble::refused("signed_out", message)
+            } else {
+                Trouble::Unreachable(message)
+            }
+        })
+    }
+
     /// Ask something as the signed-in player.
     async fn act(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, String> {
         let key = self.key().await?;
-        let answer = self.ask(&key.address, method, path, Some(&key), body).await;
-        self.note(&key, answer.as_ref().err()).await;
+        let answer = self.act_with(&key, method, path, body).await;
         answer.map_err(Trouble::into_message)
+    }
+
+    async fn act_with(
+        &self,
+        key: &Key,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, Trouble> {
+        let answer = self.ask(&key.address, method, path, Some(key), body).await;
+        self.note(key, answer.as_ref().err()).await;
+        answer
     }
 
     async fn delete_account(&self) -> Result<(), String> {
@@ -1608,14 +1640,24 @@ fn refused(message: String) -> ApiError {
     api_error(StatusCode::UNPROCESSABLE_ENTITY, message)
 }
 
+const UNFINISHED: &str = "The companion could not finish this. Try again.";
+
 /// Run `work` to its end even if the page that asked for it is closed.
 async fn finish<T: Send + 'static>(
     work: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> Result<T, ApiError> {
     tokio::spawn(work)
         .await
-        .unwrap_or_else(|_| Err("The companion could not finish this. Try again.".into()))
+        .unwrap_or_else(|_| Err(UNFINISHED.into()))
         .map_err(refused)
+}
+
+/// The same for a page that has to tell the reasons from each other.
+async fn finish_or_trouble<T: Send + 'static>(
+    work: impl Future<Output = Result<T, Trouble>> + Send + 'static,
+) -> Result<T, Trouble> {
+    let unfinished = |_| Err(Trouble::Unreachable(UNFINISHED.into()));
+    tokio::spawn(work).await.unwrap_or_else(unfinished)
 }
 
 #[derive(Deserialize)]

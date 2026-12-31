@@ -5,6 +5,7 @@ mod cards;
 mod hauls;
 mod squads;
 mod status;
+mod vitals;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -19,13 +20,19 @@ use tokio::{
     time::Instant,
 };
 
-pub use self::{cards::Card, hauls::Expected, status::Status};
+pub use self::{
+    cards::Card,
+    hauls::Expected,
+    status::Status,
+    vitals::{Known, ToldVitals, Vitals},
+};
 use self::{
     cards::ShownCard,
     hauls::{ForHaul, HaulParty},
     squads::Squad,
 };
 use crate::{
+    live::SHARED_TELEMETRY,
     problem::Problem,
     secrets::Hash,
     store::{new_code, read_code},
@@ -60,6 +67,9 @@ type SquadChanges = Allowance<120, 5>;
 type HaulParties = Allowance<10, 10>;
 /// How often a member may show their party another card.
 type Cards = Allowance<20, 2>;
+/// How often an app may say how its player is doing. Some more at once, because
+/// not every request takes the same time to get here.
+type VitalsSent = Allowance<10, 1>;
 
 type Id = Arc<str>;
 
@@ -79,6 +89,8 @@ pub struct Opened {
     pub ended: oneshot::Receiver<Infallible>,
     /// Told when only the reader's party has something new.
     pub news: Arc<Notify>,
+    /// Told when there is something new about how somebody in it is doing.
+    pub vitals: Arc<Notify>,
 }
 
 struct Stream {
@@ -86,6 +98,7 @@ struct Stream {
     /// When its app last said that it is there. Browsers aren't asked to.
     heard: Option<Instant>,
     news: Arc<Notify>,
+    vitals: Arc<Notify>,
     /// Dropped to end the stream.
     _open: oneshot::Sender<Infallible>,
 }
@@ -100,6 +113,7 @@ struct Device {
     online_until: Option<Instant>,
     /// What it shares with the party.
     status: Option<Arc<Status>>,
+    vitals: Option<Arc<Vitals>>,
 }
 
 impl Device {
@@ -181,6 +195,7 @@ impl Member {
                 streams: Vec::new(),
                 online_until: None,
                 status: None,
+                vitals: None,
             });
             self.devices.len() - 1
         });
@@ -233,6 +248,7 @@ impl InParty {
 }
 
 struct Party {
+    number: u64,
     code: String,
     leader: Id,
     /// The one who has been there longest comes first.
@@ -259,6 +275,8 @@ pub struct ShownMember {
 /// A party as its members see it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ShownParty {
+    #[serde(skip)]
+    number: u64,
     code: String,
     leader: Id,
     /// Those it is for.
@@ -266,11 +284,18 @@ pub struct ShownParty {
     squads: Vec<Squad>,
     /// Tells apps that this server takes cards.
     cards: bool,
+    /// And that it takes how a player is doing.
+    #[serde(skip_serializing_if = "is_false")]
+    vitals: bool,
     members: Vec<ShownMember>,
 }
 
-/// All that a stream tells. It must stay the same for whoever may not know what
-/// has changed, because nothing is sent then.
+fn is_false(is: &bool) -> bool {
+    !is
+}
+
+/// All that a stream tells, but for how the party is doing. It must stay the
+/// same for whoever may not know what has changed, because nothing is sent then.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct State {
     #[serde(rename = "type")]
@@ -315,6 +340,7 @@ pub struct Hub {
     squad_changes: SquadChanges,
     haul_parties: HaulParties,
     cards: Cards,
+    vitals: VitalsSent,
     /// Numbers streams and parties.
     count: u64,
     /// The revision of all hauls.
@@ -334,6 +360,7 @@ impl Hub {
                 // Another device may keep the member online, but not this.
                 if device.gone_at().is_some_and(|at| at <= now) {
                     device.status = None;
+                    device.vitals = None;
                 }
             }
             member.offline_since = if member.is_online(now) {
@@ -363,6 +390,7 @@ impl Hub {
         self.squad_changes.settle(now);
         self.haul_parties.settle(now);
         self.cards.settle(now);
+        self.vitals.settle(now);
     }
 
     /// When time alone will change something. Only right after `settle`.
@@ -370,7 +398,8 @@ impl Hub {
         let devices = || self.members.values().flat_map(|member| &member.devices);
         let heard = devices().flat_map(|device| device.streams.iter().filter_map(|it| it.heard));
         let silent = heard.map(|at| at + SILENCE);
-        let sharing = devices().filter(|device| device.status.is_some());
+        let shares = |device: &Device| device.status.is_some() || device.vitals.is_some();
+        let sharing = devices().filter(|device| shares(device));
         let gone = sharing.filter_map(Device::gone_at);
         silent.chain(gone).chain(self.next_to_leave()).min()
     }
@@ -430,11 +459,12 @@ impl Hub {
             member.close(*oldest, now);
         }
         let (open, ended) = oneshot::channel();
-        let news = Arc::new(Notify::new());
+        let (news, vitals) = <(Arc<Notify>, Arc<Notify>)>::default();
         let stream = Stream {
             number,
             heard: (!who.web).then_some(now),
             news: news.clone(),
+            vitals: vitals.clone(),
             _open: open,
         };
         member.device(who).streams.push(stream);
@@ -442,6 +472,7 @@ impl Hub {
             number,
             ended,
             news,
+            vitals,
         })
     }
 
@@ -475,6 +506,7 @@ impl Hub {
                 for device in member.devices.iter_mut().filter(|device| has_ended(device)) {
                     device.session = None;
                     device.status = None;
+                    device.vitals = None;
                     if !device.streams.is_empty() {
                         device.streams.clear();
                         device.online_until = Some(now + GRACE);
@@ -572,11 +604,13 @@ impl Hub {
             card: member.card.clone(),
         });
         ShownParty {
+            number: party.number,
             code: party.code.clone(),
             leader: party.leader.clone(),
             hauls: party.hauls.iter().map(|haul| haul.id.clone()).collect(),
             squads: party.squads.clone(),
             cards: true,
+            vitals: SHARED_TELEMETRY,
             members: members.collect(),
         }
     }
@@ -609,6 +643,15 @@ impl Hub {
             ))
     }
 
+    /// All open streams of the members of this party.
+    fn streams_of(&self, number: u64) -> impl Iterator<Item = &Stream> {
+        let members = self.parties.get(&number).into_iter();
+        let members = members.flat_map(|party| &party.members);
+        let members = members.filter_map(|member| self.members.get(&member.id));
+        let devices = members.flat_map(|member| &member.devices);
+        devices.flat_map(|device| &device.streams)
+    }
+
     pub fn party(&self, account: &str) -> Result<ShownParty, Problem> {
         let number = self.own(account)?;
         let party = self.parties.get(&number).ok_or(Problem::NotFound)?;
@@ -630,6 +673,7 @@ impl Hub {
         self.leave(&who.account, now);
         let number = self.number();
         let party = Party {
+            number,
             code: self.unused_code(),
             leader: who.account.clone(),
             members: vec![InParty::new(who.account.clone(), name)],
@@ -693,6 +737,7 @@ impl Hub {
         let left = member.and_then(|member| {
             // It was only meant for this party.
             member.forget_status();
+            member.forget_vitals();
             member.party.take()
         });
         let Some(number) = left else {

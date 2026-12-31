@@ -4,7 +4,7 @@
 use tokio::time::{Instant as Clock, sleep};
 
 use super::{
-    live::{Connected, GRACE, Person, SECOND, Stream, sorted},
+    live::{Connected, GRACE, Person, SECOND, Stream, agreed, sorted},
     *,
 };
 use crate::live::SHARED_TELEMETRY;
@@ -110,7 +110,11 @@ async fn a_party_sees_ships_places_and_squads_as_agreed() {
             "id": person.id, "name": name, "online": true, "squad": squad, "status": status,
         })
     };
-    let party = |squads: Value, members: [Value; 2]| json!({ "code": code, "leader": ada.id, "hauls": [], "squads": squads, "cards": true, "members": members });
+    let party = |squads: Value, members: [Value; 2]| {
+        agreed(
+            json!({ "code": code, "leader": ada.id, "hauls": [], "squads": squads, "cards": true, "members": members }),
+        )
+    };
     let expected = party(
         json!([
             { "id": red, "name": "Red", "lead": null },
@@ -394,6 +398,12 @@ async fn while_sharing_is_off_nothing_is_taken_or_shown() {
     assert_eq!(refused.header("retry-after"), "3600");
     // To take back what may have been shared before is always possible.
     community.share(bo, Value::Null).await;
+    // The same goes for how the player is doing.
+    let vitals = json!({ "vehicle": null, "player": { "health": 100 } });
+    let refused = community.send_vitals(bo, vitals).await;
+    refused.is_error(403, "sharing_off");
+    assert_eq!(refused.header("retry-after"), "3600");
+    community.tell_vitals(bo, Value::Null).await;
     stream.is_quiet(SECOND * 5).await;
     // Squads are chosen by the players, so they stay.
     let red = community.new_squad(ada, "Red").await;
@@ -475,6 +485,14 @@ async fn what_is_shared_is_never_written_down() {
     community
         .show(ada, json!({ "ship": null, "state": "ready" }))
         .await;
+    let vitals = json!({ "player": { "health": 100 } });
+    let answer = community.send_vitals(ada, vitals).await;
+    assert_eq!(
+        answer.status == StatusCode::NO_CONTENT,
+        SHARED_TELEMETRY,
+        "{}",
+        answer.text
+    );
     assert_eq!(written(), before);
 }
 

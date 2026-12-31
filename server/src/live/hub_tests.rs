@@ -960,6 +960,27 @@ fn the_largest_party_fits_into_a_line_that_the_app_reads() {
         let at = 4_000_000_000;
         let shown = clock.hub.show_card(&member.account, shown, at, now);
         shown.unwrap();
+        let percent = 100;
+        let vitals = json!({
+            "vehicle": {
+                "name": widest(80), "class": widest(80), "kind": "ground", "health": percent,
+                "shields": { "level": percent, "faces": vec![percent; 4] },
+                "warnings": [
+                    "missile", "hit", "proximity", "power", "weapons", "thrusters", "shields",
+                    "cooling", "quantum", "radar",
+                ],
+                "decoys": 9999, "noise": 9999, "weapons": { "ready": 9999, "total": 9999 },
+                "landed": false, "mode": "stealth",
+                "quantum": { "state": "traveling", "destination": widest(80), "eta": 86_400 },
+            },
+            "player": {
+                "health": percent, "oxygen": percent, "hunger": percent, "thirst": percent,
+                "condition": "downed", "seat": "gunner",
+            },
+        });
+        let vitals = Some(serde_json::from_value(vitals).unwrap());
+        let shared = clock.hub.share_vitals(&member.session, vitals, now);
+        shared.unwrap();
     }
     // For as many hauls as it can be, and with a part of all there can be, each
     // with a party.
@@ -987,6 +1008,10 @@ fn the_largest_party_fits_into_a_line_that_the_app_reads() {
     assert_eq!(state.haul_parties.len(), 160);
     let line = serde_json::to_vec(&state).unwrap().len();
     assert!(line < 256 * 1024, "{line}");
+    let (told, known) = (ToldVitals::default(), state.known());
+    let news = clock.hub.vitals_for(&who(0).account, &told, &known);
+    let line = serde_json::to_vec(&news.unwrap()).unwrap().len();
+    assert!((50 * 1024..256 * 1024).contains(&line), "{line}");
 }
 
 #[test]

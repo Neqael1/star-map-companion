@@ -288,13 +288,19 @@ as "need help" or "repairing". Players choose both themselves in the app, and no
 comes from the game. A card stays while its player is in the party, also through a short break
 of the connection, and is gone with leaving it. This works from version 0.10.0 of the server on.
 
-Since the same version, **nothing that the game itself says about a player is
-shared with others**. Before, the members of a party could show each other which ship they
-control and where they are. That is switched off for now, because the terms for the game's
-telemetry don't say clearly whether players may share it with each other, even if all of them
-want to. It may come back in a later version once RSI has confirmed that. The server refuses
+Since the same version, **nothing that the game itself says about a player is shared with
+others**, except in the [hauls](#hauls) they post. Before, the members of a party could show each
+other which ship they control and where they are. That is switched off for now: RSI's terms for
+developers seem to let an app pass on what it reads from the game only where RSI says so, and it
+hasn't said yet whether players may share it with each other, even if all of them want to. It
+may come back in a later version once RSI has confirmed that. The server refuses
 it from every app, and shows nobody any of it. Apps from 0.10.0 to 0.13.0 in which a player has
 it turned on say "Your party doesn't see them yet. Trying…", and ask again every 15 minutes.
+
+The server can also pass on how the members of a party and their ships are doing, such as
+health and shields. That is part of the same switch, so it is off in every release too. The
+server would hold only the latest of it, in memory and never in the database or a log, until
+the player stops sharing it, leaves the party, signs out or is offline.
 
 The server knows who is connected, since when, who is in which party and squad, which
 hauls a party is for, whom its leader removed, and the latest card of each member. It holds
@@ -624,6 +630,10 @@ With version 0.8.0, members can also claim and fly [hauls](#hauls) on the
 With version 0.9.0, members can start a [party for a haul](#a-party-for-a-haul). It changes
 nothing in the database either.
 
+With version 0.10.0, the members of a party can show each other a
+[card](#who-is-online-and-parties), and can't share their ship and location from the game any
+more, at least for now. It changes nothing in the database either.
+
 ## Backups
 
 The server makes a backup every night (after midnight UTC, or later if it was
@@ -640,14 +650,14 @@ incomplete. The files in `backups` are always whole.
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.9.0 restore
+     ghcr.io/neqael1/star-map-server:0.10.0 restore
    ```
 
 3. Run the same command again with the name of the one you want at the end:
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.9.0 restore community-2026-12-27-001500.db
+     ghcr.io/neqael1/star-map-server:0.10.0 restore community-2026-12-27-001500.db
    ```
 
 4. **Start** the app.

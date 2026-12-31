@@ -858,6 +858,7 @@ impl Community {
         app.other_limit = Limiter::new(slow(OTHER_CLIENT), slow(OTHER_NETWORK));
         app.here_limit = Limiter::new(slow(HERE_CLIENT), slow(HERE_NETWORK));
         app.status_limit = Limiter::new(slow(HERE_CLIENT), slow(HERE_NETWORK));
+        app.vitals_limit = Limiter::new(slow(VITALS_CLIENT), slow(VITALS_NETWORK));
     }
 }
 
@@ -1020,7 +1021,11 @@ async fn nobody_is_waited_for_long() {
         let answer = send("POST /v1/invites", token).await;
         assert_eq!(answer, (status, error.into(), 0));
     }
-    for what in ["POST /v1/hauls/a/party", "PUT /v1/live/card"] {
+    for what in [
+        "POST /v1/hauls/a/party",
+        "PUT /v1/live/card",
+        "PUT /v1/live/vitals",
+    ] {
         let answer = send(what, STATE).await;
         assert_eq!(answer, (401, "signed_out".into(), 0), "{what}");
     }
@@ -1034,6 +1039,7 @@ async fn nobody_is_waited_for_long() {
         ("DELETE /v1/hauls/a/parts/b/claim", &member, 5),
         ("POST /v1/hauls/a/party", &member, 5),
         ("PUT /v1/live/card", &member, 5),
+        ("PUT /v1/live/vitals", &member, 5),
     ] {
         let answer = send(what, token).await;
         assert_eq!(answer, (408, "too_slow".into(), seconds), "{what}");

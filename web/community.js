@@ -71,10 +71,11 @@ export function describe(status) {
 }
 
 /**
- * For `locate`, `showPlace` and `onMap`, see createCommunityLive, and for `plan` createCommunityHauls.
- * `haulsChanged` is told when what can be done with missions changes. Returns the hauls, or null where there are none.
+ * For `locate`, `showPlace` and `onMap`, see createCommunityLive, and for `plan`, `offers` and `storage` createCommunityHauls.
+ * `haulsChanged` is told when what can be done with missions changes. Returns the hauls, or null where
+ * there are none.
  */
-export function bindCommunity({ hidden, locate, showPlace, onMap, plan, haulsChanged }) {
+export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, storage, haulsChanged }) {
   const $ = (id) => document.getElementById(id);
   const open = $("open-community");
   open.hidden = hidden;
@@ -274,7 +275,20 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, haulsCha
 
   const panel = createCommunityPanel({ root: $("community-panels"), call, recheck: () => check(true), settled: keepFocus, hasHauls: () => hauls.canPost() });
   const hauls = createCommunityHauls({
-    root: $("community-hauls"), dialog: $("post-dialog"), call, settled: keepFocus, plan,
+    root: $("community-hauls"), dialog: $("post-dialog"), call, settled: keepFocus, plan, offers, storage,
+    party: {
+      news: () => live.news(),
+      forHaul: (id, expect) => live.forHaul(id, expect),
+      look: () => live.look(),
+      mark: () => live.mark(),
+      knows: (mark) => live.knows(mark),
+      show() {
+        section = "online";
+        render();
+        $("community-party-title").focus({ preventScroll: true });
+        $("community-party-title").scrollIntoView({ block: "start" });
+      },
+    },
     changed() {
       if (status) render();
       haulsChanged();
@@ -287,6 +301,8 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, haulsCha
   });
   const live = createCommunityLive({
     root: $("community-live"), opener: open, call, changed: () => status && render(), settled: keepFocus, locate, onMap,
+    haulTitle: (id) => hauls.titleOf(id), lookForHauls: () => hauls.look(), openHaul: (id) => hauls.open(id), heard: () => hauls.partyChanged(),
+    announce: (news) => plan.tell(news),
     showPlace(id) {
       dialog.close();
       showPlace(id);

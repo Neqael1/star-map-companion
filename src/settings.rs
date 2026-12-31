@@ -51,6 +51,10 @@ pub struct HaulProgress {
     /// Where something else has been sent since, and may have got there or not.
     #[serde(default)]
     pub sending: Places,
+    /// Where the plan had a finished stop once, but hasn't any more. The server
+    /// may be restored to when it was.
+    #[serde(default, skip_serializing_if = "Places::is_empty")]
+    pub undone: Places,
     /// What still has to be sent although the mission isn't in the plan any more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left: Option<Progress>,
@@ -61,6 +65,12 @@ pub struct HaulProgress {
 pub struct Places {
     pub pickups: BTreeSet<String>,
     pub deliveries: BTreeSet<String>,
+}
+
+impl Places {
+    pub fn is_empty(&self) -> bool {
+        self.pickups.is_empty() && self.deliveries.is_empty()
+    }
 }
 
 /// The community server the player used last. Its key is never kept here.
@@ -475,5 +485,53 @@ mod tests {
         let replacing = load_or_replace(&file);
         assert!(!replacing.auto_update && replacing.shares_as.is_none());
         assert_eq!(fs::read_to_string(&file).unwrap(), "{");
+    }
+
+    #[test]
+    fn version_0_12_can_read_what_is_kept_of_hauls() {
+        #[derive(Deserialize)]
+        struct Then {
+            #[serde(flatten)]
+            claim: Claim,
+            revision: u64,
+            #[serde(default)]
+            epoch: String,
+            #[serde(flatten)]
+            done: Places,
+            #[serde(default)]
+            sending: Places,
+            #[serde(default)]
+            left: Option<Progress>,
+        }
+        let file = file("hauls-then");
+        let places = |place: &str| Places {
+            pickups: BTreeSet::from([place.into()]),
+            deliveries: BTreeSet::new(),
+        };
+        let mut kept = HaulProgress {
+            claim: Claim {
+                server: "s".into(),
+                id: "h1".into(),
+                part: "p1".into(),
+                claim: "c1".into(),
+            },
+            revision: 5,
+            epoch: "e1".into(),
+            done: places("everus"),
+            sending: places("lorville"),
+            undone: places("baijini"),
+            left: None,
+        };
+        set_haul_progress(&file, vec![kept.clone()]).unwrap();
+        assert_eq!(haul_progress(&file), [kept.clone()]);
+        let then = &load_from(&file).unwrap().haul_progress;
+        let then: Then = serde_json::from_value(serde_json::json!(then[0])).unwrap();
+        assert_eq!((then.claim, then.revision), (kept.claim.clone(), 5));
+        assert_eq!((then.epoch.as_str(), then.left), ("e1", None));
+        assert_eq!((&then.done, &then.sending), (&kept.done, &kept.sending));
+        // Nothing new is in the file as long as there is nothing to say.
+        kept.undone = Places::default();
+        set_haul_progress(&file, vec![kept]).unwrap();
+        assert!(!fs::read_to_string(&file).unwrap().contains("undone"));
     }
 }

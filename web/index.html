@@ -217,6 +217,7 @@
           <button type="button" id="log-set-location" class="button" hidden>Set game location</button>
         </div>
         <label class="select-all" id="select-all-row" hidden><input type="checkbox" id="select-missions"><span id="mission-count"></span></label>
+        <ul id="haul-offers" class="haul-offers" aria-label="Parts of hauls that aren't in your plan" hidden></ul>
         <ul id="mission-list" class="missions"></ul>
         <div id="missions-empty" class="empty" hidden>
           <h3>No missions yet</h3>
@@ -430,6 +431,7 @@
           <div id="community-party" class="community-block" hidden>
             <p class="note">Members of this community can join with this code.</p>
             <div class="community-party-code"><strong id="community-party-code"></strong><button type="button" id="community-party-copy" class="button" aria-label="Copy the party code">Copy</button></div>
+            <div id="community-party-hauls" class="community-party-hauls" role="group" aria-labelledby="community-party-title" hidden></div>
           </div>
           <div id="community-share" class="community-block" hidden>
             <label class="switch"><input type="checkbox" role="switch" id="community-share-on" aria-describedby="community-share-state community-share-note">Share my ship and location with my party</label>
@@ -468,6 +470,7 @@
           <div class="telemetry-controls"><button type="button" id="community-haul-back" class="button">Back to all hauls</button></div>
           <h3 id="community-haul-title" tabindex="-1"></h3>
           <div id="community-haul-facts"></div>
+          <div id="community-haul-party" class="community-haul-party"></div>
           <ol id="community-haul-parts" class="community-haul-parts" aria-label="Parts"></ol>
           <div id="community-haul-actions" class="telemetry-controls"></div>
         </section>

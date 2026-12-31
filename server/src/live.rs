@@ -1,6 +1,6 @@
 //! The live connection: a stream that tells a member who is online, how their
-//! party is doing and that there is something new about hauls, as soon as that
-//! changes.
+//! party is doing, that there is something new about hauls and which of theirs
+//! have a party, as soon as that changes.
 //!
 //! All of it is in memory only and gone when the server stops. Who appears
 //! offline must not be given away, not even by a stream that says something at
@@ -10,7 +10,7 @@
 mod hub;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -35,13 +35,13 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 
-use self::hub::{Hub, Opened, ShownParty, State as Told, Status, Who};
+use self::hub::{Expected, Hub, Opened, ShownParty, State as Told, Status, Who};
 use crate::{
     caller::Caller,
     problem::Problem,
     serve::Stay,
     store::{Account, Database},
-    web::{App, Id, body},
+    web::{App, Id, body, body_if_any},
 };
 
 /// Streams at once, of everyone together. With the other connections this stays
@@ -105,10 +105,30 @@ impl Live {
         result
     }
 
-    /// Changes of hauls have reached this number. Everybody may know that. It
-    /// moves nothing else, so that nobody learns more from it.
-    pub fn tell_hauls(&self, revision: u64) {
-        if self.hub().tell_hauls(revision) {
+    /// Tell how many changes of hauls there have been, which everybody may know,
+    /// and whom those with a party concern now. That moves nothing else, so that
+    /// nobody learns more from it.
+    ///
+    /// The caller holds the database, so no haul can get a party meanwhile. What
+    /// can't be read now is told with the next change.
+    pub fn follow_hauls(&self, database: &Database) {
+        let revision = database.haul_revision().unwrap_or_default();
+        let with_party = {
+            let hub = self.hub();
+            if revision <= hub.hauls() {
+                return;
+            }
+            hub.hauls_with_party()
+        };
+        let concerns: Result<HashMap<_, HashSet<_>>, _> = with_party
+            .into_iter()
+            .filter_map(|haul| {
+                let concerned = database.concerned_by_open_haul(&haul).transpose()?;
+                Some(concerned.map(|concerned| (haul, concerned)))
+            })
+            .collect();
+        if let Ok(concerns) = concerns {
+            self.hub().tell_hauls(revision, concerns);
             self.changed.send_replace(());
         }
     }
@@ -146,8 +166,7 @@ impl Live {
     /// Something in the database has changed. The caller still holds it, so no
     /// stream can open meanwhile with a session that is just ending.
     pub fn follow_changes(&self, database: &mut Database) {
-        // What can't be read now is told with the next change.
-        self.tell_hauls(database.haul_revision().unwrap_or_default());
+        self.follow_hauls(database);
         let new_password = database.take_new_password();
         let (accounts, sessions, has_parties) = {
             let hub = self.hub();
@@ -196,6 +215,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/v1/party/members/{id}", delete(remove_from_party))
         .route("/v1/party/members/{id}/squad", put(put_in_squad))
         .route("/v1/party/leader", put(make_leader))
+        .route("/v1/hauls/{id}/party", post(enter_party_for_haul))
         .route("/v1/party/squads", post(make_squad))
         .route(
             "/v1/party/squads/{id}",
@@ -457,11 +477,13 @@ async fn set_status(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Do `work` with the caller's party. It is told their name as others see it.
-async fn in_party<T: Send + 'static>(
+/// Do `work` for a caller who may be in a party. It is told their name as others
+/// see it, and holds the database, so that nothing can change there before the
+/// party does.
+async fn with_app<T: Send + 'static>(
     app: &App,
     caller: Caller,
-    work: impl FnOnce(&mut Hub, &Who, String, Instant) -> Result<T, Problem> + Send + 'static,
+    work: impl FnOnce(&Database, &Live, &Who, String) -> Result<T, Problem> + Send + 'static,
 ) -> Result<T, Problem> {
     let live = app.store().live().clone();
     let web = matches!(caller, Caller::Web(_));
@@ -472,9 +494,28 @@ async fn in_party<T: Send + 'static>(
         let who = who(database, &account, session, web)?;
         let names = database.shown_names()?;
         let name = names.get(&account.id).cloned().unwrap_or(account.name);
-        live.change(|hub, now| work(hub, &who, name, now))
+        work(database, &live, &who, name)
     })
     .await
+}
+
+/// Do `work` with the caller's party. It is told their name as others see it.
+async fn in_party<T: Send + 'static>(
+    app: &App,
+    caller: Caller,
+    work: impl FnOnce(&mut Hub, &Who, String, Instant) -> Result<T, Problem> + Send + 'static,
+) -> Result<T, Problem> {
+    with_app(app, caller, move |_, live, who, name| {
+        live.change(|hub, now| work(hub, who, name, now))
+    })
+    .await
+}
+
+/// The party that somebody is in after a change.
+fn party_after(hub: &mut Hub, who: &Who, now: Instant) -> Result<ShownParty, Problem> {
+    // Somebody who just came may count as offline only from now on.
+    hub.settle(now);
+    hub.party(&who.account)
 }
 
 /// Do `work`, and answer with the party the caller is in then.
@@ -485,9 +526,7 @@ async fn change_party(
 ) -> Result<Json<ShownParty>, Problem> {
     in_party(app, caller, move |hub, who, name, now| {
         work(hub, who, name, now)?;
-        // Somebody who just came may count as offline only from now on.
-        hub.settle(now);
-        hub.party(&who.account)
+        party_after(hub, who, now)
     })
     .await
     .map(Json)
@@ -516,6 +555,35 @@ async fn join_party(
         hub.join(who, name, &code, now)
     })
     .await
+}
+
+#[derive(Default, Deserialize)]
+struct Entering {
+    #[serde(default, deserialize_with = "some")]
+    expect: Option<Expected>,
+}
+
+/// No code is needed for this: whom the haul concerns is asked in the database.
+async fn enter_party_for_haul(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Id(id): Id,
+    request: Request,
+) -> Result<Json<ShownParty>, Problem> {
+    app.may_ask(caller, |_| Ok(())).await?;
+    if matches!(caller, Caller::Web(_)) {
+        return Err(NOT_FOR_BROWSERS);
+    }
+    let Entering { expect } = body_if_any(request).await?;
+    with_app(&app, caller, move |database, live, who, name| {
+        let concerns = database.concerned_by_haul(&id, &who.account)?;
+        live.change(|hub, now| {
+            hub.enter_for_haul(who, name, &id, concerns, expect, now)?;
+            party_after(hub, who, now)
+        })
+    })
+    .await
+    .map(Json)
 }
 
 async fn leave_party(State(app): State<Arc<App>>, caller: Caller) -> Result<StatusCode, Problem> {

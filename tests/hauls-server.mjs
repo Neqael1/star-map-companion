@@ -140,3 +140,68 @@ export function reportProgress(community, me, plan) {
     community.progress(me, id, part, { claim, pickups: done("pickups"), deliveries: done("deliveries") });
   }
 }
+
+/**
+ * The app of a member between the plan that its pages share and the community: what was last settled between the two is
+ * what tells the player's own marks from those made elsewhere.
+ */
+export function companion(community, me, plan) {
+  const settled = new Map();
+  const flown = () => {
+    const claims = new Map();
+    for (const { haul, pickups, deliveries } of app.plan.missions) {
+      const stored = haul?.server === community.server && community.hauls.get(haul.id);
+      const part = stored && stored.parts.find((it) => it.id === haul.part && it.claim === haul.claim);
+      if (!part) continue;
+      if (!claims.has(haul.claim)) claims.set(haul.claim, { haul, stored, part, stops: new Map() });
+      const { stops } = claims.get(haul.claim);
+      for (const [key, list] of [["pickups", pickups], ["deliveries", deliveries]]) {
+        for (const { location, completed } of list) stops.set(key + " " + location, Boolean(completed) && (stops.get(key + " " + location) ?? true));
+      }
+    }
+    return claims;
+  };
+  const theirs = (part, stop) => {
+    const [key, place] = stop.split(" ");
+    return part[key].filter((it) => it.place.id === place).every(({ done }) => done);
+  };
+  const last = (claim, stop) => settled.get(claim + " " + stop) ?? false;
+  let shared = plan;
+  const app = {
+    get plan() { return shared; },
+    /** It looks at every plan that a page sends, so it knows what the plan said in between. */
+    set plan(next) {
+      shared = next;
+      app.news();
+    },
+    /** What it tells a page that asks. */
+    news() {
+      const elsewhere = [];
+      for (const [claim, { haul, part, stops }] of flown()) {
+        const marks = { pickups: {}, deliveries: {} };
+        for (const [stop, ours] of stops) {
+          if (ours === theirs(part, stop)) settled.set(claim + " " + stop, ours);
+          else if (ours === last(claim, stop)) marks[stop.split(" ")[0]][stop.split(" ")[1]] = !ours;
+        }
+        if (Object.values(marks).some((it) => Object.keys(it).length)) elsewhere.push({ id: haul.id, part: haul.part, claim, ...marks });
+      }
+      return { ...community.news(me, app.plan.missions.flatMap(({ haul }) => haul?.id ?? [])), ...elsewhere.length && { elsewhere } };
+    },
+    /** Tells the community what the player did. Returns how many parts there was something to say about. */
+    report() {
+      app.news();
+      let sent = 0;
+      for (const [claim, { haul, stored, part, stops }] of flown()) {
+        const ours = [...stops].filter(([stop, completed]) => completed !== last(claim, stop));
+        if (!ours.length || stored.closed_at) continue;
+        const own = new Map(ours);
+        const all = (key) => part[key].map(({ place, done }) => own.get(key + " " + place.id) ?? done);
+        community.progress(me, haul.id, haul.part, { claim, pickups: all("pickups"), deliveries: all("deliveries") });
+        for (const [stop, completed] of ours) settled.set(claim + " " + stop, completed);
+        sent++;
+      }
+      return sent;
+    },
+  };
+  return app;
+}

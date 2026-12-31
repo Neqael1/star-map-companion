@@ -392,6 +392,137 @@ test("the computer starts the shared plan and a phone only shows it", async () =
   assert.deepEqual([ids(browser.plan), ids(desktop.plan)], [["a"], ["a"]]);
 });
 
+test("a change that can't wait is seen by the server before the next one undoes it", async () => {
+  for (const now of [true, false]) {
+    const { clock, server, page } = setup();
+    const desktop = page({ initial: plan([mission("a")]) });
+    void desktop.sync.start();
+    await clock.run(1000);
+    const seen = [];
+    const { handle } = server;
+    server.handle = (path, options) => {
+      if (options.method === "PUT") seen.push(JSON.parse(options.body).plan.missions[0].pickups[0].completed);
+      return handle(path, options);
+    };
+    const set = (completed) => desktop.change(({ missions }) => { missions[0].pickups[0].completed = completed; });
+    set(true);
+    if (now) desktop.sync.pushNow();
+    await new Promise(setImmediate);
+    set(false);
+    await clock.run(2000);
+    assert.deepEqual(seen, now ? [true, false] : [], "without it, nothing was ever different");
+    assert.equal(server.state().plan.missions[0].pickups[0].completed, false);
+  }
+});
+
+/** A desktop page and everything that its server is sent, as whether the first stop is done. */
+async function sending() {
+  const all = setup();
+  const desktop = all.page({ initial: plan([mission("a")]) });
+  void desktop.sync.start();
+  await all.clock.run(1000);
+  const seen = [];
+  const { handle } = all.server;
+  const at = { answer: true, ends: [] };
+  all.server.handle = (path, options) => {
+    if (options.method !== "PUT") return handle(path, options);
+    const answer = handle(path, options);
+    if (answer.status === 200) {
+      const sent = JSON.parse(options.body).plan;
+      seen.push(sent.missions[0].pickups[0].completed);
+      at.ends.push(sent.end);
+    }
+    if (!at.answer) throw new TypeError("Connection lost");
+    return answer;
+  };
+  const set = (completed) => desktop.change(({ missions }) => { missions[0].pickups[0].completed = completed; });
+  const done = () => [desktop.plan, all.server.state().plan].map(({ missions }) => missions[0].pickups[0].completed);
+  return { ...all, desktop, seen, set, done, at };
+}
+
+test("a change that the server has to see gets there first, however long that takes", async () => {
+  const { clock, server, desktop, seen, set, done } = await sending();
+  server.up = false;
+  set(true);
+  desktop.sync.pushNow();
+  await clock.run(500);
+  set(false);
+  assert.equal(desktop.sync.saved(), null, "the page is as it was, but the server is to see something else");
+  await clock.run(3000);
+  server.up = true;
+  await clock.run(20_000);
+  assert.deepEqual([seen, done()], [[true, false], [false, false]]);
+  assert.equal(desktop.sync.saved(), server.revision);
+});
+
+test("what another device changed meanwhile stays when a change is sent first", async () => {
+  const { clock, server, page, desktop, seen, set, done, at } = await sending();
+  const other = page();
+  void other.sync.start();
+  await clock.run(1000);
+  desktop.sync.hide();
+  await clock.run(100);
+  other.change((shared) => { shared.end = "Lorville"; });
+  await clock.run(1000);
+  set(true);
+  desktop.sync.pushNow();
+  set(false);
+  desktop.sync.show();
+  await clock.run(5000);
+  assert.deepEqual([seen.slice(-2), done()], [[true, false], [false, false]]);
+  assert.deepEqual([server.state().plan.end, desktop.plan.end], ["Lorville", "Lorville"]);
+  assert.deepEqual([...new Set(at.ends)], ["Lorville"], "nor is it gone for a moment");
+});
+
+test("a change stays undone although the answer to it got lost", async () => {
+  const { clock, desktop, seen, set, done, at } = await sending();
+  at.answer = false;
+  set(true);
+  await clock.run(400);
+  assert.deepEqual(seen, [true], "the server has it, but this page doesn't know that");
+  set(false);
+  assert.equal(desktop.sync.saved(), null);
+  at.answer = true;
+  await clock.run(20_000);
+  assert.deepEqual(done(), [false, false]);
+});
+
+test("a new change doesn't wait until a long pause after failures is over", async () => {
+  const { clock, server, desktop, seen, set } = await sending();
+  server.up = false;
+  set(true);
+  await clock.run(33_000);
+  server.up = true;
+  set(false);
+  set(true);
+  desktop.change((shared) => { shared.end = "Lorville"; });
+  desktop.sync.pushNow();
+  await clock.run(200);
+  assert.deepEqual(seen, [true]);
+});
+
+test("the page knows whether the server has the plan as it is shown", async () => {
+  const { clock, server, page } = setup();
+  const desktop = page({ initial: plan([mission("a")]) });
+  assert.equal(desktop.sync.saved(), null);
+  void desktop.sync.start();
+  assert.equal(desktop.sync.saved(), null);
+  await clock.run(1000);
+  const before = desktop.sync.saved();
+  assert.equal(before, server.revision);
+  const set = (completed) => desktop.change(({ missions }) => { missions[0].pickups[0].completed = completed; });
+  set(true);
+  assert.equal(desktop.sync.saved(), null);
+  desktop.sync.pushNow();
+  set(false);
+  assert.equal(desktop.sync.saved(), null, "something else is to be sent");
+  await new Promise(setImmediate);
+  assert.equal(desktop.sync.saved(), null, "or on its way");
+  await clock.run(5000);
+  assert.equal(desktop.sync.saved(), server.revision);
+  assert.notEqual(desktop.sync.saved(), before, "the plan looks the same, but was another in between");
+});
+
 test("an empty browser that starts the shared plan doesn't empty the one with missions", async () => {
   const { clock, server, page } = setup();
   const empty = page({ initial: plan([]) });

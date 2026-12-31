@@ -954,8 +954,30 @@ fn the_largest_party_fits_into_a_line_that_the_app_reads() {
             .share(&member.account, &member.session, status, now)
             .unwrap();
     }
+    // For as many hauls as it can be, and with a part of all there can be, each
+    // with a party.
+    let id = |number: usize| format!("{number:022}");
+    for number in 0..200 {
+        let by = who(number);
+        if number > 0 && number < PARTY_SIZE {
+            continue;
+        }
+        for haul in if number == 0 {
+            0..10
+        } else {
+            number..number + 1
+        } {
+            let concerns = [id(0), id(number)].into();
+            let entered = clock.change(|hub, now| {
+                hub.enter_for_haul(&by, widest(64), &id(haul), concerns, None, now)
+            });
+            entered.unwrap();
+        }
+    }
     let state = clock.hub.view(&who(0).account).unwrap();
     assert_eq!(state.party.as_ref().unwrap().members.len(), PARTY_SIZE);
+    assert_eq!(state.party.as_ref().unwrap().hauls.len(), 10);
+    assert_eq!(state.haul_parties.len(), 160);
     let line = serde_json::to_vec(&state).unwrap().len();
     assert!(line < 256 * 1024, "{line}");
 }
@@ -1214,4 +1236,428 @@ fn squads_have_different_names_and_there_are_only_so_many() {
     let party = clock.party(&ada);
     assert_eq!(*party.squads[0].name, long[..48]);
     assert_eq!(*party.squads[9].name, *"Squad 10");
+}
+
+impl Clock {
+    /// Press the button for the party of a haul that concerns these, by number.
+    fn press(&mut self, who: &Who, haul: &str, concerns: &str) -> Result<(), Problem> {
+        self.press_for(None, who, haul, concerns)
+    }
+
+    /// The same for somebody who agreed to that.
+    fn press_for(
+        &mut self,
+        expected: impl Into<Option<Expected>>,
+        who: &Who,
+        haul: &str,
+        concerns: &str,
+    ) -> Result<(), Problem> {
+        let (expected, concerns) = (expected.into(), accounts(concerns));
+        self.change(|hub, now| hub.enter_for_haul(who, name(who), haul, concerns, expected, now))
+    }
+
+    /// Hauls have changed: whom those with a party that are open concern now.
+    fn hauls_change(&mut self, open: &[(&str, &str)]) {
+        let open = open.iter();
+        let open = open.map(|(haul, concerns)| ((*haul).into(), accounts(concerns)));
+        self.hub.tell_hauls(self.hub.hauls() + 1, open.collect());
+    }
+
+    /// What `who` is told of the parties of hauls.
+    fn haul_parties(&self, who: &Who) -> String {
+        let shown = self.hub.view(&who.account).unwrap().haul_parties;
+        let shown = shown.iter().map(|it| format!("{}:{}", it.haul, it.members));
+        shown.collect::<Vec<_>>().join(" ")
+    }
+
+    /// The hauls that the party of `who` is for.
+    fn is_for(&self, who: &Who) -> String {
+        self.party(who).hauls.join(" ")
+    }
+}
+
+fn accounts(numbers: &str) -> HashSet<String> {
+    numbers.chars().map(|number| format!("a{number}")).collect()
+}
+
+fn refusal(result: Result<(), Problem>) -> &'static str {
+    result.unwrap_err().describe().1
+}
+
+#[test]
+fn a_haul_has_one_party_which_whom_it_concerns_enter_without_a_code() {
+    let mut clock = Clock::new();
+    let [ada, bo, cy, di] = [app(1), app(2), app(3), app(4)];
+    let _streams = [&ada, &bo, &cy, &di].map(|who| clock.open(who));
+    clock.press(&ada, "h1", "123").unwrap();
+    assert_eq!(
+        (clock.crew(&ada), clock.is_for(&ada)),
+        ("1*".into(), "h1".into())
+    );
+    let code = clock.party(&ada).code;
+    // Whoever comes leaves the party they were in, which goes on.
+    let other = clock.make(&bo);
+    clock.join(&di, &other).unwrap();
+    clock.press(&bo, "h1", "123").unwrap();
+    assert_eq!((&*clock.crew(&ada), &*clock.crew(&di)), ("1* 2", "4*"));
+    assert_eq!(clock.party(&bo).code, code);
+    // A code is as good.
+    clock.join(&cy, &code).unwrap();
+    assert_eq!(clock.is_for(&cy), "h1");
+
+    // Pressed twice, nothing changes, neither for the leader nor for others.
+    let before = [&ada, &bo, &di].map(|who| clock.hub.view(&who.account));
+    for who in [&ada, &bo] {
+        clock.press(who, "h1", "123").unwrap();
+    }
+    let after = [&ada, &bo, &di].map(|who| clock.hub.view(&who.account));
+    assert_eq!(after, before);
+    assert_eq!(clock.hub.parties.len(), 2);
+}
+
+#[test]
+fn a_leader_brings_the_party_along_and_everybody_else_starts_another() {
+    let mut clock = Clock::new();
+    let [ada, bo, cy] = [app(1), app(2), app(3)];
+    let _streams = [&ada, &bo, &cy].map(|who| clock.open(who));
+    let code = clock.make(&ada);
+    clock.join(&bo, &code).unwrap();
+    clock.join(&cy, &code).unwrap();
+    clock.press(&ada, "h2", "12").unwrap();
+    clock.press(&ada, "h1", "12").unwrap();
+    assert_eq!(clock.party(&ada).code, code);
+    assert_eq!(clock.crew(&ada), "1* 2 3");
+    // In the order it became theirs. What others are told has one of its own.
+    assert_eq!(clock.is_for(&cy), "h2 h1");
+    assert_eq!(clock.haul_parties(&ada), "h1:3 h2:3");
+    // One party for two hauls: Bo is in that of the other as well.
+    clock.press(&bo, "h2", "12").unwrap();
+    assert_eq!(clock.crew(&ada), "1* 2 3");
+
+    // Bo doesn't lead it, so this is a party of his own.
+    clock.press(&bo, "h3", "2").unwrap();
+    assert_eq!((&*clock.crew(&ada), &*clock.crew(&bo)), ("1* 3", "2*"));
+    assert_eq!((&*clock.is_for(&ada), &*clock.is_for(&bo)), ("h2 h1", "h3"));
+    // Whoever leads next can bring it along, and who did before can't.
+    clock.change(|hub, _| hub.lead("a1", "a3")).unwrap();
+    clock.press(&cy, "h4", "13").unwrap();
+    assert_eq!(clock.is_for(&ada), "h2 h1 h4");
+    clock.press(&ada, "h5", "1").unwrap();
+    assert_eq!((&*clock.crew(&cy), &*clock.is_for(&ada)), ("3*", "h5"));
+    assert_eq!(clock.is_for(&cy), "h2 h1 h4");
+}
+
+#[test]
+fn nobody_leaves_a_party_for_another_than_they_agreed_to() {
+    use Expected::{Join, Start};
+    let mut clock = Clock::new();
+    let [ada, bo, cy] = [app(1), app(2), app(3)];
+    let _streams = [&ada, &bo, &cy].map(|who| clock.open(who));
+    let changed = Err(Problem::PartyChanged);
+    // Ada wants to bring hers along, but Bo has just started one.
+    let code = clock.make(&ada);
+    clock.join(&cy, &code).unwrap();
+    // The one he meant to join before that had just ended.
+    assert_eq!(clock.press_for(Join, &bo, "h1", "12"), changed);
+    assert!(clock.hub.view("a2").unwrap().party.is_none());
+    clock.press_for(Start, &bo, "h1", "12").unwrap();
+    let before = [&ada, &bo, &cy].map(|who| clock.hub.view(&who.account));
+    // However often: it uses up nothing.
+    for _ in 0..20 {
+        assert_eq!(clock.press_for(Start, &ada, "h1", "12"), changed);
+        assert_eq!(clock.press_for(Join, &ada, "h2", "12"), changed);
+    }
+    let after = [&ada, &bo, &cy].map(|who| clock.hub.view(&who.account));
+    assert_eq!(after, before);
+    // Whoever is in it has what they wanted, either way.
+    for expected in [Start, Join] {
+        clock.press_for(expected, &bo, "h1", "12").unwrap();
+    }
+    clock.press_for(Start, &ada, "h2", "12").unwrap();
+    assert_eq!((&*clock.crew(&ada), &*clock.is_for(&ada)), ("1* 3", "h2"));
+    clock.press_for(Join, &ada, "h1", "12").unwrap();
+    assert_eq!((&*clock.crew(&bo), &*clock.crew(&cy)), ("2* 1", "3*"));
+
+    // Whoever was removed is told that first, and of a limit only after this.
+    clock
+        .change(|hub, now| hub.remove("a2", "a1", now))
+        .unwrap();
+    assert_eq!(
+        refusal(clock.press_for(Start, &ada, "h1", "12")),
+        "not_allowed"
+    );
+    for _ in 0..9 {
+        clock.press_for(Join, &cy, "h1", "123").unwrap();
+        clock.change(|hub, now| hub.leave("a3", now));
+    }
+    clock.press_for(Join, &cy, "h1", "123").unwrap();
+    clock.change(|hub, now| hub.leave("a3", now));
+    assert_eq!(clock.press_for(Start, &cy, "h1", "123"), changed);
+    let refused = clock.press_for(Join, &cy, "h1", "123");
+    assert_eq!(refused, Err(Problem::RateLimited(10)));
+}
+
+#[test]
+fn a_party_is_for_ten_hauls_at_most() {
+    let mut clock = Clock::new();
+    let ada = app(1);
+    let _stream = clock.open(&ada);
+    for number in 0..10 {
+        clock.press(&ada, &format!("h{number}"), "1").unwrap();
+        clock.wait(10 * SECOND);
+    }
+    let before = clock.party(&ada);
+    assert_eq!(before.hauls.len(), 10);
+    // However often it is tried: a refusal uses up nothing.
+    for _ in 0..20 {
+        assert_eq!(refusal(clock.press(&ada, "more", "1")), "not_allowed");
+    }
+    assert_eq!(clock.party(&ada), before);
+    clock.change(|hub, now| hub.leave("a1", now));
+    clock.press(&ada, "more", "1").unwrap();
+}
+
+#[test]
+fn who_was_removed_needs_the_new_code_before_the_button_works_again() {
+    let mut clock = Clock::new();
+    let [ada, bo, cy] = [app(1), app(2), app(3)];
+    let _streams = [&ada, &bo, &cy].map(|who| clock.open(who));
+    clock.press(&ada, "h1", "123").unwrap();
+    clock.press(&ada, "h2", "123").unwrap();
+    // Whoever left by themselves can come back.
+    clock.press(&bo, "h1", "123").unwrap();
+    clock.change(|hub, now| hub.leave("a2", now));
+    clock.press(&bo, "h1", "123").unwrap();
+    clock.press(&cy, "h1", "123").unwrap();
+    clock
+        .change(|hub, now| hub.remove("a1", "a2", now))
+        .unwrap();
+    // Not by another haul of the same party either, nor once somebody else leads.
+    for haul in ["h1", "h2"] {
+        let refused = clock.press(&bo, haul, "123").unwrap_err();
+        assert!(refused.describe().2.contains("removed you"), "{refused:?}");
+    }
+    clock.change(|hub, _| hub.lead("a1", "a3")).unwrap();
+    assert_eq!(refusal(clock.press(&bo, "h1", "123")), "not_allowed");
+    // They still have a part, so they are told what everybody with one is.
+    assert_eq!(clock.haul_parties(&bo), "h1:2 h2:2");
+    // Another haul is another matter.
+    clock.press(&bo, "h3", "2").unwrap();
+
+    let code = clock.party(&ada).code;
+    clock.join(&bo, &code).unwrap();
+    clock.change(|hub, now| hub.leave("a2", now));
+    clock.press(&bo, "h2", "123").unwrap();
+    assert_eq!(clock.crew(&ada), "1 3* 2");
+
+    // It is forgotten with the party.
+    clock
+        .change(|hub, now| hub.remove("a3", "a2", now))
+        .unwrap();
+    clock.change(|hub, now| hub.leave("a1", now));
+    clock.change(|hub, now| hub.leave("a3", now));
+    clock.press(&bo, "h1", "123").unwrap();
+    assert_eq!(clock.crew(&bo), "2*");
+}
+
+#[test]
+fn a_party_is_no_longer_for_a_haul_that_is_over_but_goes_on() {
+    let mut clock = Clock::new();
+    let [ada, bo, cy] = [app(1), app(2), app(3)];
+    let _streams = [&ada, &bo, &cy].map(|who| clock.open(who));
+    for haul in ["h1", "h2"] {
+        clock.press(&ada, haul, "123").unwrap();
+    }
+    clock.press(&bo, "h1", "123").unwrap();
+    let code = clock.party(&ada).code;
+    clock.hauls_change(&[("h2", "123")]);
+    assert_eq!(clock.is_for(&ada), "h2");
+    assert_eq!(clock.haul_parties(&cy), "h2:2");
+    assert_eq!(
+        (clock.party(&ada).code, clock.crew(&bo)),
+        (code, "1* 2".into())
+    );
+    // Whoever loses their part stays, and isn't told as one with a part.
+    clock.hauls_change(&[("h2", "13")]);
+    assert_eq!(clock.haul_parties(&bo), "");
+    assert_eq!((&*clock.crew(&bo), &*clock.is_for(&bo)), ("1* 2", "h2"));
+    assert_eq!(clock.haul_parties(&cy), "h2:2");
+
+    // With its last member it ends for all of its hauls.
+    clock.change(|hub, now| hub.leave("a1", now));
+    assert_eq!(clock.haul_parties(&cy), "h2:1");
+    clock.change(|hub, now| hub.leave("a2", now));
+    assert_eq!(clock.haul_parties(&cy), "");
+    assert!(
+        clock.hub.hauls_with_party().is_empty(),
+        "nobody looks it up"
+    );
+    clock.press(&cy, "h2", "13").unwrap();
+    assert_eq!(clock.crew(&cy), "3*");
+    // Also when the server stops.
+    clock.change(|hub, _| hub.close_all());
+    assert_eq!(clock.press(&cy, "h2", "13"), Err(Problem::Unavailable));
+}
+
+#[test]
+fn only_whom_a_haul_concerns_is_told_of_its_party_and_only_how_many() {
+    let mut clock = Clock::new();
+    // Bo and Cy appear offline.
+    let [ada, bo, cy, di, ed] = [app(1), hidden(2), hidden(3), app(4), app(5)];
+    let streams = [&ada, &bo, &cy, &di, &ed].map(|who| clock.open(who));
+    let _tab = clock.open(&browser(4, 9));
+    let own = clock.make(&ed);
+    let outside = |clock: &Clock| clock.hub.view("a5").unwrap();
+    let before = outside(&clock);
+    clock.press(&bo, "h1", "24").unwrap();
+    assert_eq!(clock.haul_parties(&di), "h1:1");
+    // Cy came by the code: in the party, but the haul doesn't concern him.
+    let code = clock.party(&bo).code;
+    clock.join(&cy, &code).unwrap();
+    assert_eq!((&*clock.haul_parties(&cy), &*clock.is_for(&cy)), ("", "h1"));
+    assert_eq!(clock.haul_parties(&di), "h1:2");
+    assert_eq!(outside(&clock), before);
+
+    // What happens in the party is no business of those outside, whether or not
+    // the haul concerns them.
+    let with_a_part = clock.hub.view("a4").unwrap();
+    assert_eq!(
+        with_a_part.online.len(),
+        3,
+        "those who hide are not given away"
+    );
+    assert!(with_a_part.party.is_none());
+    clock.make_squad(&bo, "Red");
+    clock.share(&cy, "Lorville").unwrap();
+    clock.change(|hub, _| hub.lead("a2", "a3")).unwrap();
+    // Nor that somebody in it goes offline, who still counts.
+    clock.close(&bo, &streams[1]);
+    clock.wait(GRACE);
+    assert_eq!(clock.crew(&cy), "(2) 3*");
+    assert_eq!(clock.hub.view("a4").unwrap(), with_a_part);
+    clock.wait(PARTY_PATIENCE);
+    assert_eq!(clock.haul_parties(&di), "h1:1");
+    assert_eq!(outside(&clock), before);
+
+    // Whoever gets a part is told at once, and whoever loses it no longer.
+    clock.hauls_change(&[("h1", "5")]);
+    assert_eq!(clock.haul_parties(&di), "");
+    assert_eq!(clock.haul_parties(&ed), "h1:1");
+    clock.hauls_change(&[("h1", "2")]);
+    let after = outside(&clock);
+    assert_eq!(State { hauls: 0, ..after }, before);
+    assert_eq!(clock.party(&ed).code, own);
+}
+
+#[test]
+fn the_parties_of_hauls_come_in_an_order_that_tells_nothing() {
+    let mut clock = Clock::new();
+    let ada = app(1);
+    let _stream = clock.open(&ada);
+    for (number, haul) in ["h5", "h2", "h7", "h1", "h4", "h3", "h6"]
+        .iter()
+        .enumerate()
+    {
+        let by = app(10 + number as u8);
+        let concerns = ["a1".to_owned(), by.account.to_string()].into();
+        clock
+            .change(|hub, now| hub.enter_for_haul(&by, name(&by), haul, concerns, None, now))
+            .unwrap();
+    }
+    assert_eq!(
+        clock.haul_parties(&ada),
+        "h1:1 h2:1 h3:1 h4:1 h5:1 h6:1 h7:1"
+    );
+}
+
+#[test]
+fn entering_parties_of_hauls_again_and_again_comes_to_an_end() {
+    let mut clock = Clock::new();
+    let (ada, bo) = (app(1), app(2));
+    let _streams = [&ada, &bo].map(|who| clock.open(who));
+    clock.press(&ada, "h1", "12").unwrap();
+    // Those who are in it already don't use up anything.
+    for _ in 0..50 {
+        clock.press(&ada, "h1", "12").unwrap();
+    }
+    clock.press(&ada, "h0", "1").unwrap();
+    let started = clock.now;
+    let mut entered = 0;
+    while clock.now < started + 600 * SECOND {
+        match clock.press(&bo, "h1", "12") {
+            Ok(()) => {
+                entered += 1;
+                clock.change(|hub, now| hub.leave("a2", now));
+            }
+            Err(refused) => {
+                assert!(
+                    matches!(refused, Problem::RateLimited(1..=10)),
+                    "{refused:?}"
+                );
+                clock.wait(SECOND);
+            }
+        }
+    }
+    assert!((68..=71).contains(&entered), "{entered}");
+    // Starting one and bringing one's own along count as well.
+    for start in [true, false] {
+        clock.wait(200 * SECOND);
+        for number in 0..10 {
+            if start {
+                clock.change(|hub, now| hub.leave("a2", now));
+            }
+            clock.press(&bo, &format!("{start}{number}"), "2").unwrap();
+            let is_first = clock.party(&bo).hauls.len() == 1;
+            assert!(is_first == start || number == 0);
+        }
+        let before = clock.party(&bo);
+        assert_eq!(clock.press(&bo, "h1", "12"), Err(Problem::RateLimited(10)));
+        assert_eq!(clock.party(&bo), before);
+        clock.change(|hub, now| hub.leave("a2", now));
+    }
+    clock.press(&ada, "h2", "12").unwrap();
+    clock.wait(200 * SECOND);
+    assert!(clock.hub.haul_parties.left.is_empty());
+}
+
+#[test]
+fn a_full_party_of_a_haul_takes_nobody_else() {
+    let mut clock = Clock::new();
+    clock.press(&app(1), "h1", "12").unwrap();
+    let code = clock.party(&app(1)).code;
+    for number in 10..10 + PARTY_SIZE as u8 - 1 {
+        clock.join(&app(number), &code).unwrap();
+    }
+    let own = clock.make(&app(2));
+    for _ in 0..20 {
+        assert_eq!(refusal(clock.press(&app(2), "h1", "12")), "not_allowed");
+    }
+    assert_eq!(clock.party(&app(2)).code, own);
+    clock.change(|hub, now| hub.leave("a10", now));
+    clock.press(&app(2), "h1", "12").unwrap();
+}
+
+#[test]
+fn news_of_the_party_of_a_haul_does_not_wait() {
+    let mut clock = Clock::new();
+    let (ada, bo) = (app(1), app(2));
+    let _streams = [&ada, &bo].map(|who| clock.open(who));
+    let mut told = clock.hub.view("a1").unwrap();
+    let mut may_wait = |clock: &Clock| {
+        let state = clock.hub.view("a1").unwrap();
+        assert_ne!(state, told);
+        let may_wait = state.may_wait(&told);
+        told = state;
+        may_wait
+    };
+    clock.press(&bo, "h1", "12").unwrap();
+    assert!(!may_wait(&clock), "a party");
+    clock.hauls_change(&[("h1", "12")]);
+    assert!(may_wait(&clock), "nothing that concerns the reader");
+    clock.press(&ada, "h1", "12").unwrap();
+    assert!(!may_wait(&clock), "in it");
+    clock.hauls_change(&[("h1", "2")]);
+    assert!(!may_wait(&clock), "no part any more");
+    clock.hauls_change(&[]);
+    assert!(!may_wait(&clock), "the haul is over");
 }

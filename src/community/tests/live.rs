@@ -41,6 +41,14 @@ fn party(leader: &str) -> Value {
     ]})
 }
 
+/// The party on a server that knows parties for hauls.
+fn party_of(hauls: Value) -> Value {
+    let mut party = party("a1");
+    party["squads"] = json!([]);
+    party["hauls"] = hauls;
+    party
+}
+
 /// The party on a server that knows squads, with what it shows of the player.
 pub fn squads(status: Value) -> Value {
     json!({"code": "7KQ2MX", "leader": "a1",
@@ -108,6 +116,12 @@ impl Script {
             }
             "PUT /v1/live/visible" | "DELETE /v1/party" => StatusCode::NO_CONTENT.into_response(),
             "POST /v1/party" | "POST /v1/party/join" => json_answer(200, party("a1")),
+            "POST /v1/hauls/h1/party" => json_answer(200, party_of(json!(["h1", "h2"]))),
+            "POST /v1/hauls/h2/party" => json_answer(200, party_of(json!(["../me"]))),
+            "POST /v1/hauls/h3/party" => json_answer(
+                403,
+                json!({"error": "not_allowed", "message": "Not yours."}),
+            ),
             "PUT /v1/party/leader" => json_answer(200, party("a2")),
             "DELETE /v1/party/members/a2" => json_answer(200, json!({"code": "?"})),
             _ => return None,
@@ -457,36 +471,201 @@ async fn parties_are_passed_on_and_shown_at_once() {
     assert_eq!(fake.script().sent.len(), before);
 }
 
-#[tokio::test]
-async fn a_late_answer_does_not_undo_what_the_stream_has_said_since() {
-    let body = json!({"visible": false});
-    for (method, path, body) in [
-        ("POST", "/api/community/party", Value::Null),
-        ("PUT", "/api/community/live/visible", body),
-    ] {
-        let fake = Fake::live(&state(&["a1"])).await;
-        let app = App::signed_in_live("live-late", &fake).await;
-        app.sees(&["a1"]).await;
+impl App {
+    /// The answer to this if `meanwhile` happens while it is on its way.
+    async fn act_while(
+        &self,
+        fake: &Fake,
+        (method, path, body): (&str, &str, Value),
+        meanwhile: impl AsyncFnOnce(),
+    ) -> Value {
         let hold = Arc::new(Notify::new());
         fake.script().hold = Some(hold.clone());
-        let answering = app.act(method, path, body);
-        let newer = async {
-            let asked = async || fake.seen(" /v1/party") + fake.seen("/v1/live/visible") > 0;
-            eventually("asked", asked).await;
-            // Say, the party has ended again, or somebody has switched back.
-            // The same again if this breaks off, on a slow PC.
-            let newer = state(&["a1", "a2"]);
-            fake.greet(&newer);
-            fake.say(&newer);
-            app.sees(&["a1", "a2"]).await;
+        let asked = || fake.seen("/party") + fake.seen("/v1/live/visible");
+        let before = asked();
+        let answering = self.act(method, path, body);
+        let (answer, ()) = tokio::join!(answering, async {
+            eventually("asked", async || asked() > before).await;
+            // Only that waits.
             fake.script().hold = None;
+            meanwhile().await;
             hold.notify_waiters();
-        };
-        let (answer, ()) = tokio::join!(answering, newer);
-        assert_eq!(answer["party"], Value::Null);
-        assert_eq!(answer["visible"], true);
-        assert_eq!(answer, app.live().await);
+        });
+        answer
     }
+
+    /// The server says this, with somebody online who wasn't before. The same again
+    /// if the stream breaks off, on a slow PC.
+    async fn hears(&self, fake: &Fake, party: &Value, who: &str) {
+        let state = json!({"type": "state", "online": [who], "visible": true, "party": party});
+        fake.greet(&format!("{state}\n"));
+        fake.say(&format!("{state}\n"));
+        self.sees(&[who]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_late_answer_does_not_undo_what_the_stream_has_said_since() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-late", &fake).await;
+    app.sees(&["a1"]).await;
+    // Somebody has switched back.
+    let hide = (
+        "PUT",
+        "/api/community/live/visible",
+        json!({"visible": false}),
+    );
+    let newer = async || app.hears(&fake, &Value::Null, "a2").await;
+    let answer = app.act_while(&fake, hide, newer).await;
+    assert_eq!(answer["visible"], true);
+    assert_eq!(answer, app.live().await);
+}
+
+#[tokio::test]
+async fn whoever_changes_their_party_is_answered_with_that_party() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-own-party", &fake).await;
+    app.sees(&["a1"]).await;
+    let start = || {
+        (
+            "POST",
+            "/api/community/hauls/h1/party",
+            json!({"expect": "start"}),
+        )
+    };
+    let make = || ("POST", "/api/community/party", Value::Null);
+    let leave = || ("DELETE", "/api/community/party", Value::Null);
+    let theirs = json!({"code": "OTHER2", "leader": "a2", "members": []});
+    let mut count = 0;
+    for (asking, code) in [
+        (start(), json!("7KQ2MX")),
+        (make(), json!("7KQ2MX")),
+        (leave(), Value::Null),
+    ] {
+        // One from before that, or the party has ended since, or it is another one.
+        for meanwhile in [Value::Null, theirs.clone()] {
+            count += 1;
+            let who = format!("n{count}");
+            let news = async || app.hears(&fake, &meanwhile, &who).await;
+            let answer = app.act_while(&fake, asking.clone(), news).await;
+            assert_eq!(answer["party"]["code"], code);
+            // The rest is the newest there is.
+            assert_eq!(answer["online"], json!([who]));
+            assert_eq!(app.live().await["party"], meanwhile);
+        }
+    }
+
+    // Also if it was too long ago that anything else was heard.
+    let lost = Instant::now().checked_sub(KEPT);
+    app.community.0.live.last().as_mut().unwrap().lost = lost;
+    let (method, path, body) = start();
+    let answer = app.act(method, path, body).await;
+    assert_eq!(answer["party"]["hauls"], json!(["h1", "h2"]));
+    assert_eq!(answer["online"], json!([]));
+}
+
+#[tokio::test]
+async fn a_party_is_shown_before_anything_else_is_known() {
+    let fake = Fake::live("").await;
+    let app = App::signed_in_live("live-first-party", &fake).await;
+    let party = app.act("POST", "/api/community/party", Value::Null).await;
+    assert_eq!(party["party"]["code"], "7KQ2MX");
+    assert_eq!(party["visible"], Value::Null);
+    assert_eq!(app.live().await, Value::Null);
+}
+
+#[tokio::test]
+async fn a_party_is_shown_to_nobody_who_has_signed_in_since() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-whose-party", &fake).await;
+    app.sees(&["a1"]).await;
+    let start = ("POST", "/api/community/hauls/h1/party", Value::Null);
+    let answer = app.act_while(&fake, start, async || {
+        let body = json!({"everywhere": false});
+        let before = fake.script().tokens.clone();
+        app.act("POST", "/api/community/sign-out", body).await;
+        let path = App::approve(&fake, app.begin(&fake, Value::Null).await);
+        app.browser(&path).await;
+        app.sees(&["a1"]).await;
+        // The server did it before the sign-out, but the answer took longer.
+        fake.script().tokens.extend(before);
+    });
+    let answer = answer.await;
+    assert_eq!(answer["online"], json!(["a1"]));
+    assert_eq!(answer["party"], Value::Null);
+}
+
+#[tokio::test]
+async fn the_server_hears_what_the_page_expects_of_a_hauls_party() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-expect", &fake).await;
+    let path = "/api/community/hauls/h1/party";
+    let sent = || {
+        let sent = fake.script().sent.clone();
+        let mut sent = sent.into_iter().filter(|(line, _)| line.contains("/party"));
+        let last = sent.next_back().map(|(_, body)| body);
+        (last, sent.count())
+    };
+    for (count, (asked, passed_on)) in [
+        (json!({"expect": "start"}), json!({"expect": "start"})),
+        (json!({"expect": "join", "x": 1}), json!({"expect": "join"})),
+        // The server refuses null.
+        (json!({"expect": null}), Value::Null),
+        (json!({}), Value::Null),
+        (Value::Null, Value::Null),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let answer = app.act("POST", path, asked).await;
+        assert_eq!(answer["party"]["hauls"], json!(["h1", "h2"]));
+        assert_eq!(sent(), (Some(passed_on), count));
+    }
+    // What isn't understood must not start or join anything.
+    let before = sent();
+    for odd in [json!({"expect": "leave"}), json!({"expect": 1}), json!("x")] {
+        let (status, answer) = app.send("POST", path, odd).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(answer["code"], "bad_request");
+    }
+    assert_eq!(sent(), before);
+}
+
+#[tokio::test]
+async fn a_refusal_of_a_hauls_party_comes_with_its_code() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-refusals", &fake).await;
+    app.sees(&["a1"]).await;
+    let path = "/api/community/hauls/h1/party";
+    let refused = async |path: &str| {
+        let (status, answer) = app.send("POST", path, json!({"expect": "join"})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!answer["error"].as_str().unwrap().is_empty());
+        answer
+    };
+    let changed = r#"{"error": "party_changed", "message": "Look again first."}"#;
+    for (status, body, code) in [
+        (409, changed, "party_changed"),
+        (409, r#"{"error": "haul_closed"}"#, "haul_closed"),
+        (404, r#"{"error": "not_found"}"#, "not_found"),
+        (403, r#"{"error": "not_allowed"}"#, "not_allowed"),
+        (429, r#"{"error": "rate_limited"}"#, "rate_limited"),
+        (502, "", "unreachable"),
+    ] {
+        fake.fault(Some(Fault::Status(status, body)));
+        let answer = refused(path).await;
+        assert_eq!(answer["code"], code);
+        if code == "party_changed" {
+            let expected = json!({"error": "Look again first.", "code": code});
+            assert_eq!(answer, expected);
+        }
+    }
+    fake.fault(None);
+    let other = refused("/api/community/hauls/..%2Fme/party").await;
+    assert_eq!(other["code"], "not_found");
+    let body = json!({"everywhere": false});
+    app.act("POST", "/api/community/sign-out", body).await;
+    assert_eq!(refused(path).await["code"], "signed_out");
 }
 
 #[tokio::test]
@@ -662,4 +841,104 @@ async fn a_sleep_is_noticed_even_if_the_connection_breaks_as_it_ends() {
     // Only once.
     let look = timeout(LOOK_EVERY * 5, live.woken(&mut looked)).await;
     assert!(look.is_err());
+}
+
+#[tokio::test]
+async fn parties_for_hauls_reach_the_page_from_a_server_that_knows_them() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-hauls", &fake).await;
+    app.sees(&["a1"]).await;
+    assert_eq!(app.live().await.get("haul_parties"), None);
+    fake.say(&state_with(party("a1")));
+    eventually("party", async || app.live().await["party"].is_object()).await;
+    assert_eq!(app.live().await["party"].get("hauls"), None);
+
+    let knowing = |party: Value, haul_parties: Value| {
+        let state = json!({"type": "state", "online": ["a1"], "visible": true, "party": party,
+            "haul_parties": haul_parties});
+        format!("{state}\n")
+    };
+    fake.say(&knowing(Value::Null, json!([])));
+    let is_known = async || app.live().await.get("haul_parties") == Some(&json!([]));
+    eventually("known", is_known).await;
+    let others = json!([{"haul": "h1", "members": 3}, {"haul": "h2", "members": 1}]);
+    let mut told = others.clone();
+    told[0]["who"] = json!(["a2"]);
+    fake.say(&knowing(party_of(json!([])), told));
+    let shown = async || app.live().await["haul_parties"] == others;
+    eventually("told", shown).await;
+    assert_eq!(app.live().await["party"]["hauls"], json!([]));
+
+    // Joining is shown at once.
+    let path = |haul: &str| format!("/api/community/hauls/{haul}/party");
+    let joined = app.act("POST", &path("h1"), Value::Null).await;
+    assert_eq!(joined["party"]["hauls"], json!(["h1", "h2"]));
+    assert_eq!(app.live().await, joined);
+    let sent = fake.script().sent.last().cloned();
+    assert_eq!(sent, Some(("POST /v1/hauls/h1/party".into(), Value::Null)));
+    // Nonsense and refusals change nothing.
+    app.refused("POST", &path("h2"), Value::Null).await;
+    let refused = app.refused("POST", &path("h3"), Value::Null).await;
+    assert_eq!(refused, "Not yours.");
+    let before = fake.script().sent.len();
+    app.refused("POST", &path("..%2Fme"), Value::Null).await;
+    assert_eq!(fake.script().sent.len(), before);
+    assert_eq!(app.live().await, joined);
+
+    // Without a connection, nobody knows for long.
+    fake.fault(Some(Fault::Status(503, "")));
+    fake.hang_up();
+    eventually("lost", async || app.live().await["connected"] == false).await;
+    assert_eq!(app.live().await["haul_parties"], others);
+    app.community.0.live.last().as_mut().unwrap().lost = Instant::now().checked_sub(KEPT);
+    assert_eq!(app.live().await["haul_parties"], json!([]));
+}
+
+#[tokio::test]
+async fn nonsense_about_parties_for_hauls_never_reaches_the_page() {
+    let good = |party: Value, haul_parties: Value| {
+        json!({"type": "state", "online": ["a1"], "visible": true, "party": party,
+            "haul_parties": haul_parties})
+    };
+    let entries = |count: usize| -> Vec<Value> {
+        let ids = 0..count;
+        ids.map(|id| json!({"haul": format!("h{id}"), "members": 1}))
+            .collect()
+    };
+    let ids = |count: usize| (0..count).map(|id| format!("h{id}")).collect::<Vec<_>>();
+    let none = || Value::Null;
+    for (line, is_fine) in [
+        (good(none(), json!(entries(HAUL_LIMIT))), true),
+        (good(party_of(json!(ids(HAUL_LIMIT))), json!([])), true),
+        (
+            good(none(), json!([{"haul": "h1", "members": PARTY_LIMIT}])),
+            true,
+        ),
+        (good(none(), json!(entries(HAUL_LIMIT + 1))), false),
+        (good(party_of(json!(ids(HAUL_LIMIT + 1))), json!([])), false),
+        (good(party_of(json!(["a/b"])), json!([])), false),
+        (good(party_of(json!(["h1", "h1"])), json!([])), false),
+        (good(party_of(json!("h1")), json!([])), false),
+        (
+            good(none(), json!([{"haul": "../me", "members": 1}])),
+            false,
+        ),
+        (good(none(), json!([{"haul": "h1", "members": -1}])), false),
+        (
+            good(none(), json!([{"haul": "h1", "members": PARTY_LIMIT + 1}])),
+            false,
+        ),
+        (good(none(), json!([{"haul": "h1"}])), false),
+        (
+            good(
+                none(),
+                json!([{"haul": "h1", "members": 1}, {"haul": "h1", "members": 2}]),
+            ),
+            false,
+        ),
+    ] {
+        let mut short = line.to_string();
+        short.truncate(200);
+        assert_eq!(News::read(line).is_some(), is_fine, "{short}");
+    }
 }

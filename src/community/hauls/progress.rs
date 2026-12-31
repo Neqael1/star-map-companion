@@ -7,30 +7,48 @@
 //! knows best. What was settled is kept in the settings, so all this also holds
 //! for what was ticked without a connection or before a restart.
 //!
-//! Three things can't be told from the plan, so they are kept there as well: what
+//! Where the plan still has what was settled, but the server has something else,
+//! somebody has marked the stop elsewhere, such as in a browser. The page is told
+//! and changes the plan. As soon as the plan says what the server says, or said so
+//! for a moment, that is settled, so whatever comes after it is the player's doing
+//! again. The page can be a little late: what it takes over isn't the player's
+//! doing either, even if the server has already changed its mind.
+//!
+//! Four things can't be told from the plan, so they are kept there as well: what
 //! was sent without an answer, as it may have got there; the last progress of a
-//! part whose mission has been removed since; and the server's epoch, as another
-//! one means that it was restored from a backup and may have lost all of it.
+//! part whose mission has been removed since; the server's epoch, as another one
+//! means that it was restored from a backup and may have lost all of it; and what
+//! was finished once but isn't any more, as such a backup may still have it.
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
 };
 
 use axum::http::Method;
-use serde_json::json;
+use serde::Serialize;
+use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::{Data, Haul, Key, Part, RECHECK, Rest, Stop, Trouble, fingerprint, is_id, unexpected};
+use super::{Data, Haul, Key, RECHECK, Rest, Stop, Trouble, fingerprint, is_id, unexpected};
 use crate::{
     community::Community,
     settings::{self, HaulProgress, Places},
-    shared_plan::{Claim, Flown, Progress, SharedPlan, Stops},
+    shared_plan::{Changes, Claim, Flown, Progress, SharedPlan, Stops},
 };
 
 /// How many parts that have left the plan are remembered, the latest first.
 const LEFT_LIMIT: usize = 100;
 /// The server hears of a part no more often than this.
 pub const REPORT_EVERY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 2_000 });
+
+/// How often in a row to decide again because the haul has changed meanwhile.
+const TRIES: u32 = 3;
+/// The page writes at once what it is told, but may have to wait for the
+/// companion or for another device that changes the plan as well.
+const TAKEN_WITHIN: Duration = Duration::from_secs(60);
+/// The same for what it isn't told any more when it asks again. It would have
+/// written that by then, unless it is on its way.
+const TAKEN_LATE: Duration = Duration::from_secs(10);
 
 /// How it went so far with one claim.
 #[derive(Default)]
@@ -61,6 +79,12 @@ impl Reports {
         }
     }
 
+    #[cfg(test)]
+    pub fn failures(&self) -> (u32, u32) {
+        let failures = self.claims.values().map(|report| report.rest.failures);
+        (failures.max().unwrap_or(0), self.rest.failures)
+    }
+
     /// The server was restored, so nothing it said still has to be so. One that
     /// claims it all the time must not keep the app busy.
     pub fn start_over(&mut self) {
@@ -73,72 +97,239 @@ impl Reports {
     }
 }
 
-/// Whether the server may have something else at these stops than the player.
-fn differ(stops: &Stops, settled: &BTreeSet<String>, sending: &BTreeSet<String>) -> bool {
-    stops
-        .iter()
-        .any(|(place, completed)| *completed != settled.contains(place) || sending.contains(place))
+/// What the server has for this place, which a part can have more than once. It
+/// is finished once all of them are, as in the plan.
+fn done_at(theirs: &[Stop], place: &str) -> Option<bool> {
+    let mut there = theirs.iter().filter(|stop| stop.place.id == place);
+    let first = there.next()?.done;
+    Some(there.fold(first, |all, stop| all && stop.done))
 }
 
-/// What to tell the server about these stops. A stop that the plan doesn't have
-/// says nothing.
-fn wanted(
-    theirs: &[Stop],
-    stops: &Stops,
-    settled: &BTreeSet<String>,
-    sending: &BTreeSet<String>,
-) -> Vec<bool> {
-    let wanted = theirs.iter().map(|stop| {
-        let place = &stop.place.id;
-        let ours = stops.get(place).copied();
-        ours.filter(|completed| *completed != settled.contains(place) || sending.contains(place))
-            .unwrap_or(stop.done)
-    });
-    wanted.collect()
+/// Whether the server has exactly this for the place. There is nothing to tell it
+/// about one that isn't in the part.
+fn agrees(theirs: &[Stop], place: &str, completed: bool) -> bool {
+    let mut there = theirs.iter().filter(|stop| stop.place.id == place);
+    there.all(|stop| stop.done == completed)
 }
 
-/// The places where the server is about to be told something else.
-fn changing<'a>(theirs: &'a [Stop], wanted: &'a [bool]) -> impl Iterator<Item = String> + 'a {
-    let stops = theirs.iter().zip(wanted);
-    let stops = stops.filter(|(stop, wanted)| stop.done != **wanted);
-    stops.map(|(stop, _)| stop.place.id.clone())
-}
-
-fn nothing_settled(claim: &Claim) -> HaulProgress {
+fn nothing_settled(claim: &Claim, epoch: &str) -> HaulProgress {
     HaulProgress {
         claim: claim.clone(),
         revision: 0,
-        epoch: String::new(),
+        epoch: epoch.into(),
         done: Places::default(),
         sending: Places::default(),
+        undone: Places::default(),
         left: None,
     }
 }
 
-fn done(stops: &[Stop]) -> Vec<bool> {
-    stops.iter().map(|stop| stop.done).collect()
+/// What is kept of the stops of one kind.
+struct Kept<'a> {
+    done: &'a mut BTreeSet<String>,
+    sending: &'a mut BTreeSet<String>,
+    undone: &'a mut BTreeSet<String>,
+}
+
+impl Kept<'_> {
+    /// The plan and the server have said the same of this stop.
+    fn settle(&mut self, place: &str, completed: bool) {
+        // What was sent may have been there for a while.
+        let was_sent = self.sending.remove(place);
+        if completed {
+            self.done.insert(place.into());
+            self.undone.remove(place);
+        } else if self.done.remove(place) || was_sent {
+            self.undone.insert(place.into());
+        }
+    }
+
+    /// What to tell the server, which has just said what it has. Where that is
+    /// something else, it goes into `changed` and counts as being sent.
+    fn compare(self, theirs: &[Stop], stops: &Stops, changed: &mut Stops) -> Vec<bool> {
+        let mut kept = self;
+        // A stop that the plan doesn't have says nothing, and undoes nothing when
+        // it comes back.
+        for places in [&mut kept.done, &mut kept.sending, &mut kept.undone] {
+            places.retain(|place| stops.contains_key(place));
+        }
+        for (place, completed) in stops {
+            // Perhaps by the last try, whose answer got lost.
+            if agrees(theirs, place, *completed) {
+                kept.settle(place, *completed);
+            }
+        }
+        for stop in theirs {
+            let place = &stop.place.id;
+            if let Some(ours) = stops.get(place)
+                && *ours != stop.done
+                && kept.is_ours(place, *ours)
+            {
+                changed.insert(place.clone(), *ours);
+                kept.sending.insert(place.clone());
+            }
+        }
+        let wanted = theirs.iter().map(|stop| changed.get(&stop.place.id));
+        let wanted = wanted.zip(theirs);
+        wanted
+            .map(|(ours, stop)| ours.copied().unwrap_or(stop.done))
+            .collect()
+    }
+
+    /// Whether what the plan says of this stop is the player's doing, and the
+    /// server may not have it.
+    fn is_ours(&self, place: &str, completed: bool) -> bool {
+        completed != self.done.contains(place) || self.sending.contains(place)
+    }
+}
+
+/// Pickups and deliveries, always in this order.
+fn kinds(kept: &mut HaulProgress) -> [Kept<'_>; 2] {
+    let (done, sending, undone) = (&mut kept.done, &mut kept.sending, &mut kept.undone);
+    [
+        Kept {
+            done: &mut done.pickups,
+            sending: &mut sending.pickups,
+            undone: &mut undone.pickups,
+        },
+        Kept {
+            done: &mut done.deliveries,
+            sending: &mut sending.deliveries,
+            undone: &mut undone.deliveries,
+        },
+    ]
+}
+
+fn stops_of(progress: &Progress) -> [&Stops; 2] {
+    [&progress.pickups, &progress.deliveries]
+}
+
+/// What still holds in this epoch. After a restore, the server may have something
+/// older for every stop that was ever finished, so there the plan counts.
+fn within(kept: &HaulProgress, epoch: &str) -> HaulProgress {
+    let mut kept = kept.clone();
+    if kept.epoch != epoch {
+        kept.epoch = epoch.into();
+        for kept in kinds(&mut kept) {
+            kept.sending.append(kept.done);
+            kept.sending.append(kept.undone);
+        }
+    }
+    kept
+}
+
+/// What is kept of a part if the plan is older than that. Then it lacks what has
+/// been done since, and still has what has been undone, and neither is news. But
+/// a stop that was never known to be finished may not have been sent.
+fn before_all_that(mut kept: HaulProgress, progress: &Progress, revision: u64) -> HaulProgress {
+    kept.revision = revision;
+    kept.left = None;
+    for (kept, stops) in kinds(&mut kept).into_iter().zip(stops_of(progress)) {
+        let finished = |place: &String| stops.get(place) == Some(&true);
+        kept.done.append(kept.undone);
+        kept.done.retain(finished);
+        kept.sending.retain(finished);
+    }
+    kept
+}
+
+/// What the page was told that somebody has marked elsewhere, until it has written
+/// that into the plan, and how long it may take for that.
+#[derive(Default)]
+pub struct Offers(BTreeMap<(Claim, usize, String), (bool, Instant)>);
+
+impl Offers {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The page asks again, and is about to be told what still counts.
+    fn ask(&mut self) {
+        let late = Instant::now() + TAKEN_LATE;
+        for (_, until) in self.0.values_mut() {
+            *until = late.min(*until);
+        }
+    }
+
+    fn make(&mut self, claim: &Claim, kind: usize, place: &str, completed: bool) {
+        let offer = (completed, Instant::now() + TAKEN_WITHIN);
+        self.0.insert((claim.clone(), kind, place.into()), offer);
+    }
+
+    fn end(&mut self) {
+        let now = Instant::now();
+        self.0.retain(|_, (_, until)| now < *until);
+    }
+
+    /// Whether this is what the page was told to write.
+    fn take(&mut self, claim: &Claim, kind: usize, place: &str, completed: bool) -> bool {
+        let stop = (claim.clone(), kind, place.to_owned());
+        let is_it = self.0.get(&stop).is_some_and(|it| it.0 == completed);
+        if is_it {
+            self.0.remove(&stop);
+        }
+        is_it
+    }
+}
+
+/// What the server is told about a part.
+struct Sending {
+    body: Value,
+    /// What the plan said when that was decided, and in which revision.
+    progress: Progress,
+    revision: u64,
+    /// The stops where the server has something else until then.
+    changed: Progress,
+}
+
+enum Decision {
+    /// The server has all of it.
+    Settled,
+    Send(Sending),
+    /// The part isn't the player's to report on any more.
+    Over,
+}
+
+/// Stops of a part that somebody has marked on another device or in a browser.
+#[derive(Serialize)]
+pub struct Elsewhere {
+    id: String,
+    part: String,
+    claim: String,
+    pickups: Stops,
+    deliveries: Stops,
 }
 
 impl Data {
     /// Note what has been taken out of the plan before the server knew of it, and
-    /// forget everything else that isn't in the plan. Returns what is.
+    /// what the plan and the server say alike. Forget everything else that isn't
+    /// in the plan. Returns what is.
     pub fn note_plan(&mut self, plan: &SharedPlan) -> Flown {
-        let (flown, left) = plan.take_left();
+        let (flown, Changes { left, turned }) = plan.take_changes();
+        self.offers.end();
+        // How a part was when it came back.
+        let back = |claim: &Claim| {
+            let now = flown.parts.get(claim)?;
+            Some(turned.get(claim).unwrap_or(now))
+        };
         for (claim, left) in left {
-            if let Some(back) = flown.parts.get(&claim) {
+            let back = back(&claim);
+            if back.is_some_and(|back| *back != left.progress) {
                 // It may have come back from an old copy, which undoes nothing.
-                if *back != left.progress {
-                    self.settled.remove(&claim);
-                }
-            } else if !self.is_over(&claim) && self.is_unsettled(&claim, &left.progress) {
+                self.settled.remove(&claim);
+                continue;
+            }
+            self.agree(&claim, &left.progress, Some(&left.turned), left.revision);
+            let is_news = || !self.is_over(&claim) && self.is_unsettled(&claim, &left.progress);
+            if back.is_none() && is_news() {
                 let kept = self.settled.entry(claim.clone());
-                let kept = kept.or_insert_with(|| nothing_settled(&claim));
+                let kept = kept.or_insert_with(|| nothing_settled(&claim, ""));
                 kept.revision = left.revision;
                 kept.left = Some(left.progress);
             }
         }
-        self.settled.retain(
-            |claim, kept| match (flown.parts.get(claim), kept.left.take()) {
+        self.settled
+            .retain(|claim, kept| match (back(claim), kept.left.take()) {
                 (None, None) => false,
                 (None, left) => {
                     kept.left = left;
@@ -146,8 +337,10 @@ impl Data {
                 }
                 (Some(_), None) => true,
                 (Some(back), Some(left)) => *back == left,
-            },
-        );
+            });
+        for (claim, progress) in &flown.parts {
+            self.agree(claim, progress, turned.get(claim), flown.revision);
+        }
         let left = self.settled.values().filter(|kept| kept.left.is_some());
         let mut left: Vec<_> = left.map(|it| (it.revision, it.claim.clone())).collect();
         left.sort();
@@ -157,17 +350,114 @@ impl Data {
         flown
     }
 
+    /// The same as `agree` for news about one haul.
+    pub fn agree_on(&mut self, haul: &str, flown: &Flown) {
+        let parts = flown.parts.iter().filter(|(claim, _)| claim.id == haul);
+        for (claim, progress) in parts {
+            self.agree(claim, progress, None, flown.revision);
+        }
+    }
+
+    /// Settle every stop where the plan says what the server says, or said so for
+    /// a moment: `turned` has what stops first turned into since the last time.
+    /// The server needn't be asked for that. But where something is being sent,
+    /// only its answer can tell what it has.
+    fn agree(
+        &mut self,
+        claim: &Claim,
+        progress: &Progress,
+        turned: Option<&Progress>,
+        revision: u64,
+    ) {
+        let is_ours = self.account.as_ref() == Some(&claim.server) && !self.is_over(claim);
+        let Some(epoch) = self.epoch.as_ref().filter(|_| is_ours) else {
+            return;
+        };
+        let before = self.settled.get(claim).cloned();
+        let before = before.unwrap_or_else(|| nothing_settled(claim, epoch));
+        let haul = self.whole.get(&claim.id).filter(|it| it.epoch == *epoch);
+        let part = haul.and_then(|haul| haul.part_of(claim));
+        let theirs = part.map(|part| [&part.pickups, &part.deliveries]);
+        let mut kept = before.clone();
+        for (kind, mut kept) in kinds(&mut kept).into_iter().enumerate() {
+            for (place, now) in stops_of(progress)[kind] {
+                if kept.sending.contains(place) {
+                    continue;
+                }
+                let first = turned.and_then(|turned| stops_of(turned)[kind].get(place));
+                for said in first.into_iter().chain([now]) {
+                    let is_told = theirs.is_some_and(|it| agrees(it[kind], place, *said));
+                    if self.offers.take(claim, kind, place, *said) || is_told {
+                        kept.settle(place, *said);
+                    }
+                }
+            }
+        }
+        if kept != before {
+            kept.revision = revision;
+            self.settled.insert(claim.clone(), kept);
+        }
+    }
+
+    /// What somebody has marked elsewhere in the parts in the plan. The page is
+    /// expected to write it there.
+    pub fn elsewhere(&mut self, flown: &Flown, account: &str) -> Vec<Elsewhere> {
+        self.offers.ask();
+        let mut all = Vec::new();
+        for (claim, progress) in &flown.parts {
+            if claim.server != account || self.is_over(claim) {
+                continue;
+            }
+            let haul = self.whole.get(&claim.id);
+            let haul = haul.filter(|haul| self.epoch.as_ref() == Some(&haul.epoch));
+            let Some((haul, part)) = haul.and_then(|haul| Some((haul, haul.part_of(claim)?)))
+            else {
+                continue;
+            };
+            let kept = self.settled.get(claim).cloned();
+            let mut kept = kept.unwrap_or_else(|| nothing_settled(claim, &haul.epoch));
+            if kept.epoch != haul.epoch {
+                continue;
+            }
+            let marked = |kept: Kept, theirs: &[Stop], stops: &Stops| -> Stops {
+                let stops = stops
+                    .iter()
+                    .filter(|(place, now)| !kept.is_ours(place, **now));
+                let marked = stops.filter_map(|(place, now)| {
+                    let theirs = done_at(theirs, place).filter(|theirs| theirs != now)?;
+                    Some((place.clone(), theirs))
+                });
+                marked.collect()
+            };
+            let [pickups, deliveries] = kinds(&mut kept);
+            let pickups = marked(pickups, &part.pickups, &progress.pickups);
+            let deliveries = marked(deliveries, &part.deliveries, &progress.deliveries);
+            for (kind, stops) in [&pickups, &deliveries].into_iter().enumerate() {
+                for (place, completed) in stops {
+                    self.offers.make(claim, kind, place, *completed);
+                }
+            }
+            if !pickups.is_empty() || !deliveries.is_empty() {
+                all.push(Elsewhere {
+                    id: claim.id.clone(),
+                    part: claim.part.clone(),
+                    claim: claim.claim.clone(),
+                    pickups,
+                    deliveries,
+                });
+            }
+        }
+        all
+    }
+
     /// The player has freed a part of this haul, so there is nothing more to say
     /// about claims that it doesn't have any more.
     pub fn give_back(&mut self, plan: &SharedPlan, account: &str, haul: &Haul) {
         let flown = self.note_plan(plan);
-        let has = |claim: &Claim| {
-            let mut parts = haul.parts.iter();
-            parts.any(|part| part.id == claim.part && part.claim.as_ref() == Some(&claim.claim))
-        };
         let claims = flown.parts.keys().chain(self.settled.keys());
         let over: BTreeSet<Claim> = claims
-            .filter(|claim| claim.server == account && claim.id == haul.id && !has(claim))
+            .filter(|claim| claim.server == account && claim.id == haul.id)
+            .filter(|claim| haul.part_of(claim).is_none())
             .cloned()
             .collect();
         for claim in over {
@@ -207,53 +497,105 @@ impl Data {
     }
 
     fn is_unsettled(&self, claim: &Claim, progress: &Progress) -> bool {
-        let nothing = Places::default();
         let kept = self.settled.get(claim);
         if kept.is_some_and(|it| it.left.is_some()) {
             return true;
         }
-        let kept = kept.filter(|it| self.epoch.as_ref().is_none_or(|epoch| *epoch == it.epoch));
-        let (done, sending) = kept.map_or((&nothing, &nothing), |it| (&it.done, &it.sending));
-        differ(&progress.pickups, &done.pickups, &sending.pickups)
-            || differ(&progress.deliveries, &done.deliveries, &sending.deliveries)
+        let mut kept = kept.map_or_else(
+            || nothing_settled(claim, ""),
+            |kept| within(kept, self.epoch.as_ref().unwrap_or(&kept.epoch)),
+        );
+        let mut all = kinds(&mut kept).into_iter().zip(stops_of(progress));
+        all.any(|(kept, stops)| stops.iter().any(|(place, now)| kept.is_ours(place, *now)))
     }
 
-    /// Whether the server should be asked for this haul only to learn its epoch.
-    /// It may have been restored from a backup while nobody was signed in.
+    /// Whether the server should be asked for this haul only to learn its epoch, or
+    /// what it has in this one. It may have been restored from a backup while
+    /// nobody was signed in.
     fn is_unchecked(&self, claim: &Claim) -> bool {
-        !self.is_epoch_sure && self.settled.contains_key(claim)
+        let is_old = |kept: &HaulProgress| self.epoch.as_ref() != Some(&kept.epoch);
+        let kept = self.settled.get(claim);
+        kept.is_some_and(|kept| !self.is_epoch_sure || is_old(kept))
     }
 
-    /// The server knows of all this now, in this epoch.
-    fn settle(&mut self, claim: &Claim, progress: &Progress, revision: u64, epoch: &str) {
-        let done = |stops: &Stops| -> BTreeSet<String> {
-            let done = stops.iter().filter(|(_, completed)| **completed);
-            done.map(|(place, _)| place.clone()).collect()
+    /// How far the player is with this part, and in which revision of the plan.
+    fn plan_of(&mut self, claim: &Claim, plan: &SharedPlan) -> Option<(Progress, u64)> {
+        let mut flown = self.note_plan(plan);
+        let left = || self.settled.get(claim)?.left.clone();
+        Some((flown.parts.remove(claim).or_else(left)?, flown.revision))
+    }
+
+    /// What to tell the server, which has just been asked for this haul. That is
+    /// noted as being sent.
+    fn decide(&mut self, haul: Haul, claim: &Claim, progress: Progress, revision: u64) -> Decision {
+        // Something newer may have come while this was on its way.
+        let known = self.whole.get(&haul.id);
+        let known = known.filter(|it| it.epoch == haul.epoch && it.version > haul.version);
+        let haul = known.cloned().unwrap_or(haul);
+        let Some(part) = haul.part_of(claim) else {
+            return Decision::Over;
         };
-        let before = self.settled.remove(claim).and_then(|kept| kept.left);
-        let left = match before {
-            // That was the last there was to say.
-            Some(left) if left == *progress => return,
-            left => left,
-        };
-        let settled = HaulProgress {
-            claim: claim.clone(),
+        let kept = self.settled.get(claim);
+        let mut kept = kept.map_or_else(
+            || nothing_settled(claim, &haul.epoch),
+            |kept| within(kept, &haul.epoch),
+        );
+        kept.revision = revision;
+        let mut changed = Progress::default();
+        let [pickups, deliveries] = kinds(&mut kept);
+        let (stops, changes) = (&progress.pickups, &mut changed.pickups);
+        let pickups = pickups.compare(&part.pickups, stops, changes);
+        let (stops, changes) = (&progress.deliveries, &mut changed.deliveries);
+        let deliveries = deliveries.compare(&part.deliveries, stops, changes);
+        let is_settled = changed == Progress::default();
+        if !is_settled && !haul.is_open() {
+            return Decision::Over;
+        }
+        self.settled.insert(claim.clone(), kept);
+        let sending = Sending {
+            body: json!({"claim": claim.claim, "version": haul.version, "pickups": pickups,
+                "deliveries": deliveries}),
+            progress,
+            changed,
             revision,
-            epoch: epoch.into(),
-            done: Places {
-                pickups: done(&progress.pickups),
-                deliveries: done(&progress.deliveries),
-            },
-            sending: Places::default(),
-            left,
         };
-        self.settled.insert(claim.clone(), settled);
+        if is_settled {
+            self.settle(claim, &sending);
+            return Decision::Settled;
+        }
+        Decision::Send(sending)
+    }
+
+    /// The server has taken this, and may have changed again since.
+    fn answered(&mut self, claim: &Claim, sent: &Sending, plan: &SharedPlan) {
+        let flown = self.note_plan(plan);
+        self.settle(claim, sent);
+        self.agree_on(&claim.id, &flown);
+    }
+
+    /// The server has got all of this. Whether the plan still says so is another
+    /// matter.
+    fn settle(&mut self, claim: &Claim, sent: &Sending) {
+        let Some(kept) = self.settled.get_mut(claim) else {
+            return;
+        };
+        if kept.left.as_ref() == Some(&sent.progress) {
+            // That was the last there was to say.
+            self.settled.remove(claim);
+            return;
+        }
+        kept.revision = kept.revision.max(sent.revision);
+        for (mut kept, changed) in kinds(kept).into_iter().zip(stops_of(&sent.changed)) {
+            for (place, completed) in changed {
+                kept.settle(place, *completed);
+            }
+        }
     }
 }
 
 impl Community {
-    /// Read what was settled before this start. If the plan is an older one by
-    /// now, what it lacks hasn't been undone by the player.
+    /// Read what was settled before this start. The plan may be an older one by
+    /// now.
     pub(super) fn remember_settled(&self, plan: &SharedPlan) {
         let flown = plan.flown();
         let file = self.0.settings.as_deref();
@@ -262,7 +604,12 @@ impl Community {
         data.saved.clone_from(&settled);
         let settled = settled
             .into_iter()
-            .filter(|it| it.revision <= flown.revision || !flown.parts.contains_key(&it.claim));
+            .map(|it| match flown.parts.get(&it.claim) {
+                Some(older) if it.revision > flown.revision => {
+                    before_all_that(it, older, flown.revision)
+                }
+                _ => it,
+            });
         data.settled = settled.map(|it| (it.claim.clone(), it)).collect();
         data.note_plan(plan);
     }
@@ -389,6 +736,8 @@ impl Community {
             "not_found" if supported => report.over = true,
             // A server from before there were hauls would say so of each of them.
             "not_found" => report.rest.failed(Some(RECHECK)),
+            // Somebody else is busy with this haul, which is nothing to do with others.
+            "haul_changed" => report.rest.failed(None),
             // It wouldn't take the same another time either.
             "bad_request" | "not_allowed" => {
                 report.rest.failed(None);
@@ -408,9 +757,7 @@ impl Community {
     }
 
     /// Bring the server in line with the plan. Returns whether the part is still
-    /// the player's to report on. What the server has is asked first: another
-    /// computer of the player may have told it something, or somebody may have
-    /// freed the part and claimed it.
+    /// the player's to report on.
     async fn bring_up(
         &self,
         key: &Key,
@@ -419,82 +766,79 @@ impl Community {
         claim: &Claim,
         sent: &mut Option<Progress>,
     ) -> Result<bool, Trouble> {
-        let now = |data: &mut Data| {
-            let mut flown = data.note_plan(plan);
-            let left = || data.settled.get(claim)?.left.clone();
-            Some((flown.parts.remove(claim).or_else(left)?, flown.revision))
-        };
-        *sent = (self.hauls_for(key)).and_then(|mut data| Some(now(&mut data)?.0));
+        let mut tries = 1;
+        loop {
+            let trying = self.try_to_bring_up(key, me, plan, claim, sent, true);
+            let answer = trying.await;
+            match answer.as_ref().map_err(Trouble::code) {
+                Err("haul_changed") if tries < TRIES => tries += 1,
+                Err("haul_closed") => {
+                    // Perhaps by somebody who has marked the same.
+                    let looking = self.try_to_bring_up(key, me, plan, claim, sent, false);
+                    return match looking.await {
+                        Ok(false) => answer,
+                        other => other,
+                    };
+                }
+                _ => return answer,
+            }
+        }
+    }
+
+    /// What the server has is asked first: another device of the player may have
+    /// told it something, or somebody may have freed the part and claimed it. It
+    /// refuses what was decided by an older version of the haul.
+    async fn try_to_bring_up(
+        &self,
+        key: &Key,
+        me: &str,
+        plan: &SharedPlan,
+        claim: &Claim,
+        sent: &mut Option<Progress>,
+        may_send: bool,
+    ) -> Result<bool, Trouble> {
+        if let Some(mut data) = self.hauls_for(key) {
+            *sent = data.plan_of(claim, plan).map(|(progress, _)| progress);
+        }
         let haul = self.whole_haul(key, me, &claim.id).await?;
-        let (progress, revision, pickups, deliveries) = {
+        let sending = {
             let Some(mut data) = self.hauls_for(key) else {
                 return Ok(true);
             };
-            data.learn(&haul, me);
+            data.learn(&haul, me, Some(plan));
             // By now the plan may say something else, or have lost the mission.
-            let Some((progress, revision)) = now(&mut data) else {
+            let Some((progress, revision)) = data.plan_of(claim, plan) else {
                 return Ok(true);
             };
             *sent = Some(progress.clone());
-            let ours =
-                |part: &&Part| part.id == claim.part && part.claim.as_ref() == Some(&claim.claim);
-            let Some(part) = haul.parts.iter().find(ours) else {
-                return Ok(false);
-            };
-            let known = data.settled.get(claim).cloned();
-            let mut known = known.unwrap_or_else(|| nothing_settled(claim));
-            if haul.epoch != known.epoch {
-                known = HaulProgress {
-                    left: known.left,
-                    ..nothing_settled(claim)
-                };
+            match data.decide(haul, claim, progress, revision) {
+                Decision::Settled => return Ok(true),
+                Decision::Send(sending) if may_send => sending,
+                Decision::Send(_) | Decision::Over => return Ok(false),
             }
-            let (done_then, sending) = (&known.done, &known.sending);
-            let pickups = wanted(
-                &part.pickups,
-                &progress.pickups,
-                &done_then.pickups,
-                &sending.pickups,
-            );
-            let deliveries = wanted(
-                &part.deliveries,
-                &progress.deliveries,
-                &done_then.deliveries,
-                &sending.deliveries,
-            );
-            if pickups == done(&part.pickups) && deliveries == done(&part.deliveries) {
-                // Perhaps by the last try, whose answer got lost.
-                data.settle(claim, &progress, revision, &haul.epoch);
-                return Ok(true);
-            }
-            if !haul.is_open() {
-                return Ok(false);
-            }
-            known.revision = revision;
-            known.epoch.clone_from(&haul.epoch);
-            let sending = &mut known.sending;
-            sending.pickups.extend(changing(&part.pickups, &pickups));
-            sending
-                .deliveries
-                .extend(changing(&part.deliveries, &deliveries));
-            data.settled.insert(claim.clone(), known);
-            (progress, revision, pickups, deliveries)
         };
         // Should the answer get lost, this may be all that is left to know that
         // the server can have it, even after a restart.
         self.keep_settled().await;
         let path = format!("/v1/hauls/{}/parts/{}/progress", claim.id, claim.part);
-        let body = json!({"claim": claim.claim, "pickups": pickups, "deliveries": deliveries});
         let answer: Haul = self
-            .read(&key.address, Method::PUT, &path, Some(key), Some(&body))
+            .read(
+                &key.address,
+                Method::PUT,
+                &path,
+                Some(key),
+                Some(&sending.body),
+            )
             .await?;
         let answer = answer.checked(me).filter(|haul| haul.id == claim.id);
         let answer = answer.ok_or_else(|| unexpected(&key.address))?;
         if let Some(mut data) = self.hauls_for(key) {
-            data.learn(&answer, me);
-            data.note_plan(plan);
-            data.settle(claim, &progress, revision, &answer.epoch);
+            data.learn(&answer, me, Some(plan));
+            data.answered(claim, &sending, plan);
         }
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests;

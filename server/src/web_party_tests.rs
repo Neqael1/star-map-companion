@@ -102,7 +102,7 @@ async fn a_party_sees_ships_places_and_squads_as_agreed() {
             "id": person.id, "name": name, "online": true, "squad": squad, "status": status,
         })
     };
-    let party = |squads: Value, members: [Value; 2]| json!({ "code": code, "leader": ada.id, "squads": squads, "members": members });
+    let party = |squads: Value, members: [Value; 2]| json!({ "code": code, "leader": ada.id, "hauls": [], "squads": squads, "members": members });
     let expected = party(
         json!([
             { "id": red, "name": "Red", "lead": null },

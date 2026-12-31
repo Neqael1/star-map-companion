@@ -217,6 +217,7 @@ async fn members_see_each_other_come_and_go() {
     let state = first.state().await;
     let expected = json!({
         "type": "state", "online": [ada.id], "visible": true, "party": null, "hauls": 1,
+        "haul_parties": [],
     });
     assert_eq!(state, expected);
 
@@ -390,7 +391,7 @@ async fn a_party_is_told_to_its_members_with_names_that_can_be_told_apart() {
     let code = community.new_party(ada).await;
     let party = community.join(bo, &code.to_lowercase()).await.json();
     let expected = json!({
-        "code": code, "leader": ada.id, "squads": [], "members": [
+        "code": code, "leader": ada.id, "hauls": [], "squads": [], "members": [
             { "id": ada.id, "name": "player0", "online": true, "squad": null, "status": null },
             // Without a stream.
             { "id": bo.id, "name": "player1", "online": false, "squad": null, "status": null },
@@ -452,6 +453,7 @@ async fn the_live_connection_and_parties_are_for_members_only() {
         ("PUT", "/v1/party/squads/x"),
         ("DELETE", "/v1/party/squads/x"),
         ("PUT", "/v1/party/members/x/squad"),
+        ("POST", "/v1/hauls/x/party"),
     ] {
         for token in ["", STATE] {
             let answer = community.api(method, path, token, Some(body.clone())).await;

@@ -22,7 +22,10 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use http_body_util::BodyExt;
-use hyper::{Response, body::Incoming};
+use hyper::{
+    Response,
+    body::{Bytes, Incoming},
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -32,7 +35,8 @@ use tokio::{
 
 use super::{
     ANSWER_LIMIT, Community, Key, NAME_LIMIT, RECHECK, REFRESH_EVERY, Trouble, WHOLE,
-    asked_to_wait, finish, is_id, known, plain, refusal, refused, request,
+    asked_to_wait, finish, finish_or_trouble, hauls, is_id, known, plain, refusal, refused,
+    request,
     share::{self, Whereabouts},
     unexpected,
 };
@@ -69,6 +73,8 @@ pub const ONLINE_LIMIT: usize = 2_000;
 pub const PARTY_LIMIT: usize = 200;
 /// Several times as many squads as the server lets a party have.
 pub const SQUAD_LIMIT: usize = 50;
+/// Several times as many hauls as can be open on a server.
+pub const HAUL_LIMIT: usize = 1_000;
 
 #[derive(Clone, Deserialize, Serialize)]
 struct PartyMember {
@@ -96,6 +102,17 @@ struct Party {
     /// `None` if the server knows none, and so nothing about ships and places.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     squads: Option<Vec<Squad>>,
+    /// The hauls it is for. `None` if the server knows no parties for hauls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hauls: Option<Vec<String>>,
+}
+
+/// There is a party for a haul that the player has to do with.
+#[derive(Clone, Deserialize, Serialize)]
+struct HaulParty {
+    haul: String,
+    /// How many are in it. The server never says who.
+    members: usize,
 }
 
 impl Party {
@@ -110,7 +127,8 @@ impl Party {
         }
         let fits = self.members.len() <= PARTY_LIMIT;
         let squads = self.check_squads();
-        (code && ids && fits && squads && is_id(&self.leader)).then_some(self)
+        let hauls = are_hauls(self.hauls.iter().flatten());
+        (code && ids && fits && squads && hauls && is_id(&self.leader)).then_some(self)
     }
 
     /// Whether the squads can be used, without what points to nowhere.
@@ -141,6 +159,13 @@ impl Party {
     }
 }
 
+/// Whether these can be the IDs of different hauls.
+fn are_hauls<'a>(ids: impl Iterator<Item = &'a String>) -> bool {
+    let mut known = HashSet::new();
+    let mut ids = ids.take(HAUL_LIMIT + 1);
+    ids.all(|id| is_id(id) && known.insert(id)) && known.len() <= HAUL_LIMIT
+}
+
 /// What the server says.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct News {
@@ -154,10 +179,13 @@ pub struct News {
     /// Counts the changes to hauls. `None` if the server knows none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hauls: Option<u64>,
+    /// `None` if the server knows no parties for hauls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    haul_parties: Option<Vec<HaulParty>>,
 }
 
 impl News {
-    fn read(line: Value) -> Option<Self> {
+    pub fn read(line: Value) -> Option<Self> {
         let mut news: Self = serde_json::from_value(line).ok()?;
         news.connected = true;
         news.party = match news.party {
@@ -166,6 +194,9 @@ impl News {
         };
         let fits = news.online.len() <= ONLINE_LIMIT;
         let fits = fits && news.visible.is_some() && news.hauls.is_none_or(|it| it <= WHOLE);
+        let parties = || news.haul_parties.iter().flatten();
+        let fits = fits && are_hauls(parties().map(|party| &party.haul));
+        let fits = fits && parties().all(|party| party.members <= PARTY_LIMIT);
         (fits && news.online.iter().all(|id| is_id(id))).then_some(news)
     }
 
@@ -187,6 +218,7 @@ impl News {
             visible: None,
             party: None,
             hauls: None,
+            haul_parties: None,
         }
     }
 }
@@ -691,24 +723,38 @@ impl Community {
     /// to show, as with a server that has no live connection. But whoever shares
     /// their ship can always see that, and stop it.
     pub fn news(&self) -> Option<Told> {
+        self.news_with(None)
+    }
+
+    /// The same with the party that the server has just answered this key with,
+    /// whatever else is known. Nobody else is shown that party.
+    fn news_with(&self, answer: Option<(Key, Option<Party>)>) -> Option<Told> {
         let (key, me) = {
             let state = self.state();
             let session = state.session.as_ref().filter(|_| state.attempt.is_none())?;
             (session.key.clone(), session.account.id.clone())
         };
         let account = self.account()?;
+        let answer = answer.filter(|(asked, _)| Some(asked) == key.as_ref());
+        let answer = answer.map(|(_, party)| party);
         let last = self.0.live.last();
         let last = last.as_ref().filter(|last| Some(&last.key) == key.as_ref());
         let Some(last) = last else {
             let share = self.0.share.shown(&account, None, None, false);
-            let news = News::none();
-            return (share.matters()).then_some(Told { news, me, share });
+            let mut news = News::none();
+            news.party = answer.flatten();
+            let matters = share.matters() || news.party.is_some();
+            return matters.then_some(Told { news, me, share });
         };
         let mut news = last.news.clone();
         news.connected = last.lost.is_none();
         if last.lost.is_some_and(|lost| lost.elapsed() >= KEPT) {
             news.online.clear();
             news.party = None;
+            news.haul_parties.iter_mut().for_each(Vec::clear);
+        }
+        if let Some(party) = answer {
+            news.party = party;
         }
         let squads = news.party.as_ref().map(|party| party.squads.is_some());
         let seen = news.member(&me).is_some_and(|it| it.status.is_some());
@@ -739,6 +785,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
             "/api/community/party/members/{id}/squad",
             put(move_to_squad),
         )
+        .route("/api/community/hauls/{id}/party", post(join_party_of_haul))
 }
 
 pub type NewsAnswer = Result<Json<Option<Told>>, ApiError>;
@@ -781,35 +828,44 @@ async fn set_visible(
 }
 
 /// Pass on something about the party. The server answers with the party as it
-/// is then, or with nothing after leaving it.
+/// is then, or with nothing after leaving it, and so does this. What is kept may
+/// be newer or older than that by now, and is left to the stream.
+async fn ask_about_party(
+    community: Community,
+    method: Method,
+    path: String,
+    body: Option<Value>,
+) -> Result<Json<Option<Told>>, Trouble> {
+    finish_or_trouble(async move {
+        let key = community.key_or_trouble().await?;
+        let live = &community.0.live;
+        let asked = live.states();
+        let answer = community.act_with(&key, method, &path, body.as_ref());
+        let party = match answer.await? {
+            Value::Null => None,
+            answer => {
+                let party = serde_json::from_value::<Party>(answer).ok();
+                let party = party.and_then(Party::checked);
+                Some(party.ok_or_else(|| unexpected(&key.address))?)
+            }
+        };
+        live.correct(&key, asked, |last| {
+            last.news.party.clone_from(&party);
+            last.said = None;
+        });
+        Ok(Json(community.news_with(Some((key, party)))))
+    })
+    .await
+}
+
 async fn change_party(
     community: Community,
     method: Method,
     path: String,
     body: Option<Value>,
 ) -> NewsAnswer {
-    let work = community.clone();
-    finish(async move {
-        let key = work.key().await?;
-        let asked = work.0.live.states();
-        let answer = work.act(method, &path, body.as_ref()).await?;
-        let party = match answer {
-            Value::Null => None,
-            answer => {
-                let party = serde_json::from_value::<Party>(answer).ok();
-                let party = party.and_then(Party::checked);
-                Some(party.ok_or_else(|| unexpected(&key.address).into_message())?)
-            }
-        };
-        let live = &work.0.live;
-        live.correct(&key, asked, |last| {
-            last.news.party = party;
-            last.said = None;
-        });
-        Ok(())
-    })
-    .await?;
-    Ok(Json(community.news()))
+    let answer = ask_about_party(community, method, path, body).await;
+    answer.map_err(|trouble| refused(trouble.into_message()))
 }
 
 async fn make_party(Extension(community): Extension<Community>) -> NewsAnswer {
@@ -834,6 +890,36 @@ async fn join_party(
     }
     let body = Some(json!(request));
     change_party(community, Method::POST, "/v1/party/join".into(), body).await
+}
+
+/// What the player has agreed to.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Expected {
+    Start,
+    Join,
+}
+
+#[derive(Deserialize, Serialize)]
+struct EnterRequest {
+    expect: Option<Expected>,
+}
+
+/// Join the party of a haul, or start it: what the page expects, or whatever fits
+/// if it doesn't say. It has to tell some refusals from others, as with hauls.
+async fn join_party_of_haul(
+    Extension(community): Extension<Community>,
+    Path(id): Path<String>,
+    request: Bytes,
+) -> NewsAnswer {
+    hauls::known_ids(&[&id])?;
+    let request = hauls::read_if_any::<EnterRequest>(&request)?;
+    // The server refuses null.
+    let body = request.filter(|request| request.expect.is_some());
+    let body = body.map(|request| json!(request));
+    let path = format!("/v1/hauls/{id}/party");
+    let answer = ask_about_party(community, Method::POST, path, body).await;
+    answer.map_err(hauls::refuse)
 }
 
 async fn remove_from_party(

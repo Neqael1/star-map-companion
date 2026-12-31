@@ -8,7 +8,7 @@
 mod posted;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -292,6 +292,15 @@ impl Found {
             return Ok(());
         }
         by.need(Permission::ManageHauls)
+    }
+
+    /// The accounts of whoever posted it and of all who have a part of it.
+    fn concerns(&self, connection: &Connection) -> rusqlite::Result<HashSet<String>> {
+        let query = "SELECT DISTINCT holder FROM haul_parts
+                     WHERE haul = ?1 AND holder IS NOT NULL";
+        let mut query = connection.prepare(query)?;
+        let holders = query.query_map([self.number], |row| row.get(0))?;
+        holders.chain(self.poster.clone().map(Ok)).collect()
     }
 
     fn is_posted_by(&self, account: &Account) -> bool {
@@ -606,6 +615,29 @@ impl Database {
         show(&change, id, &by)
     }
 
+    /// Whom an open haul concerns, if `by` is one of them.
+    pub fn concerned_by_haul(&self, id: &str, by: &str) -> Result<HashSet<String>, Problem> {
+        let haul = find(&self.connection, id)?;
+        let concerns = haul.concerns(&self.connection)?;
+        if !concerns.contains(by) {
+            return Err(Problem::NotAllowed(
+                "Only whoever posted a haul and those who have a part of it can do that.",
+            ));
+        }
+        haul.need_open()?;
+        Ok(concerns)
+    }
+
+    /// Whom a haul concerns, or nothing if it is closed or gone.
+    pub fn concerned_by_open_haul(&self, id: &str) -> Result<Option<HashSet<String>>, Problem> {
+        let haul = match find(&self.connection, id) {
+            Ok(haul) if !haul.is_closed => haul,
+            Ok(_) | Err(Problem::NotFound) => return Ok(None),
+            Err(problem) => return Err(problem),
+        };
+        Ok(Some(haul.concerns(&self.connection)?))
+    }
+
     /// Post a haul, or find the one that was posted with the same key. Returns
     /// whether it is new.
     pub fn post_haul(&mut self, by: &str, new: NewHaul, now: u64) -> Result<(Haul, bool), Problem> {
@@ -805,7 +837,7 @@ pub struct Progress {
     pub claim: String,
     pub pickups: Vec<bool>,
     pub deliveries: Vec<bool>,
-    /// Of the haul that this goes by. An app leaves it out: its plan has the last
-    /// word on the stops, and it asks for the others right before.
+    /// Of the haul that this goes by. Apps before 0.13.0 leave it out: they ask
+    /// how the stops are right before.
     pub version: Option<u64>,
 }

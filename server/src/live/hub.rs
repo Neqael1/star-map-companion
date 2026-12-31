@@ -1,11 +1,12 @@
 //! Who is online and who is in which party. Nothing here waits or reads the
 //! clock: every step is told what time it is.
 
+mod hauls;
 mod squads;
 mod status;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     convert::Infallible,
     sync::Arc,
     time::Duration,
@@ -17,8 +18,11 @@ use tokio::{
     time::Instant,
 };
 
-use self::squads::Squad;
-pub use self::status::Status;
+pub use self::{hauls::Expected, status::Status};
+use self::{
+    hauls::{ForHaul, HaulParty},
+    squads::Squad,
+};
 use crate::{
     problem::Problem,
     secrets::Hash,
@@ -49,6 +53,9 @@ type Statuses = Allowance<10, 3>;
 /// sort fifty members takes 70, so there is room to change one's mind. Whoever
 /// goes on and on is slowed down to what the streams of a party hardly notice.
 type SquadChanges = Allowance<120, 5>;
+/// How often a member may start or enter the party of a haul. Whoever the haul
+/// concerns is told each time, also outside of the party.
+type HaulParties = Allowance<10, 10>;
 
 type Id = Arc<str>;
 
@@ -226,6 +233,10 @@ struct Party {
     members: Vec<InParty>,
     /// In the order they were made.
     squads: Vec<Squad>,
+    /// In the order it became theirs. A haul has one party at most.
+    hauls: Vec<ForHaul>,
+    /// Whom its leader took out. They need the new code to get back in.
+    removed: HashSet<Id>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -242,6 +253,8 @@ pub struct ShownMember {
 pub struct ShownParty {
     code: String,
     leader: Id,
+    /// Those it is for.
+    hauls: Vec<Id>,
     squads: Vec<Squad>,
     members: Vec<ShownMember>,
 }
@@ -257,6 +270,8 @@ pub struct State {
     party: Option<ShownParty>,
     /// Another number means that some haul has changed.
     hauls: u64,
+    /// Only of hauls that the reader posted or has a part of.
+    haul_parties: Vec<HaulParty>,
 }
 
 impl State {
@@ -288,6 +303,7 @@ pub struct Hub {
     shows: Shows,
     statuses: Statuses,
     squad_changes: SquadChanges,
+    haul_parties: HaulParties,
     /// Numbers streams and parties.
     count: u64,
     /// The revision of all hauls.
@@ -334,6 +350,7 @@ impl Hub {
         self.shows.settle(now);
         self.statuses.settle(now);
         self.squad_changes.settle(now);
+        self.haul_parties.settle(now);
     }
 
     /// When time alone will change something. Only right after `settle`.
@@ -515,23 +532,18 @@ impl Hub {
             visible: member.visible,
             party: party.map(|party| self.show(party)),
             hauls: self.hauls,
+            haul_parties: self.haul_parties(account),
         })
     }
 
-    #[cfg(test)]
+    /// Up to which change of them all is told here.
     pub fn hauls(&self) -> u64 {
         self.hauls
     }
 
-    /// Returns whether that is new. It never goes back.
-    pub fn tell_hauls(&mut self, revision: u64) -> bool {
-        let is_new = revision > self.hauls;
-        self.hauls = self.hauls.max(revision);
-        is_new
-    }
-
     // Parties. Who isn't in one is told nothing about it, not even whether
-    // somebody is online.
+    // somebody is online. Only whom one of its hauls concerns is told that it is
+    // there and how many are in it.
 
     fn show(&self, party: &Party) -> ShownParty {
         let online = |id: &Id| {
@@ -549,6 +561,7 @@ impl Hub {
         ShownParty {
             code: party.code.clone(),
             leader: party.leader.clone(),
+            hauls: party.hauls.iter().map(|haul| haul.id.clone()).collect(),
             squads: party.squads.clone(),
             members: members.collect(),
         }
@@ -588,7 +601,7 @@ impl Hub {
         Ok(self.show(party))
     }
 
-    fn enter(&mut self, who: &Who, number: u64) {
+    fn put_in(&mut self, who: &Who, number: u64) {
         let member = self.member(who);
         // Known from now on, so that the end of the session ends this too.
         member.device(who);
@@ -607,9 +620,11 @@ impl Hub {
             leader: who.account.clone(),
             members: vec![InParty::new(who.account.clone(), name)],
             squads: Vec::new(),
+            hauls: Vec::new(),
+            removed: HashSet::new(),
         };
         self.parties.insert(number, party);
-        self.enter(who, number);
+        self.put_in(who, number);
         Ok(())
     }
 
@@ -627,7 +642,7 @@ impl Hub {
         }
         let code = read_code(code.trim(), CODE_LENGTH);
         let mut parties = self.parties.iter();
-        let Some((&number, party)) =
+        let Some((&number, _)) =
             code.and_then(|code| parties.find(|(_, party)| party.code == code))
         else {
             self.guesses.take(&who.account, now);
@@ -638,6 +653,12 @@ impl Hub {
         if self.own(&who.account) == Ok(number) {
             return Ok(());
         }
+        self.enter(who, name, number, now)
+    }
+
+    /// Enter this party, and leave the one before, which is another.
+    fn enter(&mut self, who: &Who, name: String, number: u64, now: Instant) -> Result<(), Problem> {
+        let party = self.parties.get(&number).ok_or(Problem::NotFound)?;
         if party.members.len() >= PARTY_SIZE {
             return Err(Problem::NotAllowed(
                 "This party is full. It has 50 members.",
@@ -646,7 +667,8 @@ impl Hub {
         self.leave(&who.account, now);
         if let Some(party) = self.parties.get_mut(&number) {
             party.members.push(InParty::new(who.account.clone(), name));
-            self.enter(who, number);
+            party.removed.remove(&who.account);
+            self.put_in(who, number);
         }
         Ok(())
     }
@@ -693,7 +715,9 @@ impl Hub {
         }
         self.leave(id, now);
         let code = self.unused_code();
-        self.led_by(by)?.code = code;
+        let party = self.led_by(by)?;
+        party.code = code;
+        party.removed.insert(id.into());
         Ok(())
     }
 

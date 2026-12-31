@@ -1,6 +1,9 @@
 //! Hauls as apps and browsers see them, and what the live connection tells of
 //! them. Limits, deleted accounts and restores have tests at the database.
 
+#[path = "web_haul_party_tests.rs"]
+mod party;
+
 use tokio::time::{Instant as Clock, sleep};
 
 use super::{

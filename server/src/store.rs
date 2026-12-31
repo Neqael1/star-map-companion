@@ -185,8 +185,7 @@ pub struct Store {
 impl Store {
     pub fn new(database: Database) -> Self {
         let live = Live::default();
-        // What can't be read now is told with the next change.
-        live.tell_hauls(database.haul_revision().unwrap_or_default());
+        live.follow_hauls(&database);
         Self {
             database: Arc::new(Mutex::new(database)),
             live: Arc::new(live),

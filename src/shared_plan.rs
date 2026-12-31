@@ -73,6 +73,52 @@ pub struct Left {
     /// The last one that had it.
     pub revision: u64,
     pub progress: Progress,
+    /// Like that of `Changes`, up to then.
+    pub turned: Progress,
+}
+
+/// What has happened to the parts of hauls in the plan for a while.
+#[derive(Clone, Default)]
+pub struct Changes {
+    /// Those that were taken out, even if they are back by now.
+    pub left: BTreeMap<Claim, Left>,
+    /// What stops in the others first turned into, whether that is still so or
+    /// not. A part that has come into the plan has all its stops here.
+    pub turned: BTreeMap<Claim, Progress>,
+}
+
+impl Changes {
+    fn note(&mut self, revision: u64, before: BTreeMap<Claim, Progress>, now: &Flown) {
+        for (claim, progress) in &now.parts {
+            let before = before.get(claim);
+            if before == Some(progress) {
+                continue;
+            }
+            let turned = self.turned.entry(claim.clone()).or_default();
+            let (pickups, deliveries) = before.map(|it| (&it.pickups, &it.deliveries)).unzip();
+            note_turns(&mut turned.pickups, pickups, &progress.pickups);
+            note_turns(&mut turned.deliveries, deliveries, &progress.deliveries);
+        }
+        for (claim, progress) in before {
+            if !now.parts.contains_key(&claim) {
+                let turned = self.turned.remove(&claim).unwrap_or_default();
+                let left = Left {
+                    revision,
+                    progress,
+                    turned,
+                };
+                self.left.insert(claim, left);
+            }
+        }
+    }
+}
+
+fn note_turns(turned: &mut Stops, before: Option<&Stops>, now: &Stops) {
+    for (place, completed) in now {
+        if before.and_then(|before| before.get(place)) != Some(completed) {
+            turned.entry(place.clone()).or_insert(*completed);
+        }
+    }
 }
 
 fn parts_in(plan: Option<&Plan>) -> BTreeMap<Claim, Progress> {
@@ -94,9 +140,8 @@ pub struct Current {
     stored: Arc<Stored>,
     /// Set when the app is quitting, so nothing keeps waiting for a change.
     closed: bool,
-    /// Parts of hauls that were taken out of the plan since `take_left`, even if
-    /// they are back by now.
-    left: BTreeMap<Claim, Left>,
+    /// Since `take_changes`.
+    changes: Changes,
 }
 
 struct SaveFile {
@@ -149,7 +194,7 @@ impl SharedPlan {
         let (current, _) = watch::channel(Current {
             stored: Arc::new(stored),
             closed: false,
-            left: BTreeMap::new(),
+            changes: Changes::default(),
         });
         Self(Arc::new(Shared {
             file: Mutex::new(SaveFile { path, unreadable }),
@@ -185,26 +230,34 @@ impl SharedPlan {
         }
     }
 
-    /// The same, with the parts that have been taken out of the plan since the
-    /// last time. No change is ever missed, however fast they follow each other.
-    pub fn take_left(&self) -> (Flown, BTreeMap<Claim, Left>) {
+    /// The same, with what has happened to them since the last time. No change is
+    /// ever missed, however fast they follow each other.
+    pub fn take_changes(&self) -> (Flown, Changes) {
         let mut taken = None;
         self.0.current.send_if_modified(|current| {
-            let left = std::mem::take(&mut current.left);
-            taken = Some((current.stored.clone(), left));
+            let changes = std::mem::take(&mut current.changes);
+            taken = Some((current.stored.clone(), changes));
             false
         });
-        let (stored, left) = taken.expect("it has just been taken");
+        let (stored, changes) = taken.expect("it has just been taken");
         let flown = Flown {
             revision: stored.revision,
             parts: parts_in(stored.plan.as_ref()),
         };
-        (flown, left)
+        (flown, changes)
     }
 
     /// Answer every waiting request now, so that quitting doesn't wait for them.
     pub fn close(&self) {
         self.0.current.send_modify(|current| current.closed = true);
+    }
+
+    /// Change the plan as a device does that knows the current one.
+    #[cfg(test)]
+    pub fn set(&self, plan: Value) {
+        let base = self.0.current.borrow().stored.revision;
+        let plan = serde_json::from_value(plan).unwrap();
+        assert!(self.replace(base, plan).is_ok());
     }
 
     /// The current plan, or the next one if the caller already has revision `after`.
@@ -232,14 +285,13 @@ impl SharedPlan {
             plan: Some(plan),
         };
         file.save(&next).map_err(|_| Refused::NotSaved)?;
-        let mut left = parts_in(stored.plan.as_ref());
-        let still = parts_in(next.plan.as_ref());
-        left.retain(|claim, _| !still.contains_key(claim));
+        let before = parts_in(stored.plan.as_ref());
+        let now = Flown {
+            revision: next.revision,
+            parts: parts_in(next.plan.as_ref()),
+        };
         self.0.current.send_modify(|current| {
-            for (claim, progress) in left {
-                let revision = base;
-                current.left.insert(claim, Left { revision, progress });
-            }
+            current.changes.note(base, before, &now);
             current.stored = Arc::new(next);
         });
         Ok(base + 1)
@@ -573,5 +625,53 @@ mod tests {
         }
         assert_eq!(stored, 1);
         assert_eq!(revision(&get_plan(&shared, "").await), base + 1);
+    }
+
+    #[test]
+    fn no_change_to_a_part_of_a_haul_is_missed() {
+        let shared = SharedPlan::load(None);
+        let claim = |claim: &str| Claim {
+            server: "s".into(),
+            id: "h1".into(),
+            part: "p1".into(),
+            claim: claim.into(),
+        };
+        let mission = |name: &str, everus: bool, lorville: bool| {
+            json!({"haul": claim(name), "pickups": [{"location": "everus", "completed": everus}],
+                "deliveries": [{"location": "lorville", "completed": lorville}]})
+        };
+        let set = |missions: &[Value]| shared.set(json!({ "missions": missions }));
+        let progress = |everus: Option<bool>, lorville: Option<bool>| {
+            let stops = |place: &str, done: Option<bool>| -> Stops {
+                done.into_iter().map(|done| (place.into(), done)).collect()
+            };
+            Progress {
+                pickups: stops("everus", everus),
+                deliveries: stops("lorville", lorville),
+            }
+        };
+        set(&[mission("a", false, true)]);
+        let (_, changes) = shared.take_changes();
+        let turned = &changes.turned[&claim("a")];
+        assert_eq!(*turned, progress(Some(false), Some(true)), "it is new");
+        assert!(shared.take_changes().1.turned.is_empty());
+
+        // There and back, and what it was first is what counts.
+        set(&[mission("a", true, true)]);
+        set(&[mission("a", false, true), mission("b", true, false)]);
+        set(&[mission("a", true, true), mission("b", true, false)]);
+        set(&[mission("a", false, true), mission("b", true, false)]);
+        // Taken out, and put back with something else.
+        set(&[mission("a", false, true)]);
+        set(&[mission("a", false, true), mission("b", true, true)]);
+        let (flown, changes) = shared.take_changes();
+        assert_eq!(flown.parts.len(), 2);
+        assert_eq!(changes.turned[&claim("a")], progress(Some(true), None));
+        let turned = &changes.turned[&claim("b")];
+        assert_eq!(*turned, progress(Some(true), Some(true)));
+        assert_eq!(changes.left.len(), 1);
+        let left = &changes.left[&claim("b")];
+        assert_eq!(left.progress, progress(Some(true), Some(false)));
+        assert_eq!(left.turned, left.progress);
     }
 }

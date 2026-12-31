@@ -18,6 +18,7 @@ pub enum Problem {
     PartTaken,
     HaulClosed,
     HaulChanged,
+    PartyChanged,
     WrongPassword,
     ResetInvalid,
     SignedOut,
@@ -89,6 +90,11 @@ impl Problem {
                 StatusCode::CONFLICT,
                 "haul_changed",
                 "This haul has just been changed. Look at it again first.",
+            ),
+            Self::PartyChanged => (
+                StatusCode::CONFLICT,
+                "party_changed",
+                "This haul's party has just changed. Look again first.",
             ),
             // The same whether or not there is such a username.
             Self::WrongPassword => (

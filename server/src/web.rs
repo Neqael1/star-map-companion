@@ -13,6 +13,7 @@ use std::{
 
 use axum::{
     Extension, Json, Router,
+    body::Bytes,
     extract::{
         DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State,
         rejection::QueryRejection,
@@ -769,6 +770,18 @@ async fn body_within<T: DeserializeOwned>(request: Request, time: Duration) -> R
             _ => NOT_UNDERSTOOD,
         })?;
     Ok(body)
+}
+
+/// What came with a request that may also come with nothing.
+pub async fn body_if_any<T: DeserializeOwned + Default>(request: Request) -> Result<T, Problem> {
+    let bytes = timeout(BODY_TIME, Bytes::from_request(request, &()))
+        .await
+        .map_err(|_| Problem::TooSlow)?
+        .map_err(|_| NOT_UNDERSTOOD)?;
+    if bytes.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| NOT_UNDERSTOOD)
 }
 
 async fn finish_sign_in(

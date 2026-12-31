@@ -288,14 +288,17 @@ This is **off until a player turns it on** in the app, which needs version 0.10.
 Nothing else from the game is sent with it: no missions, cargo, money or in-game name. Only
 [hauls](#hauls) have cargo, and only those that a player posts.
 
-The server knows who is connected, since when, who is in which party and squad, and the
-latest ship and place of those who share them. It holds this in
+The server knows who is connected, since when, who is in which party and squad, which
+hauls a party is for, whom its leader removed, and the latest ship and place of those who
+share them. It holds this in
 memory only: it isn't in the database, the backups, the activity log or the server's log,
 so not even owners can look it up later. Restarting or updating the server ends all
 parties. The apps connect again by themselves, most within seconds and all within a few minutes.
 
 Ship and place, the squads and who is in a party are only told to the members of that
 party. Nobody else is, whatever their rank, and nothing shows them that something was shared.
+The one exception is the [party of a haul](#a-party-for-a-haul): that there is one, and how
+many are in it, is also told to whoever posted the haul and to those who have a part of it.
 
 - Somebody stays online for 30 seconds after the connection ends, so that a short
   break doesn't show. The app says every minute that it is still there, so a PC that
@@ -349,6 +352,27 @@ the [page for browsers](#7-the-page-for-browsers), so also on a phone.
 - When somebody deletes their account or is removed, the parts they had of open hauls are free
   again, the open hauls they posted are closed, and their name disappears from all others. The
   title and note they wrote stay until the haul is deleted.
+
+#### A party for a haul
+
+From version 0.9.0 on, whoever posted an open haul and everybody who has a part of it can
+start a [party](#who-is-online-and-parties) for it in the app, which needs version 0.13.0 or
+newer, or enter the one there is. They need no code for that. A browser can't do it.
+
+- A haul has one party at most. If it has none yet, whoever leads a party brings that along, so
+  a party can be for several hauls, up to 10. Otherwise they leave the one they were in, as with
+  a code.
+- Whoever posted the haul and those who have a part of it are told that there is a party and
+  **how many are in it, but not who**. That number also counts members who are offline or
+  **appear offline**. So when such a member starts or enters it, the others can tell that
+  somebody did. Members of the party see each other as in every party, and which hauls it is for.
+  Nobody else is told anything.
+- Whoever loses their part is no longer told of the party, but stays if they are in it.
+- When the haul is closed or deleted, the party goes on without it.
+- Whoever the leader removed can't come back this way until they have entered with the new code.
+- Everybody can start or enter such parties 10 times in a row, and then once every ten seconds.
+- Which party is for which haul is **not stored**. Like the party itself, it is held in memory
+  only and gone after a restart, and it isn't in the activity log.
 
 ## 7. The page for browsers
 
@@ -594,6 +618,9 @@ of more than about 750 KB never arrive.
 With version 0.8.0, members can also claim and fly [hauls](#hauls) on the
 [page for browsers](#7-the-page-for-browsers). It changes nothing in the database.
 
+With version 0.9.0, members can start a [party for a haul](#a-party-for-a-haul). It changes
+nothing in the database either.
+
 ## Backups
 
 The server makes a backup every night (after midnight UTC, or later if it was
@@ -610,14 +637,14 @@ incomplete. The files in `backups` are always whole.
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.8.0 restore
+     ghcr.io/neqael1/star-map-server:0.9.0 restore
    ```
 
 3. Run the same command again with the name of the one you want at the end:
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.8.0 restore community-2026-12-27-001500.db
+     ghcr.io/neqael1/star-map-server:0.9.0 restore community-2026-12-27-001500.db
    ```
 
 4. **Start** the app.
@@ -690,6 +717,7 @@ All members see each other's name, rank and when they joined, who is an owner, a
 [hauls](#hauls) with the names of who posted them and who has their parts. In the app they
 also see who is online, except for members who chose to appear offline. The
 members of one party see each other's squad, and the ship and place of those who share them.
+Whoever posted a haul or has a part of it sees whether it has a party and how many are in it.
 
 The pages for browsers set three cookies, all only for signing in: one for the way to
 Discord and back, which lasts 10 minutes, one that keeps the browser signed in for 7 days,
@@ -709,7 +737,7 @@ Each guess takes a lot of memory and time, which protects good passwords but not
 So keep the backups as private as the database, and if a copy does get out, have everyone
 with a private account change their password, also wherever else they use the same.
 
-Not stored: who is online or was, parties and squads, email addresses, passwords themselves,
+Not stored: who is online or was, parties and squads, which haul a party is for, email addresses, passwords themselves,
 IP addresses, messages, or anything from the game except the [hauls](#hauls) that members post. The
 ship and place that a player shares with their party are only [held in memory](#who-is-online-and-parties), and only the latest. IP addresses are held in memory for the limits on requests and on
 wrong passwords, for an hour or two at most. Access to the player's Discord account is

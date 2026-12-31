@@ -13,13 +13,12 @@ const DATA = new URL("../data/cargo-ships.json", import.meta.url);
 const SKIPPED = {
   arrastra: "concept", auxilia: "concept", hull_d: "concept", hull_e: "concept",
   merchantman: "concept", pioneer: "concept", zues_mr: "concept",
-  galaxy_cargo: "sources disagree on the module's capacity",
-  galaxy_medical: "module, left out with the cargo module",
+  galaxy_medical: "4 SCU more than the base ship, all in the medical module",
   f7c_hornet: "no cargo grid in the live game data",
 };
 
 const NAMES = {
-  aurora_2: "Aurora Mk II", aurora_2_cargo: "Aurora Mk II (cargo module)",
+  aurora_2: "Aurora Mk II", aurora_2_cargo: "Aurora Mk II (cargo module)", galaxy_cargo: "Galaxy (cargo module)",
   greycat_mfc: "MFC", mule: "Mule", raft: "RAFT", retaliator: "Retaliator (cargo modules)",
 };
 

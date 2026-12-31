@@ -79,6 +79,7 @@ SHIPS = {
     "c1-spirit": ("CRUS_Spirit_C1", {}),
     "golem-ox": ("DRAK_Golem_OX", {}),
     "galaxy-base": ("RSI_Galaxy", {}),
+    "galaxy-cargo": ("RSI_Galaxy_TEMP_Cargo", {}),
     "cutlass-black": ("DRAK_Cutlass_Black", {}),
     "600i": ("ORIG_600i", {}),
     "400i": ("ORIG_400i", {}),
@@ -359,6 +360,10 @@ def find_mount(model, steps, taken):
     for port, node, offset in steps:
         options = [index for index in model.below(level) if (index, port) not in taken]
         found = next((index for name in (node, port) if name for index in options if model.names[index] == name), None)
+        if found is None and node:
+            # A module without a model of its own leaves what it holds, such as a lift, elsewhere in the ship.
+            found = next((index for index in model.below(model.roots)
+                          if (index, port) not in taken and model.names[index] == node), None)
         if found is None and node:
             raise SystemExit(f"No node for mount point {'/'.join(step[0] for step in steps)}")
         if found is not None:

@@ -94,6 +94,7 @@
 {"id":"taurus","name":"RSI Constellation Mk IV Taurus","manufacturer":"RSI","kind":"ship","classes":["RSI_Constellation_Taurus_GS"],"model":"/models/taurus.glb","shield":"quadrant","size":{"length":69,"width":28.6,"height":16.3}},
 {"id":"centaurus","name":"RSI Constellation Mk V Centaurus","manufacturer":"RSI","kind":"ship","classes":["RSI_Constellation_Mk5_Centaurus"],"model":"/models/centaurus.glb","shield":"quadrant","size":{"length":82.5,"width":47.5,"height":20.25}},
 {"id":"galaxy-base","name":"RSI Galaxy","manufacturer":"RSI","kind":"ship","classes":["RSI_Galaxy"],"model":"/models/galaxy-base.glb","shield":"quadrant","size":{"length":110,"width":60,"height":25}},
+{"id":"galaxy-cargo","name":"RSI Galaxy (cargo module)","manufacturer":"RSI","kind":"ship","classes":["RSI_Galaxy_TEMP_Cargo"],"model":"/models/galaxy-cargo.glb","shield":"quadrant","size":{"length":110,"width":60,"height":25}},
 {"id":"hermes","name":"RSI Hermes","manufacturer":"RSI","kind":"ship","classes":["RSI_Hermes"],"model":"/models/hermes.glb","shield":"bubble","size":{"length":73,"width":58,"height":14}},
 {"id":"perseus","name":"RSI Perseus","manufacturer":"RSI","kind":"ship","classes":["RSI_Perseus"],"model":"/models/perseus.glb","shield":"quadrant","size":{"length":100,"width":50,"height":25}},
 {"id":"polaris","name":"RSI Polaris","manufacturer":"RSI","kind":"ship","classes":["RSI_Polaris"],"model":"/models/polaris.glb","shield":"quadrant","size":{"length":181,"width":87,"height":40}},

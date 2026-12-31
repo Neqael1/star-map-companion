@@ -275,6 +275,12 @@ impl Haul {
         self.closed_at.is_none()
     }
 
+    /// The part that the player holds by this claim, if they still do.
+    fn part_of(&self, claim: &Claim) -> Option<&Part> {
+        let mut parts = self.parts.iter();
+        parts.find(|part| part.id == claim.part && part.claim.as_ref() == Some(&claim.claim))
+    }
+
     /// Whether it is from the same time as this list, and not from before the
     /// server was restored.
     fn belongs_to(&self, board: &Board) -> bool {
@@ -419,6 +425,9 @@ enum Phase {
 struct Data {
     /// Whom it is for, so that nobody else is ever shown it.
     key: Option<Key>,
+    /// What the missions of that account carry in the plan. `None` until the
+    /// first whole haul has come.
+    account: Option<String>,
     /// The last live connection that was noticed.
     stream: u64,
     phase: Phase,
@@ -454,6 +463,7 @@ struct Data {
     settled: BTreeMap<Claim, HaulProgress>,
     /// What the settings have of that.
     saved: Vec<HaulProgress>,
+    offers: progress::Offers,
 }
 
 #[derive(PartialEq)]
@@ -510,6 +520,7 @@ impl Data {
         if self.epoch.replace(epoch.into()).is_some() {
             self.gone.clear();
             self.left_out.clear();
+            self.offers.clear();
             self.reports.start_over();
         }
     }
@@ -566,9 +577,14 @@ impl Data {
         }
     }
 
-    /// Take in a whole haul, unless a newer one is known.
-    fn learn(&mut self, haul: &Haul, me: &str) {
+    /// Take in a whole haul, unless a newer one is known. What the plan has said
+    /// until now is compared with what was known until now.
+    fn learn(&mut self, haul: &Haul, me: &str, plan: Option<&SharedPlan>) {
+        let flown = plan.map(|plan| self.note_plan(plan));
         self.meet(&haul.epoch);
+        if let Some(key) = &self.key {
+            self.account = Some(fingerprint(&key.address, me));
+        }
         let known = self.whole.get(&haul.id);
         if known.is_some_and(|known| known.epoch == haul.epoch && known.version > haul.version) {
             return;
@@ -583,6 +599,9 @@ impl Data {
             self.fresh.insert(haul.id.clone());
             self.lengths.insert(haul.id.clone(), length);
             self.whole.insert(haul.id.clone(), haul.clone());
+        }
+        if let Some(flown) = flown {
+            self.agree_on(&haul.id, &flown);
         }
     }
 
@@ -654,6 +673,9 @@ struct Shown {
     closed: Vec<Summary>,
     mine: Vec<Haul>,
     unsent: usize,
+    /// Left out if there is nothing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    elsewhere: Vec<progress::Elsewhere>,
 }
 
 #[derive(Clone, Copy)]
@@ -919,7 +941,7 @@ impl Community {
             };
             match answer {
                 Ok(haul) => {
-                    data.learn(&haul, me);
+                    data.learn(&haul, me, self.0.hauls.plan.get());
                     if !data.whole.contains_key(id) {
                         break;
                     }
@@ -966,6 +988,13 @@ impl Community {
         json!(self.shown_hauls())
     }
 
+    /// How often in a row it has failed to tell the server of one part, and how
+    /// often that was reason to leave all of them alone.
+    #[cfg(test)]
+    pub fn failures(&self) -> (u32, u32) {
+        self.0.hauls.data().reports.failures()
+    }
+
     fn shown_hauls(&self) -> Shown {
         let session = {
             let state = self.state();
@@ -982,6 +1011,7 @@ impl Community {
             closed: Vec::new(),
             mine: Vec::new(),
             unsent: 0,
+            elsewhere: Vec::new(),
         };
         let Some((key, account)) = session else {
             return shown;
@@ -1007,6 +1037,7 @@ impl Community {
         if let Some(plan) = self.0.hauls.plan.get() {
             let flown = data.note_plan(plan);
             shown.unsent = data.unsent(&flown, &ours).count();
+            shown.elsewhere = data.elsewhere(&flown, &ours);
         }
         if let Some(board) = &data.board {
             shown.revision = Some(board.revision);
@@ -1066,7 +1097,7 @@ impl Community {
         if let Some(mut data) = self.hauls_for(&key) {
             if let Ok(haul) = &answer {
                 is_restored = data.epoch.as_ref() != Some(&haul.epoch);
-                data.learn(haul, &me);
+                data.learn(haul, &me, self.0.hauls.plan.get());
                 if is_freed && let Some(plan) = self.0.hauls.plan.get() {
                     data.give_back(plan, &fingerprint(&key.address, &me), haul);
                 }

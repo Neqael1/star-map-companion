@@ -69,6 +69,8 @@ pub const ONLINE_LIMIT: usize = 2_000;
 pub const PARTY_LIMIT: usize = 200;
 /// Several times as many squads as the server lets a party have.
 pub const SQUAD_LIMIT: usize = 50;
+/// Several times as many hauls as can be open on a server.
+pub const HAUL_LIMIT: usize = 1_000;
 
 #[derive(Clone, Deserialize, Serialize)]
 struct PartyMember {
@@ -96,6 +98,17 @@ struct Party {
     /// `None` if the server knows none, and so nothing about ships and places.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     squads: Option<Vec<Squad>>,
+    /// The hauls it is for. `None` if the server knows no parties for hauls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hauls: Option<Vec<String>>,
+}
+
+/// There is a party for a haul that the player has to do with.
+#[derive(Clone, Deserialize, Serialize)]
+struct HaulParty {
+    haul: String,
+    /// How many are in it. The server never says who.
+    members: usize,
 }
 
 impl Party {
@@ -110,7 +123,8 @@ impl Party {
         }
         let fits = self.members.len() <= PARTY_LIMIT;
         let squads = self.check_squads();
-        (code && ids && fits && squads && is_id(&self.leader)).then_some(self)
+        let hauls = are_hauls(self.hauls.iter().flatten());
+        (code && ids && fits && squads && hauls && is_id(&self.leader)).then_some(self)
     }
 
     /// Whether the squads can be used, without what points to nowhere.
@@ -141,6 +155,13 @@ impl Party {
     }
 }
 
+/// Whether these can be the IDs of different hauls.
+fn are_hauls<'a>(ids: impl Iterator<Item = &'a String>) -> bool {
+    let mut known = HashSet::new();
+    let mut ids = ids.take(HAUL_LIMIT + 1);
+    ids.all(|id| is_id(id) && known.insert(id)) && known.len() <= HAUL_LIMIT
+}
+
 /// What the server says.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct News {
@@ -154,10 +175,13 @@ pub struct News {
     /// Counts the changes to hauls. `None` if the server knows none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hauls: Option<u64>,
+    /// `None` if the server knows no parties for hauls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    haul_parties: Option<Vec<HaulParty>>,
 }
 
 impl News {
-    fn read(line: Value) -> Option<Self> {
+    pub fn read(line: Value) -> Option<Self> {
         let mut news: Self = serde_json::from_value(line).ok()?;
         news.connected = true;
         news.party = match news.party {
@@ -166,6 +190,9 @@ impl News {
         };
         let fits = news.online.len() <= ONLINE_LIMIT;
         let fits = fits && news.visible.is_some() && news.hauls.is_none_or(|it| it <= WHOLE);
+        let parties = || news.haul_parties.iter().flatten();
+        let fits = fits && are_hauls(parties().map(|party| &party.haul));
+        let fits = fits && parties().all(|party| party.members <= PARTY_LIMIT);
         (fits && news.online.iter().all(|id| is_id(id))).then_some(news)
     }
 
@@ -187,6 +214,7 @@ impl News {
             visible: None,
             party: None,
             hauls: None,
+            haul_parties: None,
         }
     }
 }
@@ -709,6 +737,7 @@ impl Community {
         if last.lost.is_some_and(|lost| lost.elapsed() >= KEPT) {
             news.online.clear();
             news.party = None;
+            news.haul_parties.iter_mut().for_each(Vec::clear);
         }
         let squads = news.party.as_ref().map(|party| party.squads.is_some());
         let seen = news.member(&me).is_some_and(|it| it.status.is_some());
@@ -739,6 +768,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
             "/api/community/party/members/{id}/squad",
             put(move_to_squad),
         )
+        .route("/api/community/hauls/{id}/party", post(join_party_of_haul))
 }
 
 pub type NewsAnswer = Result<Json<Option<Told>>, ApiError>;
@@ -834,6 +864,16 @@ async fn join_party(
     }
     let body = Some(json!(request));
     change_party(community, Method::POST, "/v1/party/join".into(), body).await
+}
+
+/// Join the party of a haul, or start it.
+async fn join_party_of_haul(
+    Extension(community): Extension<Community>,
+    Path(id): Path<String>,
+) -> NewsAnswer {
+    known(&id)?;
+    let path = format!("/v1/hauls/{id}/party");
+    change_party(community, Method::POST, path, None).await
 }
 
 async fn remove_from_party(

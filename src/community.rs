@@ -438,7 +438,7 @@ fn too_large() -> Trouble {
 }
 
 /// Text from the server, without anything that could garble the page.
-fn plain(text: &str, limit: usize) -> String {
+pub fn plain(text: &str, limit: usize) -> String {
     let garbles = |c: &char| {
         c.is_control()
             || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')

@@ -16,6 +16,7 @@ mod telemetry_service;
 mod tray;
 mod update;
 mod vault;
+mod vitals;
 
 use std::{
     collections::BTreeSet,

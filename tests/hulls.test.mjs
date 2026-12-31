@@ -58,3 +58,18 @@ test("the picker finds the real ships by what players type", () => {
   assert.deepEqual(search("nothing like it"), [null]);
   for (const { id, name } of hulls) assert.equal(search(name)[0], id);
 });
+
+test("a field for places still finds them by the letters in a row, and lists 16 at most", () => {
+  globalThis.window = globalThis;
+  const places = [...Array.from({ length: 20 }, (_, i) => ({ id: "outpost-" + i, name: "Outpost " + i, system: "Pyro" })), { id: "everus", name: "Everus Harbor", system: "Stanton" }];
+  const { root } = createLocationPicker(pageWith("status-board").querySelector("#board-picker"), places, { label: "Place", placeholder: "" });
+  const [input, list] = root.children;
+  const search = (text) => {
+    input.value = text;
+    input.dispatchEvent(new Event("input"));
+    return list.children.map((option) => option.textContent);
+  };
+  assert.deepEqual(search("harbor"), ["Everus HarborStanton"]);
+  assert.deepEqual(search("harbor everus"), ["No matching location"]);
+  assert.equal(search("outpost").length, 16);
+});

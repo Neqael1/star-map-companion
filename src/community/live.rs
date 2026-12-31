@@ -137,6 +137,19 @@ pub struct BoardParty {
     squads: Vec<BoardSquad>,
 }
 
+/// Whether the companion hears from the community.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Contact {
+    /// Nobody is signed in.
+    None,
+    /// There hasn't been any news since the start or the sign-in.
+    Connecting,
+    Connected,
+    /// There was news, but the connection is gone.
+    Lost,
+}
+
 #[derive(Serialize)]
 struct BoardMember {
     id: String,
@@ -371,6 +384,8 @@ pub struct Live {
     /// Told when the player would like to see something now.
     hurry: watch::Sender<()>,
     last: Mutex<Option<Last>>,
+    /// Whom there has been news for. Only used while `last` is held.
+    heard: Mutex<Option<Key>>,
     /// Held while the player's card is changed.
     pub card_turn: AsyncMutex<()>,
     /// The last one that wasn't in the news yet. Only used while `last` is held.
@@ -392,6 +407,7 @@ impl Default for Live {
             wake: Notify::new(),
             hurry: watch::Sender::new(()),
             last: Mutex::default(),
+            heard: Mutex::default(),
             card_turn: AsyncMutex::default(),
             accepted: Mutex::default(),
             changed: watch::Sender::new(()),
@@ -604,6 +620,7 @@ impl Live {
     fn put(&self, me: &str, last: Last) {
         let mut place = self.last();
         self.hear_card(&last.news, me);
+        *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Some(last.key.clone());
         self.states.fetch_add(1, Ordering::Relaxed);
         *place = Some(last);
         self.changed.send_replace(());
@@ -935,9 +952,40 @@ impl Community {
         self.0.live.watch()
     }
 
-    /// The party of whoever is signed in now, for the status board.
-    pub fn board_party(&self) -> Option<BoardParty> {
-        let Told { news, me, .. } = self.news()?;
+    /// The party of whoever is signed in now, for the status board. Only while
+    /// that is `Connected` does no party mean that they are in none.
+    pub fn board_party(&self) -> (Contact, Option<BoardParty>) {
+        // Both are from the same news, or a party could be missing without a reason.
+        match self.news() {
+            Some(told) if told.news.connected => (Contact::Connected, self.shown_party(told)),
+            Some(told) if told.news.visible.is_some() => (Contact::Lost, self.shown_party(told)),
+            _ => (self.without_news(), None),
+        }
+    }
+
+    /// Why there is no news to show.
+    fn without_news(&self) -> Contact {
+        let key = {
+            let state = self.state();
+            let session = state.session.as_ref().filter(|_| state.attempt.is_none());
+            match session {
+                Some(session) => session.key.clone(),
+                None => return Contact::None,
+            }
+        };
+        let live = &self.0.live;
+        // If some has come just now, the next look shows it.
+        let last = live.last();
+        let heard = live.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_none() && heard.is_some() && *heard == key {
+            Contact::Lost
+        } else {
+            Contact::Connecting
+        }
+    }
+
+    fn shown_party(&self, told: Told) -> Option<BoardParty> {
+        let Told { news, me, .. } = told;
         let party = news.party?;
         let mut vitals = self.party_vitals();
         let members = party.members.into_iter().map(|member| BoardMember {

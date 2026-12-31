@@ -125,7 +125,7 @@ async fn the_board_shows_the_player_without_any_community() {
         says(false, None);
         let off = device.board().await;
         let mut expected = json!({"revision": off["revision"], "game": "off", "me": null,
-            "party": null, "card": null, "shared_telemetry": SHARED_TELEMETRY});
+            "community": "none", "party": null, "card": null, "shared_telemetry": SHARED_TELEMETRY});
         if SHARED_TELEMETRY {
             expected["sharing"] = false.into();
         }
@@ -186,7 +186,7 @@ async fn waiting_ends_with_a_change_after_a_while_and_with_the_app() {
     let started = Instant::now();
     let answer = timeout(Duration::from_secs(60), device.after(&known)).await;
     assert_eq!(answer.expect("an end"), known);
-    assert_eq!(started.elapsed().as_secs(), 20);
+    assert_eq!(started.elapsed().as_secs(), 5);
     let closing = async {
         sleep(Duration::from_secs(1)).await;
         board.close();
@@ -574,6 +574,54 @@ async fn a_server_without_cards_is_not_asked() {
 }
 
 #[tokio::test]
+async fn the_board_tells_why_it_has_no_party() {
+    let fake = Fake::live(&state_with(json!(null))).await;
+    let app = App::new("board-contact");
+    app.community.start();
+    let [phone, _] = devices(&app, TelemetryService::disconnected());
+    let becomes = async |contact: &str| {
+        eventually(contact, async || {
+            phone.board().await["community"] == contact
+        })
+        .await;
+    };
+    let before = phone.board().await;
+    assert_eq!(before["community"], "none");
+    // The server says nothing on its stream so far.
+    fake.script().live.greeting.clear();
+    app.sign_in(&fake).await;
+    let connecting = phone.board().await;
+    assert_eq!(connecting["community"], "connecting");
+    assert!(connecting["revision"].as_u64() > before["revision"].as_u64());
+    eventually("stream", async || fake.seen("GET /v1/live") > 0).await;
+    sleep(A_WHILE).await;
+    assert_eq!(phone.board().await["community"], "connecting");
+
+    fake.say(&state_with(json!(null)));
+    becomes("connected").await;
+    let connected = phone.board().await;
+    assert_eq!(connected["party"], Value::Null, "there is none");
+    // Whoever waits is told at once that this isn't known any more.
+    fake.fault(Some(Fault::Busy(300)));
+    let started = Instant::now();
+    let (lost, ()) = tokio::join!(phone.after(&connected), async { fake.hang_up() });
+    assert_eq!(lost["community"], "lost");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(lost["revision"].as_u64() > connected["revision"].as_u64());
+
+    // Also if the news isn't kept, as with a server that has no stream any more.
+    *app.community.0.live.last() = None;
+    assert_eq!(phone.board().await["community"], "lost");
+    let out = json!({"everywhere": false});
+    app.act("POST", "/api/community/sign-out", out).await;
+    becomes("none").await;
+    // What was heard was for the one who has signed out.
+    fake.fault(None);
+    app.sign_in(&fake).await;
+    assert_eq!(phone.board().await["community"], "connecting");
+}
+
+#[tokio::test]
 async fn a_party_that_is_not_shown_any_more_leaves_the_board() {
     let fake = Fake::live(&state_with(party(json!(null), json!(null)))).await;
     let (app, [phone, _]) = App::with_board("board-lost", &fake).await;
@@ -584,6 +632,7 @@ async fn a_party_that_is_not_shown_any_more_leaves_the_board() {
     sleep(A_WHILE).await;
     let known = phone.board().await;
     assert!(known["party"].is_object(), "it may be back in a moment");
+    assert_eq!(known["community"], "lost");
     let waiting = async {
         sleep(A_WHILE).await;
         // Nobody says when that has been too long.
@@ -593,7 +642,14 @@ async fn a_party_that_is_not_shown_any_more_leaves_the_board() {
     let started = Instant::now();
     let (board, ()) = tokio::join!(phone.after(&known), waiting);
     assert_eq!(board["party"], Value::Null);
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        board["community"], "lost",
+        "which doesn't mean that there is none"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "before it gives up"
+    );
 
     // And at once when the player signs out.
     fake.fault(None);

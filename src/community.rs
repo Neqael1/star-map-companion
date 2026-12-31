@@ -12,7 +12,10 @@ mod live;
 pub mod reports;
 mod share;
 
-pub use self::{card::Card, live::BoardParty};
+pub use self::{
+    card::Card,
+    live::{BoardParty, Contact},
+};
 
 use std::{
     collections::VecDeque,

@@ -27,13 +27,14 @@ use tokio::{
 
 use crate::{
     ApiError,
-    community::{BoardParty, Card, Community, refuse_other_sites},
+    community::{BoardParty, Card, Community, Contact, refuse_other_sites},
     telemetry::SHARED_TELEMETRY,
     telemetry_service::TelemetryService,
     vitals::Vitals,
 };
 
-const WAIT: Duration = Duration::from_secs(20);
+/// The page takes the app for gone if it doesn't answer for a little longer.
+const WAIT: Duration = Duration::from_secs(5);
 /// Nobody tells that a party isn't shown any more because the connection to the
 /// server has been gone for too long, so look now and then.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
@@ -53,6 +54,8 @@ enum Game {
 struct Content<'a> {
     game: Game,
     me: Option<&'a Vitals>,
+    /// Without a party, whether that is because there is none.
+    community: Contact,
     party: Option<BoardParty>,
     /// What the player shows their party.
     card: Option<Card>,
@@ -122,7 +125,7 @@ impl Board {
             (None, true) => Game::Waiting,
             (None, false) => Game::Off,
         };
-        let mut party = self.0.community.board_party();
+        let (community, mut party) = self.0.community.board_party();
         if let Some(party) = &mut party
             && let Some(me) = &me
         {
@@ -132,6 +135,7 @@ impl Board {
         let content = json!(Content {
             game,
             me: me.as_deref(),
+            community,
             party,
             card,
             shared_telemetry: SHARED_TELEMETRY,

@@ -50,7 +50,9 @@ test("has every cargo ship under its own id, name and model", () => {
   const byClass = new Map(hulls.flatMap((hull) => hull.classes.map((name) => [name, hull])));
   for (const { id, name, manufacturer, game_class, scene } of ships) {
     const hull = byId.get(id);
-    assert.deepEqual([hull?.name, hull?.manufacturer, hull?.model], [name, manufacturer, scene.model], id);
+    assert.deepEqual([hull?.manufacturer, hull?.model], [manufacturer, scene.model], id);
+    // Only the cargo list has to say which modules a ship carries, unless there is a hull without them too.
+    assert.ok([name, name.replace(/ \(cargo modules?\)$/, "")].includes(hull.name), id);
     // One ship with different modules is one class, which only the first of its hulls carries.
     assert.ok(byClass.has(game_class), id);
   }

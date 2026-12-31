@@ -12,7 +12,7 @@
 {"id":"javelin","name":"Aegis Javelin","manufacturer":"Aegis","kind":"ship","classes":["AEGS_Javelin"],"model":"/models/javelin.glb","shield":"quadrant","size":{"length":469.9,"width":218.9,"height":92.0}},
 {"id":"reclaimer","name":"Aegis Reclaimer","manufacturer":"Aegis","kind":"ship","classes":["AEGS_Reclaimer","AEGS_Reclaimer_Teach"],"model":"/models/reclaimer.glb","shield":"quadrant","size":{"length":158.7,"width":101.6,"height":50.0}},
 {"id":"redeemer","name":"Aegis Redeemer","manufacturer":"Aegis","kind":"ship","classes":["AEGS_Redeemer"],"model":"/models/redeemer.glb","shield":"bubble","size":{"length":50.6,"width":23.6,"height":14.8}},
-{"id":"retaliator","name":"Aegis Retaliator (cargo modules)","manufacturer":"Aegis","kind":"ship","classes":["AEGS_Retaliator"],"model":"/models/retaliator.glb","shield":"bubble","size":{"length":69.9,"width":42.6,"height":12.4}},
+{"id":"retaliator","name":"Aegis Retaliator","manufacturer":"Aegis","kind":"ship","classes":["AEGS_Retaliator"],"model":"/models/retaliator.glb","shield":"bubble","size":{"length":69.9,"width":42.6,"height":12.4}},
 {"id":"sabre","name":"Aegis Sabre","manufacturer":"Aegis","kind":"ship","classes":["AEGS_Sabre"],"model":"/models/sabre.glb","shield":"bubble","size":{"length":23.9,"width":24.6,"height":5.0}},
 {"id":"sabre-comet","name":"Aegis Sabre Comet","manufacturer":"Aegis","kind":"ship","classes":["AEGS_Sabre_Comet"],"model":"/models/sabre.glb","shield":"bubble","size":{"length":23.9,"width":24.6,"height":5.0}},
 {"id":"sabre-firebird","name":"Aegis Sabre Firebird","manufacturer":"Aegis","kind":"ship","classes":["AEGS_Sabre_Firebird","AEGS_Sabre_Firebird_Collector_Milt"],"model":"/models/sabre-firebird.glb","shield":"bubble","size":{"length":23.6,"width":19.9,"height":4.0}},

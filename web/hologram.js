@@ -16,7 +16,9 @@ const HOT = [1, 0.36, 0.3];
 const RING = [0.44, 0.6, 0.69];
 
 const PITCH = 0.44;
-const PERSPECTIVE = 0.24;
+export const PERSPECTIVE = 0.24;
+/** What of the depth that WebGL draws a ship takes up for each unit it is deep. Beyond 1 it would be cut off. */
+export const DEPTH = 0.3;
 /** Seen from behind at first, so that the ship's left is on the left. */
 const REST_YAW = -0.5;
 const TURN_MS = 44000;
@@ -55,6 +57,9 @@ export const SHIELD_FACES = {
   bubble: [{ name: "all", direction: [0, 1, 0] }],
 };
 // How far a shell goes from its middle to the sides and up, in radians on the unit sphere.
+/** Shells are a little fuller than an ellipsoid, for which this would be 2, so that they lie closer to the ship. */
+const FULLNESS = 2.3;
+const fullness = (v) => v.reduce((sum, value) => sum + Math.abs(value) ** FULLNESS, 0) ** (1 / FULLNESS);
 const PATCHES = { quadrant: { across: 0.7, up: 0.6 }, "front-back": { across: 1.36, up: 0.86 } };
 
 /** The shells to show: as many as the game has faces. */
@@ -131,19 +136,21 @@ function evenly(line, parts) {
  * among those of its face, says how strong the face must be for the cell to be there.
  */
 export function shellGeometry(layout, fine = true) {
-  const faces = SHIELD_FACES[layout], cells = [], outlines = [];
+  const faces = SHIELD_FACES[layout], cells = [], outlines = [], full = (point) => point.map((value) => value / fullness(point));
   for (const [face, { direction }] of faces.entries()) {
     const patch = PATCHES[layout];
     const own = patch ? patchCells(direction, patch, fine ? 0.135 : 0.2) : sphereCells(fine ? 8 : 5);
     // Gaps come at the rim first, but not only there.
     const order = own.map((cell, index) => ({ cell, at: (index * 0.61803 % 1) * 0.65 + cell.reach * 0.35 })).sort((a, b) => a.at - b.at);
-    for (const [index, { cell }] of order.entries()) cells.push({ ...cell, face, rank: index / order.length });
+    for (const [index, { cell }] of order.entries()) {
+      cells.push({ ...cell, centre: full(cell.centre), corners: cell.corners.map(full), face, rank: index / order.length });
+    }
     outlines.push(evenly(Array.from({ length: 385 }, (_, i) => {
       const angle = i / 384 * Math.PI * 2;
       if (!patch) return [Math.cos(angle), 0, Math.sin(angle)];
       const corner = (value) => Math.sign(value) * Math.sqrt(Math.abs(value));
       return onSphere(direction, corner(Math.cos(angle)) * (patch.across + 0.015), corner(Math.sin(angle)) * (patch.up + 0.015));
-    }), 96));
+    }).map(full), 96));
   }
   return { cells, outlines };
 }
@@ -248,7 +255,7 @@ export function prepareHull({ vertices, faces, edges }) {
 
   // A flat or narrow ship gets a fuller shell, so that each of its sides can be seen.
   const shape = half.map((value, i) => Math.max(value / size, i === 1 ? 0.36 : 0.5));
-  const fit = 1.07 * points.reduce((most, p) => Math.max(most, Math.hypot(p[0] / shape[0], p[1] / shape[1], p[2] / shape[2])), 0);
+  const fit = 1.07 * points.reduce((most, p) => Math.max(most, fullness(p.map((value, i) => value / shape[i]))), 0);
   const around = points.reduce((most, p) => Math.max(most, Math.hypot(p[0], p[2])), 0);
 
   const normals = faces.map(([a, b, c]) => cross(points[b].map((v, i) => v - points[a][i]), points[c].map((v, i) => v - points[a][i])));
@@ -275,7 +282,7 @@ export function prepareHull({ vertices, faces, edges }) {
     const bend = other === undefined ? 1 : clamp((1 - dot(directions[one], directions[other])) / 0.8, 0.3);
     lines.set([...points[from], 0, ...points[to], clamp(length / 0.2, 0.12) * bend], index * 8);
   }
-  return { positions, shading, lines, radii: shape.map((value) => value * fit), bottom: -half[1] / size, top: half[1] / size, around };
+  return { positions, shading, lines, radii: shape.map((value) => value * fit), bottom: -half[1] / size, top: half[1] / size, around, outline: outline(points) };
 }
 
 /** Stands for a ship whose model can't be had: a plain dart. */
@@ -291,28 +298,50 @@ function turned([x, y, z], yaw, pitch) {
   return [x * cy - z * sy, y * cp - depth * sp, y * sp + depth * cp];
 }
 
-/** The scale and middle that keep a ship and its shells in a tile of this shape however it is turned. */
-export function frameShip(hull, layout, width, height) {
-  const { radii } = hull;
+/** The outermost of these points if they are turned all the way round: distance from the middle, and height. */
+function outline(points) {
+  const sorted = points.map(([x, y, z]) => [Math.hypot(x, z), y]).sort((a, b) => a[1] - b[1] || a[0] - b[0]), around = [];
+  for (const point of [[0, sorted[0][1]], ...sorted, [0, sorted.at(-1)[1]]]) {
+    for (;;) {
+      const [from, last] = around.slice(-2);
+      if (!last || (last[0] - from[0]) * (point[1] - from[1]) - (last[1] - from[1]) * (point[0] - from[0]) > 0) break;
+      around.pop();
+    }
+    around.push(point);
+  }
+  return around;
+}
+
+/** What a ship and its shells take up while they turn. It is worked out once for each kind of shell. */
+function outlineOf(hull, layout) {
+  hull.outlines ??= new Map();
+  if (!hull.outlines.has(layout)) {
+    const { cells, outlines } = layout ? shellGeometry(layout, false) : { cells: [], outlines: [] };
+    const shell = [...cells.flatMap(({ corners }) => corners), ...outlines.flat()].map((point) => point.map((value, i) => value * hull.radii[i]));
+    hull.outlines.set(layout, outline([...hull.outline.map(([reach, y]) => [reach, y, 0]), ...shell]));
+  }
+  return hull.outlines.get(layout);
+}
+
+/** The scale and middle that keep a ship and its shells in a tile of this shape, whichever way it is turned. */
+export function frameShip(hull, layout, width, height, pitch = PITCH) {
+  const { radii } = hull, cp = Math.cos(pitch), sp = Math.sin(pitch);
   const reach = layout ? Math.max(radii[0], radii[2]) : hull.around;
-  const floor = Math.min(hull.bottom * 1.12, layout ? -radii[1] * 0.62 : 0);
+  const plate = reach * PLATE, floor = Math.min(hull.bottom * 1.12, layout ? -radii[1] * 0.62 : 0);
   let side = 0, low = Infinity, high = -Infinity;
-  const include = (point) => {
-    const [x, y, z] = turned(point, 0, PITCH), away = 1 - z * PERSPECTIVE;
-    side = Math.max(side, Math.abs(x / away));
-    low = Math.min(low, y / away);
-    high = Math.max(high, y / away);
-  };
-  for (let i = 0; i < 48; i++) {
-    const angle = i / 48 * Math.PI * 2, x = Math.cos(angle) * reach, z = Math.sin(angle) * reach;
-    include([x * PLATE * 1.12, floor, z * PLATE * 1.12]);
-    if (!layout) include([x, hull.top, z]);
-    else for (const up of layout === "bubble" ? [0, 0.5, 1, Math.PI / 2] : [0, PATCHES[layout].up]) {
-      include([x * Math.cos(up), radii[1] * Math.sin(up), z * Math.cos(up)]);
+  // A point that goes round is widest where the way to it from the eye only touches its circle, and highest
+  // and lowest at the far and near end.
+  for (const [r, y] of [...outlineOf(hull, layout), [plate * 1.12, floor]]) {
+    const away = 1 - y * sp * PERSPECTIVE, nearer = r * cp * PERSPECTIVE;
+    side = Math.max(side, r / Math.sqrt(away ** 2 - nearer ** 2));
+    for (const end of [-1, 1]) {
+      const up = (y * cp - end * r * sp) / (away - end * nearer);
+      low = Math.min(low, up);
+      high = Math.max(high, up);
     }
   }
   const scale = 0.95 * Math.min(width / 2 / side, height / (high - low));
-  return { scale, middle: (low + high) / 2, floor, plate: reach * PLATE };
+  return { scale, middle: (low + high) / 2, floor, plate };
 }
 
 // ---- WebGL
@@ -325,7 +354,7 @@ vec3 turn(vec3 p) {
 }
 vec4 place(vec3 v) {
   float away = 1. - v.z * ${PERSPECTIVE};
-  return vec4(v.x * u_frame.x, (v.y - u_frame.z * away) * u_frame.y, -v.z * .42, away);
+  return vec4(v.x * u_frame.x, (v.y - u_frame.z * away) * u_frame.y, -v.z * ${DEPTH}, away);
 }`;
 const HEAD = "#version 300 es\nprecision highp float;\n";
 /** Light is added to what is there. Its own cover is never less than its brightest part, as canvases expect. */
@@ -399,21 +428,25 @@ out vec3 v_color; out float v_rim; out vec2 v_lit;  out vec3 v_normal; out float
 void main() {
   int face = int(a_cell.x);
   vec3 p = turn(a_position.xyz * u_scale);
-  v_color = u_colors[face]; v_rim = a_position.w; v_normal = turn(a_position.xyz / u_scale);
+  v_color = u_colors[face]; v_rim = a_position.w; v_normal = turn(sign(a_position.xyz) * pow(abs(a_position.xyz), vec3(${FULLNESS - 1})) / u_scale);
   float strength = u_strength[face];
   v_lit = vec2(clamp((strength * 1.04 - a_cell.y) / .04, 0., 1.) * u_glow[face], step(.001, strength));
   v_flare = u_flare[face] * (1.1 - .6 * a_cell.z);
   gl_Position = place(p);
 }`, `${HEAD}${LIGHT}
 in vec3 v_color; in float v_rim; in vec2 v_lit; in vec3 v_normal; in float v_flare;
-uniform float u_light;
+uniform float u_light; uniform float u_clear;
 void main() {
   vec3 n = normalize(v_normal);
   float graze = pow(1. - abs(n.z), 2.);
   float edge = smoothstep(.8, .97, v_rim);
   float cell = v_lit.x * (.055 + .1 * v_rim * v_rim + .2 * graze + edge * (.2 + .35 * graze)) + v_lit.y * edge * .05;
   cell *= n.z > 0. ? 1. : .62;
-  shine((v_color * cell + mix(v_color, vec3(1), .2) * v_flare * (.42 + .6 * edge) * v_lit.y) * u_light);
+  // All round the ship a bubble is as bright as ever, but in front of it and behind it hardly there.
+  cell *= mix(1., .16 + graze, u_clear);
+  // A hit lights up what is left of the shell, and its gaps a little.
+  float flare = v_flare * v_lit.y * mix(.3, 1., min(1., v_lit.x)) * mix(1., .4 + graze, u_clear);
+  shine((v_color * cell + mix(v_color, vec3(1), .2) * flare * (.42 + .6 * edge)) * u_light);
 }`],
 };
 
@@ -633,6 +666,7 @@ function createGpu(canvas, software) {
       gl.uniform3fv(uniforms.u_colors, [0, 1, 2, 3].flatMap((i) => look.faces[i]?.color ?? [0, 0, 0]));
       // Small cells have thin rims.
       gl.uniform1f(uniforms.u_light, look.shells * (large ? 1 : 1.35));
+      gl.uniform1f(uniforms.u_clear, look.layout === "bubble" ? large ? 0.5 : 1 : 0);
       gl.bindVertexArray(shell.cells.array);
       gl.drawArrays(gl.TRIANGLES, 0, shell.cells.count);
     }
@@ -710,19 +744,24 @@ function drawFlat(view) {
     const { cells, outlines } = flatShells.get(look.layout);
     const place = (point) => project(...point.map((value, i) => value * radii[i]));
     for (const [index, face] of look.faces.entries()) {
-      context.beginPath();
-      for (const { centre, corners, face: owner, rank } of cells) {
-        if (owner !== index || !cellLight(face.strength, rank)) continue;
-        if (turned(centre.map((value, i) => value / radii[i]), view.yaw, view.pitch)[2] > 0 !== front) continue;
-        trace(corners.map((corner) => place(corner.map((value, i) => mix(centre[i], value, 0.92)))));
-        context.closePath();
+      const light = (front ? 1 : 0.6) * look.shells, bubble = look.layout === "bubble";
+      // What of a bubble is in front of the ship or behind it is faint, so that the ship can be seen.
+      for (const clear of bubble ? [true, false] : [false]) {
+        context.beginPath();
+        for (const { centre, corners, face: owner, rank } of cells) {
+          if (owner !== index || !cellLight(face.strength, rank)) continue;
+          const facing = turned(unit(centre.map((value, i) => value / radii[i])), view.yaw, view.pitch)[2];
+          if (facing > 0 !== front || bubble && Math.abs(facing) > 0.5 !== clear) continue;
+          trace(corners.map((corner) => place(corner.map((value, i) => mix(centre[i], value, 0.92)))));
+          context.closePath();
+        }
+        const steady = face.light * (clear ? 0.35 : 1);
+        context.fillStyle = css(face.color, (0.13 * steady + 0.35 * face.flare) * light);
+        context.fill();
+        context.strokeStyle = css(face.color, (0.4 * steady + 0.4 * face.flare) * light);
+        context.stroke();
       }
-      const light = (front ? 1 : 0.6) * look.shells;
-      context.fillStyle = css(face.color, (0.13 * face.light + 0.35 * face.flare) * light);
-      context.fill();
-      context.strokeStyle = css(face.color, (0.4 * face.light + 0.4 * face.flare) * light);
-      context.stroke();
-      if (look.layout === "bubble" ? !face.down || !front : turned(SHIELD_FACES[look.layout][index].direction, view.yaw, view.pitch)[2] > 0 !== front) continue;
+      if (bubble ? !face.down || !front : turned(SHIELD_FACES[look.layout][index].direction, view.yaw, view.pitch)[2] > 0 !== front) continue;
       context.setLineDash(face.down ? [3 * ratio, 5 * ratio] : []);
       context.beginPath();
       trace(outlines[index].map(place));
@@ -917,7 +956,7 @@ export function createHologramStage({ reducedMotion, renderer = "auto" } = {}) {
     const inbound = now / PULSE_MS % 1;
     return {
       context: tile.context, width, height, ratio, large: tile.detail === "large", hull,
-      ...frameShip(body, framed, width, height),
+      ...frameShip(body, framed, width, height, tile.pitch),
       yaw: tile.drag?.yaw ?? turnAt(now) + tile.yaw, pitch: tile.pitch,
       look: {
         color: shown.color, edgeColor: mixAll(mixAll(shown.color, [1, 1, 1], 0.12), HOT, hullFlare * 0.7), light,

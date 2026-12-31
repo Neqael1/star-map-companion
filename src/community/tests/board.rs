@@ -125,7 +125,7 @@ async fn the_board_shows_the_player_without_any_community() {
         says(false, None);
         let off = device.board().await;
         let mut expected = json!({"revision": off["revision"], "game": "off", "me": null,
-            "party": null, "card": null, "shared_telemetry": SHARED_TELEMETRY});
+            "community": "none", "party": null, "card": null, "shared_telemetry": SHARED_TELEMETRY});
         if SHARED_TELEMETRY {
             expected["sharing"] = false.into();
         }
@@ -186,7 +186,7 @@ async fn waiting_ends_with_a_change_after_a_while_and_with_the_app() {
     let started = Instant::now();
     let answer = timeout(Duration::from_secs(60), device.after(&known)).await;
     assert_eq!(answer.expect("an end"), known);
-    assert_eq!(started.elapsed().as_secs(), 20);
+    assert_eq!(started.elapsed().as_secs(), 5);
     let closing = async {
         sleep(Duration::from_secs(1)).await;
         board.close();
@@ -333,6 +333,144 @@ async fn a_card_is_sent_as_chosen_and_on_the_board_at_once() {
     }
 }
 
+fn cutter(state: Value) -> Value {
+    json!({"ship": {"id": "cutter", "name": "Drake Cutter"}, "state": state})
+}
+
+#[tokio::test]
+async fn only_what_is_named_changes_on_a_card() {
+    let mut own = gladius(json!("ready"));
+    own["at"] = 7.into();
+    let fake = Fake::live(&state_with(party(own, json!(null)))).await;
+    let (_app, [phone, desktop]) = App::with_board("board-named", &fake).await;
+    let ship = cutter(json!(null))["ship"].take();
+    let answer = phone.show(&json!({"ship": ship})).await;
+    assert_eq!(answer["card"]["at"], 7, "the state is as old as it was");
+    desktop.show(&json!({"state": "need-help"})).await;
+    phone.show(&json!({"ship": null})).await;
+    phone.show(&json!({"ship": ship})).await;
+    desktop.show(&json!({"state": null})).await;
+    desktop.show(&json!({"ship": null})).await;
+    let sent = [
+        cutter(json!("ready")),
+        cutter(json!("need-help")),
+        json!({"ship": null, "state": "need-help"}),
+        cutter(json!("need-help")),
+        cutter(json!(null)),
+        Value::Null,
+    ];
+    assert_eq!(fake.cards(), sent);
+}
+
+/// The player picks a ship on one device and presses a state on the other.
+#[tokio::test]
+async fn two_devices_change_a_card_at_once_without_losing_anything() {
+    let fake = Fake::live(&state_with(party(json!(null), json!(null)))).await;
+    let (_app, [phone, desktop]) = App::with_board("board-both", &fake).await;
+    let ship = json!({"ship": cutter(json!(null))["ship"]});
+    let ready = json!({"state": "ready"});
+    let hold = Arc::new(Notify::new());
+    fake.script().hold = Some(hold.clone());
+    let between = async {
+        eventually("asked", async || fake.seen(SENT) == 1).await;
+        // The other one waits for it, and isn't sent with half of the card.
+        sleep(A_WHILE).await;
+        assert_eq!(fake.seen(SENT), 1);
+        fake.script().hold = None;
+        hold.notify_waiters();
+    };
+    let (first, second, ()) = tokio::join!(phone.show(&ship), desktop.show(&ready), between);
+    let cards = fake.cards();
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[1], cutter(json!("ready")));
+    let is_whole = |board: &Value| {
+        board["card"]["ship"]["id"] == "cutter" && board["card"]["state"] == "ready"
+    };
+    assert!(is_whole(&first) || is_whole(&second));
+    assert!(is_whole(&phone.board().await));
+
+    // One that is refused changes nothing for the next.
+    fake.script().live.card = Some((500, "oops"));
+    assert_eq!(phone.refused(r#"{"ship": null}"#).await, "unreachable");
+    fake.script().live.card = None;
+    desktop.show(&json!({"state": "damaged"})).await;
+    assert_eq!(fake.cards().last(), Some(&cutter(json!("damaged"))));
+}
+
+/// What the server says over its stream can be from before the last change, but
+/// not for long, and not once it has said the change.
+#[tokio::test]
+async fn old_news_does_not_undo_a_card() {
+    let own = |card: Value| state_with(party(card, json!(null)));
+    let fake = Fake::live(&own(json!(null))).await;
+    let (_app, [phone, desktop]) = App::with_board("board-stale", &fake).await;
+    let is_on_board = async |ship: Value, state: Value| {
+        eventually("said", async || {
+            let card = &phone.board().await["card"];
+            card["ship"]["id"] == ship && card["state"] == state
+        })
+        .await;
+    };
+    phone.show(&gladius(json!(null))).await;
+    phone.show(&cutter(json!(null))).await;
+    fake.say(&own(gladius(json!(null))));
+    is_on_board(json!("aegis-gladius"), json!(null)).await;
+    desktop.show(&json!({"state": "ready"})).await;
+    assert_eq!(fake.cards().last(), Some(&cutter(json!("ready"))));
+
+    // Now it is said, so what follows is from another computer.
+    fake.say(&own(cutter(json!("ready"))));
+    is_on_board(json!("cutter"), json!("ready")).await;
+    fake.say(&own(gladius(json!("ready"))));
+    is_on_board(json!("aegis-gladius"), json!("ready")).await;
+    desktop.show(&json!({"state": "damaged"})).await;
+    assert_eq!(fake.cards().last(), Some(&gladius(json!("damaged"))));
+
+    // It never says this one, which has been overtaken.
+    fake.say(&own(cutter(json!("ready"))));
+    is_on_board(json!("cutter"), json!("ready")).await;
+    sleep(super::super::live::SAID_WITHIN).await;
+    desktop.show(&json!({"state": "need-help"})).await;
+    assert_eq!(fake.cards().last(), Some(&cutter(json!("need-help"))));
+
+    // A card is only for the party it was made in.
+    fake.say(&state_with(json!(null)));
+    eventually("left", async || phone.board().await["party"].is_null()).await;
+    fake.say(&own(json!(null)));
+    eventually("back", async || phone.board().await["party"].is_object()).await;
+    desktop.show(&json!({"state": "ready"})).await;
+    let ready = json!({"ship": null, "state": "ready"});
+    assert_eq!(fake.cards().last(), Some(&ready));
+}
+
+#[tokio::test]
+async fn a_card_does_not_come_along_into_another_party() {
+    let mut first = party(json!(null), json!(null));
+    first["code"] = json!("ABC234");
+    let fake = Fake::live(&state_with(first)).await;
+    let (app, [phone, _]) = App::with_board("board-joined", &fake).await;
+    phone.show(&gladius(json!("ready"))).await;
+    let code = json!({"code": "7KQ2MX"});
+    app.act("POST", "/api/community/party/join", code).await;
+    fake.say(&state_with(party(json!(null), json!(null))));
+    eventually("joined", async || {
+        phone.board().await["party"]["cards"] == true
+    })
+    .await;
+    phone.show(&json!({"state": "damaged"})).await;
+    let damaged = json!({"ship": null, "state": "damaged"});
+    assert_eq!(fake.cards().last(), Some(&damaged));
+}
+
+#[tokio::test]
+async fn a_card_waits_for_the_first_news_so_that_nothing_of_it_is_lost() {
+    let fake = Fake::live(&state_with(party(gladius(json!(null)), json!(null)))).await;
+    let (app, [phone, _]) = App::with_board("board-first", &fake).await;
+    *app.community.0.live.last() = None;
+    assert_eq!(phone.refused(r#"{"state": "ready"}"#).await, "unreachable");
+    assert_eq!(fake.seen(SENT), 0);
+}
+
 #[tokio::test]
 async fn a_state_from_before_the_card_does_not_hide_it() {
     let fake = Fake::live(&state_with(party(json!(null), json!(null)))).await;
@@ -386,9 +524,12 @@ async fn a_card_that_can_not_be_shown_is_refused_with_the_reason() {
         String::new(),
         "{".into(),
         "null".into(),
-        // What was forgotten must not take the ship away.
-        json!({"state": "ready"}).to_string(),
-        json!({"ship": null}).to_string(),
+        "[]".into(),
+        "{}".into(),
+        json!({"card": null, "status": "ready"}).to_string(),
+        json!({"state": 5}).to_string(),
+        json!({"ship": "cutter"}).to_string(),
+        json!({"ship": {"id": "cutter"}, "state": "ready"}).to_string(),
         json!({"ship": null, "state": "Need help"}).to_string(),
         json!({"ship": null, "state": ""}).to_string(),
         json!({"ship": null, "state": "x".repeat(65)}).to_string(),
@@ -433,6 +574,54 @@ async fn a_server_without_cards_is_not_asked() {
 }
 
 #[tokio::test]
+async fn the_board_tells_why_it_has_no_party() {
+    let fake = Fake::live(&state_with(json!(null))).await;
+    let app = App::new("board-contact");
+    app.community.start();
+    let [phone, _] = devices(&app, TelemetryService::disconnected());
+    let becomes = async |contact: &str| {
+        eventually(contact, async || {
+            phone.board().await["community"] == contact
+        })
+        .await;
+    };
+    let before = phone.board().await;
+    assert_eq!(before["community"], "none");
+    // The server says nothing on its stream so far.
+    fake.script().live.greeting.clear();
+    app.sign_in(&fake).await;
+    let connecting = phone.board().await;
+    assert_eq!(connecting["community"], "connecting");
+    assert!(connecting["revision"].as_u64() > before["revision"].as_u64());
+    eventually("stream", async || fake.seen("GET /v1/live") > 0).await;
+    sleep(A_WHILE).await;
+    assert_eq!(phone.board().await["community"], "connecting");
+
+    fake.say(&state_with(json!(null)));
+    becomes("connected").await;
+    let connected = phone.board().await;
+    assert_eq!(connected["party"], Value::Null, "there is none");
+    // Whoever waits is told at once that this isn't known any more.
+    fake.fault(Some(Fault::Busy(300)));
+    let started = Instant::now();
+    let (lost, ()) = tokio::join!(phone.after(&connected), async { fake.hang_up() });
+    assert_eq!(lost["community"], "lost");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(lost["revision"].as_u64() > connected["revision"].as_u64());
+
+    // Also if the news isn't kept, as with a server that has no stream any more.
+    *app.community.0.live.last() = None;
+    assert_eq!(phone.board().await["community"], "lost");
+    let out = json!({"everywhere": false});
+    app.act("POST", "/api/community/sign-out", out).await;
+    becomes("none").await;
+    // What was heard was for the one who has signed out.
+    fake.fault(None);
+    app.sign_in(&fake).await;
+    assert_eq!(phone.board().await["community"], "connecting");
+}
+
+#[tokio::test]
 async fn a_party_that_is_not_shown_any_more_leaves_the_board() {
     let fake = Fake::live(&state_with(party(json!(null), json!(null)))).await;
     let (app, [phone, _]) = App::with_board("board-lost", &fake).await;
@@ -443,6 +632,7 @@ async fn a_party_that_is_not_shown_any_more_leaves_the_board() {
     sleep(A_WHILE).await;
     let known = phone.board().await;
     assert!(known["party"].is_object(), "it may be back in a moment");
+    assert_eq!(known["community"], "lost");
     let waiting = async {
         sleep(A_WHILE).await;
         // Nobody says when that has been too long.
@@ -452,7 +642,14 @@ async fn a_party_that_is_not_shown_any_more_leaves_the_board() {
     let started = Instant::now();
     let (board, ()) = tokio::join!(phone.after(&known), waiting);
     assert_eq!(board["party"], Value::Null);
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        board["community"], "lost",
+        "which doesn't mean that there is none"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "before it gives up"
+    );
 
     // And at once when the player signs out.
     fake.fault(None);

@@ -351,6 +351,25 @@ screen("Enter pressed twice, or held down, does only what was asked", async () =
   assert.deepEqual(app.plan.missions, [], "it wasn't put back as well");
 });
 
+screen("a contract that only telemetry knows of isn't posted unless the app says that it may be shared", async () => {
+  const tracked = { ...mission(), telemetry: { key: "k" } };
+  const app = await looking(member(haulServer(), "a1", [tracked]));
+  app.hauls.post(hex(1));
+  assert.equal(app.dialog.open, false);
+  assert.match(app.said.at(-1), /^This contract only came from the game's telemetry/);
+
+  app.extra = { shared_telemetry: true };
+  await app.wait();
+  app.hauls.post(hex(1));
+  assert.equal(app.dialog.open, true);
+  // It may be another version of the app by the time it is posted.
+  app.extra = { shared_telemetry: false };
+  await app.wait();
+  await app.submit();
+  assert.match(app.$("post-feedback").textContent, /can't be posted now/);
+  assert.equal(app.calls.filter(([method, path]) => method === "POST" && path === "/hauls").length, 0);
+});
+
 screen("holding Enter in the window for posting writes lines, and posts nothing", async () => {
   const app = await looking(member(haulServer(), "a1", [mission()]));
   app.hauls.post(hex(1));

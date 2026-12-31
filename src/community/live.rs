@@ -29,7 +29,7 @@ use hyper::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, watch},
+    sync::{Mutex as AsyncMutex, Notify, watch},
     time::{Instant, sleep, timeout},
 };
 
@@ -70,6 +70,8 @@ const WAKING: Duration = Duration::from_secs(60);
 pub const KEPT: Duration = Duration::from_secs(30);
 /// After each line, so that a server that never stops can't keep us busy.
 const PACE: Duration = Duration::from_millis(10);
+/// The server tells everybody of a changed card well within this.
+pub const SAID_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 2_000 });
 pub const LINE_LIMIT: usize = 256 * 1024;
 /// Several times as many as can be connected to a server.
 pub const ONLINE_LIMIT: usize = 2_000;
@@ -133,6 +135,19 @@ pub struct BoardParty {
     cards: bool,
     members: Vec<BoardMember>,
     squads: Vec<BoardSquad>,
+}
+
+/// Whether the companion hears from the community.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Contact {
+    /// Nobody is signed in.
+    None,
+    /// There hasn't been any news since the start or the sign-in.
+    Connecting,
+    Connected,
+    /// There was news, but the connection is gone.
+    Lost,
 }
 
 #[derive(Serialize)]
@@ -355,12 +370,26 @@ pub struct Heard {
     pub hauls: Option<u64>,
 }
 
+/// A card of the player that the server has accepted.
+struct Accepted {
+    key: Key,
+    card: Option<Card>,
+    /// Until then, news that says something else may be older than this.
+    until: Instant,
+}
+
 pub struct Live {
     /// Told when the sign-in is another one, or gone.
     wake: Notify,
     /// Told when the player would like to see something now.
     hurry: watch::Sender<()>,
     last: Mutex<Option<Last>>,
+    /// Whom there has been news for. Only used while `last` is held.
+    heard: Mutex<Option<Key>>,
+    /// Held while the player's card is changed.
+    pub card_turn: AsyncMutex<()>,
+    /// The last one that wasn't in the news yet. Only used while `last` is held.
+    accepted: Mutex<Option<Accepted>>,
     /// Told when `last` is another one.
     changed: watch::Sender<()>,
     /// How many states have come. Only changed while `last` is held.
@@ -378,6 +407,9 @@ impl Default for Live {
             wake: Notify::new(),
             hurry: watch::Sender::new(()),
             last: Mutex::default(),
+            heard: Mutex::default(),
+            card_turn: AsyncMutex::default(),
+            accepted: Mutex::default(),
             changed: watch::Sender::new(()),
             states: AtomicU64::new(0),
             streams: AtomicU64::new(0),
@@ -474,8 +506,39 @@ impl Live {
             && let Some(member) = last.news.member_mut(me)
         {
             member.card = after(member.card.as_ref());
+            *self.accepted() = Some(Accepted {
+                key: key.clone(),
+                card: member.card.clone(),
+                until: Instant::now() + SAID_WITHIN,
+            });
             self.changed.send_replace(());
         }
+    }
+
+    fn accepted(&self) -> MutexGuard<'_, Option<Accepted>> {
+        self.accepted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The newest card of `me`, if there is one. `None` without any news.
+    pub fn own_card(&self, key: &Key, me: &str) -> Option<Option<Card>> {
+        let last = self.last();
+        let last = last.as_ref().filter(|last| last.key == *key)?;
+        let said = last.news.member(me).and_then(|member| member.card.clone());
+        let accepted = self.accepted();
+        let is_newer = |it: &&Accepted| it.key == *key && Instant::now() < it.until;
+        let accepted = accepted.as_ref().filter(is_newer);
+        Some(accepted.map_or(said, |it| it.card.clone()))
+    }
+
+    /// The server has said which card `me` has. Once that is the accepted one,
+    /// all that follows is newer. Without a party there is none.
+    fn hear_card(&self, news: &News, me: &str) {
+        let said = news.member(me).map(|member| member.card.as_ref());
+        self.accepted().take_if(|it| match (said, &it.card) {
+            (None, _) | (Some(None), None) => true,
+            (Some(Some(said)), Some(card)) => said.is_same(card),
+            _ => false,
+        });
     }
 
     /// What the last news for this key says about that, if there was any.
@@ -536,7 +599,10 @@ impl Live {
     }
 
     fn forget(&self) {
-        *self.last() = None;
+        let mut last = self.last();
+        *last = None;
+        *self.accepted() = None;
+        drop(last);
         self.changed.send_replace(());
     }
 
@@ -551,8 +617,10 @@ impl Live {
         self.states.load(Ordering::Relaxed)
     }
 
-    fn put(&self, last: Last) {
+    fn put(&self, me: &str, last: Last) {
         let mut place = self.last();
+        self.hear_card(&last.news, me);
+        *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Some(last.key.clone());
         self.states.fetch_add(1, Ordering::Relaxed);
         *place = Some(last);
         self.changed.send_replace(());
@@ -823,14 +891,18 @@ async fn pass_on(community: &Community, key: &Key, stream: u64, mut lines: Lines
                 if json!(news).to_string().contains(&*key.token) {
                     break;
                 }
-                community.0.live.put(Last {
-                    key: key.clone(),
-                    stream,
-                    news,
-                    said: None,
-                    vitals: vitals.clone(),
-                    lost: None,
-                });
+                let me = community.signed_in_as().map(|(_, me)| me);
+                community.0.live.put(
+                    &me.unwrap_or_default(),
+                    Last {
+                        key: key.clone(),
+                        stream,
+                        news,
+                        said: None,
+                        vitals: vitals.clone(),
+                        lost: None,
+                    },
+                );
             }
             Some("vitals") if SHARED_TELEMETRY => {
                 if line.to_string().contains(&*key.token) {
@@ -880,9 +952,40 @@ impl Community {
         self.0.live.watch()
     }
 
-    /// The party of whoever is signed in now, for the status board.
-    pub fn board_party(&self) -> Option<BoardParty> {
-        let Told { news, me, .. } = self.news()?;
+    /// The party of whoever is signed in now, for the status board. Only while
+    /// that is `Connected` does no party mean that they are in none.
+    pub fn board_party(&self) -> (Contact, Option<BoardParty>) {
+        // Both are from the same news, or a party could be missing without a reason.
+        match self.news() {
+            Some(told) if told.news.connected => (Contact::Connected, self.shown_party(told)),
+            Some(told) if told.news.visible.is_some() => (Contact::Lost, self.shown_party(told)),
+            _ => (self.without_news(), None),
+        }
+    }
+
+    /// Why there is no news to show.
+    fn without_news(&self) -> Contact {
+        let key = {
+            let state = self.state();
+            let session = state.session.as_ref().filter(|_| state.attempt.is_none());
+            match session {
+                Some(session) => session.key.clone(),
+                None => return Contact::None,
+            }
+        };
+        let live = &self.0.live;
+        // If some has come just now, the next look shows it.
+        let last = live.last();
+        let heard = live.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_none() && heard.is_some() && *heard == key {
+            Contact::Lost
+        } else {
+            Contact::Connecting
+        }
+    }
+
+    fn shown_party(&self, told: Told) -> Option<BoardParty> {
+        let Told { news, me, .. } = told;
         let party = news.party?;
         let mut vitals = self.party_vitals();
         let members = party.members.into_iter().map(|member| BoardMember {
@@ -1038,6 +1141,11 @@ async fn ask_about_party(
             }
         };
         live.correct(&key, asked, |last| {
+            let code = |party: &Option<Party>| party.as_ref().map(|party| party.code.clone());
+            if code(&party) != code(&last.news.party) {
+                // A card is only for the party that the player is in.
+                *live.accepted() = None;
+            }
             last.news.party.clone_from(&party);
             last.said = None;
         });

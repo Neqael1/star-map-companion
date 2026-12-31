@@ -642,6 +642,19 @@ test("only missions that can still be flown are offered for posting", () => {
   }
 });
 
+test("a mission that only telemetry knows of can only be posted where that may be shared", () => {
+  const telemetry = { key: "k", definition: "def-1", title: "Haul" };
+  const { log, ...unlogged } = imported();
+  const tracked = { ...unlogged, telemetry };
+  assert.match(postReason(tracked), /^This contract only came from the game's telemetry, which can't be shared for now\. /);
+  assert.match(postReason({ ...tracked, followObjective: false }), /telemetry/, "also with stops that the player saved");
+  assert.equal(postReason(tracked, false), postReason(tracked, undefined));
+  assert.equal(postReason(tracked, true), "");
+  assert.equal(postReason({ ...tracked, log }), "", "the log has it too");
+  assert.equal(postReason(unlogged), "", "the player added it");
+  assert.equal(postReason({ ...tracked, pickups: [], deliveries: [] }), null);
+});
+
 test("what the community would refuse is left out or asked for first", () => {
   const mission = imported();
   const long = { ...mission, log: { ...mission.log, id: "x".repeat(101) } };

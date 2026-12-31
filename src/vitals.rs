@@ -23,6 +23,51 @@ pub struct Vitals {
     pub player: Option<Player>,
 }
 
+impl Vitals {
+    /// Those of somebody else, as a server says them. `None` for what no app sends.
+    pub fn checked(mut self) -> Option<Self> {
+        let is_percent = |part: Option<u8>| part.is_none_or(|part| part <= 100);
+        let is_count = |count: Option<u32>| count.is_none_or(|count| count <= COUNT_LIMIT);
+        if let Some(it) = &mut self.vehicle {
+            it.name = plain(&it.name, TEXT_LIMIT);
+            it.class = plain(&it.class, TEXT_LIMIT);
+            let faces = it
+                .shields
+                .as_ref()
+                .and_then(|shields| shields.faces.as_ref());
+            let has_sides = faces.is_none_or(|faces| {
+                matches!(faces.len(), 1 | 2 | 4) && faces.iter().all(|face| *face <= 100)
+            });
+            let level = it.shields.as_ref().and_then(|shields| shields.level);
+            let guns = it.weapons.as_ref();
+            let is_right = !it.name.is_empty()
+                && [it.health, level].into_iter().all(is_percent)
+                && has_sides
+                && it.warnings.as_ref().is_none_or(|all| all.len() <= 10)
+                && is_count(it.decoys)
+                && is_count(it.noise)
+                && is_count(guns.map(|guns| guns.ready))
+                && is_count(guns.map(|guns| guns.total));
+            if !is_right {
+                return None;
+            }
+            if let Some(quantum) = &mut it.quantum {
+                let destination = quantum.destination.take();
+                let destination = destination.map(|name| plain(&name, TEXT_LIMIT));
+                quantum.destination = destination.filter(|name| !name.is_empty());
+                quantum.eta = quantum
+                    .eta
+                    .filter(|eta| f64::from(*eta) <= f64::from(ETA_LIMIT));
+            }
+        }
+        let is_right = self.player.as_ref().is_none_or(|it| {
+            let parts = [it.health, it.oxygen, it.hunger, it.thirst];
+            parts.into_iter().all(is_percent)
+        });
+        is_right.then_some(self)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Vehicle {
     pub name: String,
@@ -575,6 +620,52 @@ mod tests {
             "radar"
         ]);
         assert_eq!(vehicle["warnings"], all);
+    }
+
+    #[test]
+    fn what_a_server_says_of_others_is_checked() {
+        let checked = |vitals: Value| {
+            let vitals = serde_json::from_value::<Vitals>(vitals).unwrap();
+            vitals.checked().map(|vitals| json!(vitals))
+        };
+        let ship = |name: &str, rest: Value| {
+            let mut ship = json!({"name": name, "class": "XX_Ship"});
+            let rest = rest.as_object().unwrap().clone();
+            ship.as_object_mut().unwrap().extend(rest);
+            json!({"vehicle": ship})
+        };
+        let quantum = |destination: &str, eta: u32| json!({"quantum": {"state": "aligning", "destination": destination, "eta": eta}});
+        let long = "x".repeat(200);
+        let cleaned = checked(ship(&format!("\u{202e}{long}"), quantum(&long, 90))).unwrap();
+        assert_eq!(cleaned["vehicle"]["name"], long[..80]);
+        assert_eq!(cleaned["vehicle"]["quantum"]["destination"], long[..80]);
+        assert_eq!(cleaned["vehicle"]["quantum"]["eta"], 90);
+        let odd = checked(ship("Ship", quantum("\u{7}", 90_000))).unwrap();
+        let expected = json!({"state": "aligning", "destination": null, "eta": null});
+        assert_eq!(odd["vehicle"]["quantum"], expected);
+        for wrong in [
+            ship("\u{202e}", json!({})),
+            ship("Ship", json!({"health": 101})),
+            ship("Ship", json!({"shields": {"level": 101}})),
+            ship("Ship", json!({"shields": {"faces": [1, 2, 3]}})),
+            ship("Ship", json!({"shields": {"faces": [1, 101]}})),
+            ship("Ship", json!({"warnings": vec!["hit"; 11]})),
+            ship("Ship", json!({"decoys": 10_000})),
+            ship("Ship", json!({"noise": 10_000})),
+            ship("Ship", json!({"weapons": {"ready": 10_000, "total": 1}})),
+            ship("Ship", json!({"weapons": {"ready": 1, "total": 10_000}})),
+            json!({"player": {"health": 101}}),
+            json!({"player": {"oxygen": 101}}),
+            json!({"player": {"hunger": 101}}),
+            json!({"player": {"thirst": 101}}),
+        ] {
+            assert_eq!(checked(wrong.clone()), None, "{wrong}");
+        }
+        let all = ship(
+            "Ship",
+            json!({"health": 100, "shields": {"level": 0, "faces": [100]}}),
+        );
+        assert!(checked(all).is_some());
     }
 
     const DEAD: i32 = 2;

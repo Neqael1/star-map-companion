@@ -43,6 +43,7 @@ use crate::{
     ApiError, api_error, https,
     settings::{self, Account},
     vault::{self, Operation, Vault},
+    vitals::Vitals,
 };
 
 /// The version of the server's API that this companion speaks.
@@ -287,7 +288,8 @@ struct Inner {
     /// Told when the background check has something new to wait for.
     wake: Notify,
     live: live::Live,
-    share: share::Share,
+    share: share::Share<share::Whereabouts>,
+    vitals: share::Share<Vitals>,
     hauls: hauls::Hauls,
     reports: reports::Reports,
     tried: Mutex<Tried>,
@@ -602,6 +604,7 @@ impl Community {
             });
         }
         let share = share::Share::new(settings.as_deref());
+        let vitals = share::Share::new(settings.as_deref());
         let mut tried = Tried::default();
         if let Some(server) = &state.server {
             tried.add_server(server);
@@ -617,6 +620,7 @@ impl Community {
             wake: Notify::new(),
             live: live::Live::default(),
             share,
+            vitals,
             hauls: hauls::Hauls::default(),
             reports: reports::Reports::default(),
             tried: Mutex::new(tried),
@@ -1362,7 +1366,10 @@ impl Community {
     async fn sign_out(&self, everywhere: bool) {
         // Just after the start, the key to tell it with may be moments away.
         let _ = self.key().await;
-        let seen = self.0.share.may_be_seen();
+        let seen = [
+            (self.0.share.may_be_seen(), share::STILL_SEEN),
+            (self.0.vitals.may_be_seen(), share::VITALS_STILL_SEEN),
+        ];
         let (session, turn) = {
             let mut state = self.state();
             let Some(session) = state.session.take() else {
@@ -1402,11 +1409,10 @@ impl Community {
             ),
         };
         let mut message = message.map(str::to_owned);
-        if unheard
-            && seen
-            && let Some(message) = &mut message
-        {
-            *message = format!("{message} {}", share::STILL_SEEN);
+        if unheard && let Some(message) = &mut message {
+            for (_, still_seen) in seen.iter().filter(|(may_be, _)| *may_be) {
+                *message = format!("{message} {still_seen}");
+            }
         }
         let mut state = self.state();
         if state.turn == turn {
@@ -1988,6 +1994,8 @@ mod tests {
     #[cfg(feature = "shared-telemetry")]
     mod share;
     mod squads;
+    #[cfg(feature = "shared-telemetry")]
+    mod vitals;
 
     use super::*;
     use crate::{

@@ -10,6 +10,7 @@ use serde_json::from_value;
 
 const BOARD: &str = "/api/board";
 const CARD: &str = "/api/board/card";
+pub const SHARING: &str = "/api/board/sharing";
 const SENT: &str = "PUT /v1/live/card";
 
 /// Long enough for whatever shouldn't happen.
@@ -40,10 +41,10 @@ fn gladius(state: Value) -> Value {
 }
 
 /// A device of the player, which sees the board.
-struct Device(Router);
+pub struct Device(Router);
 
 impl Device {
-    async fn send(&self, method: &str, path: &str, body: &str) -> (StatusCode, Value) {
+    pub async fn send(&self, method: &str, path: &str, body: &str) -> (StatusCode, Value) {
         let request = Request::builder()
             .method(method)
             .uri(path)
@@ -57,7 +58,7 @@ impl Device {
         (status, serde_json::from_slice(&body).unwrap_or_default())
     }
 
-    async fn board(&self) -> Value {
+    pub async fn board(&self) -> Value {
         let (status, board) = self.send("GET", BOARD, "").await;
         assert_eq!(status, StatusCode::OK);
         board
@@ -66,6 +67,14 @@ impl Device {
     async fn after(&self, board: &Value) -> Value {
         let path = format!("{BOARD}?after={}", board["revision"]);
         self.send("GET", &path, "").await.1
+    }
+
+    #[cfg(feature = "shared-telemetry")]
+    pub async fn shares(&self, on: bool) -> Value {
+        let body = json!({"on": on}).to_string();
+        let (status, board) = self.send("PUT", SHARING, &body).await;
+        assert_eq!(status, StatusCode::OK, "{board}");
+        board
     }
 
     async fn show(&self, card: &Value) -> Value {
@@ -83,7 +92,7 @@ impl Device {
 }
 
 /// The player's phone and computer.
-fn devices(app: &App, game: TelemetryService) -> [Device; 2] {
+pub fn devices(app: &App, game: TelemetryService) -> [Device; 2] {
     let (phone, desktop) = in_front_of(&app.community, game);
     [Device(phone), Device(desktop)]
 }
@@ -115,8 +124,11 @@ async fn the_board_shows_the_player_without_any_community() {
     for device in &devices(&app, game) {
         says(false, None);
         let off = device.board().await;
-        let expected = json!({"revision": off["revision"], "game": "off", "me": null,
+        let mut expected = json!({"revision": off["revision"], "game": "off", "me": null,
             "party": null, "card": null, "shared_telemetry": SHARED_TELEMETRY});
+        if SHARED_TELEMETRY {
+            expected["sharing"] = false.into();
+        }
         assert_eq!(off, expected);
         assert_eq!(device.board().await, off, "nothing is new");
         says(true, None);
@@ -164,14 +176,16 @@ async fn whoever_knows_the_board_is_answered_once_it_is_another_one() {
 }
 
 #[tokio::test]
-async fn waiting_ends_after_a_while_and_with_the_app() {
-    let (game, _says) = TelemetryService::showing();
+async fn waiting_ends_with_a_change_after_a_while_and_with_the_app() {
+    let (game, says) = TelemetryService::showing();
+    says(true, None);
     let board = Board::new(&game, &Community::none());
     let device = Device(board.routes().with_state(()));
     let known = device.board().await;
     tokio::time::pause();
     let started = Instant::now();
-    assert_eq!(device.after(&known).await, known);
+    let answer = timeout(Duration::from_secs(60), device.after(&known)).await;
+    assert_eq!(answer.expect("an end"), known);
     assert_eq!(started.elapsed().as_secs(), 20);
     let closing = async {
         sleep(Duration::from_secs(1)).await;
@@ -181,6 +195,26 @@ async fn waiting_ends_after_a_while_and_with_the_app() {
     let (answer, ()) = tokio::join!(device.after(&known), closing);
     assert_eq!(answer, known);
     assert_eq!(started.elapsed().as_secs(), 1);
+
+    // It is told of a change, and doesn't have to look for it.
+    let board = Board::new(&game, &Community::none());
+    let device = Device(board.routes().with_state(()));
+    let mut known = device.board().await;
+    for (enabled, vitals, expected) in [
+        (true, healthy(5), "live"),
+        (true, None, "waiting"),
+        (false, None, "off"),
+    ] {
+        let changing = async {
+            sleep(Duration::from_millis(500)).await;
+            says(enabled, vitals);
+        };
+        let started = Instant::now();
+        let (answer, ()) = tokio::join!(device.after(&known), changing);
+        assert_eq!(answer["game"], expected);
+        assert_eq!(started.elapsed().as_millis(), 500);
+        known = answer;
+    }
 }
 
 #[tokio::test]
@@ -211,6 +245,17 @@ async fn the_board_shows_the_party_and_what_its_members_say() {
     assert_eq!(next["party"]["members"][1]["card"]["state"], "made-up");
     assert_eq!(next["card"], own);
     assert_eq!(next["party"]["members"][0]["card"], own);
+
+    // Each change is told, and not only found when somebody looks for it.
+    let started = Instant::now();
+    let mut board = next;
+    for at in 6..16 {
+        let own = json!({"ship": null, "state": "ready", "at": at});
+        fake.say(&state_with(party(own.clone(), json!(null))));
+        board = phone.after(&board).await;
+        assert_eq!(board["card"], own);
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
 }
 
 #[tokio::test]
@@ -391,9 +436,11 @@ async fn a_server_without_cards_is_not_asked() {
 async fn a_party_that_is_not_shown_any_more_leaves_the_board() {
     let fake = Fake::live(&state_with(party(json!(null), json!(null)))).await;
     let (app, [phone, _]) = App::with_board("board-lost", &fake).await;
-    fake.fault(Some(Fault::Status(502, "gone")));
+    // It isn't tried again while this test goes on, which would tell the board.
+    fake.fault(Some(Fault::Busy(300)));
     fake.hang_up();
-    eventually("lost", async || app.live().await["connected"] == false).await;
+    eventually("lost", async || fake.seen("GET /v1/live") == 2).await;
+    sleep(A_WHILE).await;
     let known = phone.board().await;
     assert!(known["party"].is_object(), "it may be back in a moment");
     let waiting = async {
@@ -402,15 +449,55 @@ async fn a_party_that_is_not_shown_any_more_leaves_the_board() {
         let mut last = app.community.0.live.last();
         last.as_mut().unwrap().lost = Instant::now().checked_sub(super::super::live::KEPT);
     };
+    let started = Instant::now();
     let (board, ()) = tokio::join!(phone.after(&known), waiting);
     assert_eq!(board["party"], Value::Null);
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // And at once when the player signs out.
     fake.fault(None);
-    let back = async || phone.board().await["party"].is_object();
-    eventually("back", back).await;
+    let (app, [phone, _]) = App::with_board("board-out", &fake).await;
     let known = phone.board().await;
     let out = json!({"everywhere": false});
     app.act("POST", "/api/community/sign-out", out).await;
     assert_eq!(phone.after(&known).await["party"], Value::Null);
+}
+
+#[cfg(not(feature = "shared-telemetry"))]
+#[tokio::test]
+async fn vitals_are_neither_sent_nor_shown_whatever_was_chosen_before() {
+    use crate::community::share::VITALS_PAUSED;
+    let mut party = party(json!(null), json!(null));
+    party["vitals"] = true.into();
+    let others = json!({"type": "vitals", "members": {"a1": healthy(9), "a2": healthy(9)}});
+    let fake = Fake::live(&format!("{}{others}\n", state_with(party))).await;
+    let mut app = App::new("board-paused");
+    app.sign_in(&fake).await;
+    settings::set_shares_vitals_as(&app.file, app.community.account()).unwrap();
+    app.restart();
+    assert_eq!(settings::shares_vitals_as(&app.file), None);
+    app.community.start();
+    let (game, says) = TelemetryService::showing();
+    app.community.share(&game);
+    says(true, healthy(80));
+    for device in &devices(&app, game) {
+        eventually("party", async || device.board().await["party"].is_object()).await;
+        let (status, answer) = device.send("PUT", SHARING, r#"{"on": true}"#).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(answer, json!({"error": VITALS_PAUSED, "code": "paused"}));
+        let (status, _) = device.send("PUT", SHARING, r#"{"on": false}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        sleep(A_WHILE).await;
+        let board = device.board().await;
+        assert_eq!(board["shared_telemetry"], false);
+        assert_eq!(board.get("sharing"), None);
+        assert_eq!(board["me"]["player"]["health"], 80);
+        for member in board["party"]["members"].as_array().unwrap() {
+            assert_eq!(member["vitals"], Value::Null);
+        }
+    }
+    assert_eq!(settings::shares_vitals_as(&app.file), None);
+    assert_eq!(fake.seen("PUT /v1/live/vitals"), 0);
 }
 
 #[tokio::test]

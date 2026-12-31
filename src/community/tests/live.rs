@@ -18,6 +18,8 @@ pub struct Script {
     here: Option<(u16, Value)>,
     /// What it answers to a ship and a place, instead of accepting them.
     pub status: Option<Fault>,
+    /// The same for how the player is doing.
+    pub vitals: Option<Fault>,
     /// The same for a card.
     pub card: Option<(u16, &'static str)>,
 }
@@ -99,7 +101,11 @@ impl Script {
                 let (status, answer) = self.here.clone().unwrap_or((200, json!({"open": true})));
                 json_answer(status, answer)
             }
-            "PUT /v1/live/status" => match &self.status {
+            "PUT /v1/live/status" | "PUT /v1/live/vitals" => match if line.ends_with("vitals") {
+                &self.vitals
+            } else {
+                &self.status
+            } {
                 None => StatusCode::NO_CONTENT.into_response(),
                 Some(Fault::Busy(seconds)) => {
                     let wait = [(header::RETRY_AFTER, seconds.to_string())];

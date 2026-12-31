@@ -36,7 +36,7 @@ use crate::{
 const WAIT: Duration = Duration::from_secs(20);
 /// Nobody tells that a party isn't shown any more because the connection to the
 /// server has been gone for too long, so look now and then.
-const LOOK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
+const LOOK_EVERY: Duration = Duration::from_secs(2);
 const MAX_BODY_BYTES: usize = 4096;
 
 #[derive(Serialize)]
@@ -57,6 +57,9 @@ struct Content<'a> {
     /// What the player shows their party.
     card: Option<Card>,
     shared_telemetry: bool,
+    /// Whether the party may see `me`. Only while that is possible at all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sharing: Option<bool>,
 }
 
 struct Shown {
@@ -97,6 +100,7 @@ impl Board {
         Router::new()
             .route("/api/board", get(read_board))
             .route("/api/board/card", put(change_card))
+            .route("/api/board/sharing", put(change_sharing))
             .route("/api/hulls", get(read_hulls))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .layer(middleware::from_fn(refuse_other_sites))
@@ -118,7 +122,12 @@ impl Board {
             (None, true) => Game::Waiting,
             (None, false) => Game::Off,
         };
-        let party = self.0.community.board_party();
+        let mut party = self.0.community.board_party();
+        if let Some(party) = &mut party
+            && let Some(me) = &me
+        {
+            party.know_better(me);
+        }
         let card = party.as_ref().and_then(BoardParty::own_card);
         let content = json!(Content {
             game,
@@ -126,6 +135,7 @@ impl Board {
             party,
             card,
             shared_telemetry: SHARED_TELEMETRY,
+            sharing: SHARED_TELEMETRY.then(|| self.0.community.shares_vitals()),
         });
         if last.content != content {
             last.revision += 1;
@@ -187,6 +197,19 @@ async fn change_card(
     card: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     board.0.community.change_card(&card).await?;
+    Ok(Json(board.look().1))
+}
+
+#[derive(Deserialize)]
+struct SharingRequest {
+    on: bool,
+}
+
+async fn change_sharing(
+    Extension(board): Extension<Board>,
+    Json(request): Json<SharingRequest>,
+) -> Result<Json<Value>, ApiError> {
+    board.0.community.share_vitals(request.on).await?;
     Ok(Json(board.look().1))
 }
 

@@ -1450,7 +1450,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             () = quit => false,
             () = updater.restart_requested() => true,
         };
-        // The party shouldn't see for longer where the player was.
+        // The party shouldn't see for longer where and how the player was.
         community.close().await;
         // Answer the devices that wait for a change to the plan or the board.
         shared_plan.close();

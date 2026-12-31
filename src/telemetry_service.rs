@@ -257,8 +257,13 @@ impl TelemetryService {
         };
         let publish = Arc::new((publish, show));
         let say = move |enabled, vitals: Option<Vitals>| {
-            publish.1.send_replace(vitals.map(Arc::new));
-            publish.0.send_modify(|status| status.enabled = enabled);
+            publish.1.send_if_modified(|shown| {
+                let was_nothing = std::mem::replace(shown, vitals.map(Arc::new)).is_none();
+                shown.is_some() || !was_nothing
+            });
+            publish.0.send_if_modified(|status| {
+                std::mem::replace(&mut status.enabled, enabled) != enabled
+            });
         };
         (service, say)
     }

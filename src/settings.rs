@@ -24,6 +24,9 @@ struct Settings {
     /// and where they are, in a form that doesn't tell which one it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     shares_as: Option<String>,
+    /// The same for how they and their ship are doing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shares_vitals_as: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     community: Option<Community>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -101,6 +104,7 @@ impl Default for Settings {
             game_log: None,
             auto_update: true,
             shares_as: None,
+            shares_vitals_as: None,
             community: None,
             haul_progress: Vec::new(),
             other: serde_json::Map::new(),
@@ -184,14 +188,30 @@ pub fn shares_as(file: &Path) -> Option<String> {
 }
 
 pub fn set_shares_as(file: &Path, account: Option<String>) -> Result<(), String> {
+    set_sharing(file, |settings| &mut settings.shares_as, account)
+}
+
+pub fn shares_vitals_as(file: &Path) -> Option<String> {
+    load_from(file).ok()?.shares_vitals_as
+}
+
+pub fn set_shares_vitals_as(file: &Path, account: Option<String>) -> Result<(), String> {
+    set_sharing(file, |settings| &mut settings.shares_vitals_as, account)
+}
+
+fn set_sharing(
+    file: &Path,
+    choice: fn(&mut Settings) -> &mut Option<String>,
+    account: Option<String>,
+) -> Result<(), String> {
     let _lock = SETTINGS_LOCK
         .lock()
         .map_err(|_| "Could not access the community setting.")?;
     let mut settings = load_from(file)?;
-    if settings.shares_as == account {
+    if *choice(&mut settings) == account {
         return Ok(());
     }
-    settings.shares_as = account;
+    *choice(&mut settings) = account;
     save_to(file, &settings)
 }
 
@@ -453,6 +473,11 @@ mod tests {
         set_shares_as(&file, None).unwrap();
         assert_eq!(shares_as(&file), nobody);
         assert!(!fs::read_to_string(&file).unwrap().contains("shares_as"));
+        // How they are doing is another choice.
+        assert_eq!(shares_vitals_as(&file), nobody);
+        set_shares_vitals_as(&file, mira.clone()).unwrap();
+        assert_eq!((shares_as(&file), shares_vitals_as(&file)), (nobody, mira));
+        set_shares_vitals_as(&file, None).unwrap();
         assert!(auto_update(&file));
     }
 

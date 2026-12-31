@@ -30,6 +30,19 @@ test("describes every hull in the agreed form", () => {
   }
 });
 
+test("knows ships with and without a cargo grid, and their editions", () => {
+  const byClass = new Map(hulls.flatMap((hull) => hull.classes.map((name) => [name, hull])));
+  assert.deepEqual([byClass.get("AEGS_Gladius").shield, byClass.get("AEGS_Javelin").shield], ["bubble", "quadrant"]);
+  assert.equal(byClass.get("GRIN_PTV").shield, null);
+  assert.deepEqual(["XIAN_Nox", "TMBL_Nova", "RSI_Mantis"].map((name) => byClass.get(name).kind), ["hover", "ground", "ship"]);
+  assert.equal(byClass.get("DRAK_Dragonfly_Pink"), byClass.get("DRAK_Dragonfly"));
+  assert.equal(byClass.get("RSI_Galaxy_TEMP_Cargo").id, "galaxy-cargo");
+  // Variants with a name of their own keep it, also when they share a model.
+  const [warden, hoplite] = ["AEGS_Vanguard", "AEGS_Vanguard_Hoplite"].map((name) => byClass.get(name));
+  assert.notEqual(warden, hoplite);
+  assert.equal(warden.model, hoplite.model);
+});
+
 test("has every cargo ship under its own id, name and model", () => {
   const byId = new Map(hulls.map((hull) => [hull.id, hull]));
   const byClass = new Map(hulls.flatMap((hull) => hull.classes.map((name) => [name, hull])));
@@ -49,5 +62,14 @@ test("has a sound model for every hull and no model without one", () => {
     const { hull } = parseShipModel(new Uint8Array(bytes).buffer);
     assert.ok(bytes.length < 70_000, file);
     assert.ok(hull.faces.length > 500 && hull.faces.length <= 5000, file);
+    // Models are read in cargo cells of 1.25 m.
+    const metres = (axis) => {
+      const values = hull.vertices.map((vertex) => vertex[axis] * 1.25);
+      return Math.max(...values) - Math.min(...values);
+    };
+    for (const { id, size } of hulls.filter(({ model }) => model === "/models/" + file)) {
+      const off = Math.max(Math.abs(size.length - metres("z")), Math.abs(size.width - metres("x")), Math.abs(size.height - metres("y")));
+      assert.ok(off < 0.06, `${id} is measured on its model`);
+    }
   }
 });

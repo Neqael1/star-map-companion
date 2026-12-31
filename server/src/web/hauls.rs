@@ -1,8 +1,6 @@
 //! Hauls: what members post for others to fly. Only an app may post one, because
 //! it takes a mission from a plan. A browser may do everything else.
 
-use axum::body::Bytes;
-
 use super::*;
 use crate::store::{Board, Haul, NewHaul, Outcome, Progress};
 
@@ -135,18 +133,6 @@ async fn claim(
 struct Freeing {
     claim: Option<String>,
     version: Option<u64>,
-}
-
-/// What came with a request that may also come with nothing.
-async fn body_if_any<T: DeserializeOwned + Default>(request: Request) -> Result<T, Problem> {
-    let bytes = timeout(BODY_TIME, Bytes::from_request(request, &()))
-        .await
-        .map_err(|_| Problem::TooSlow)?
-        .map_err(|_| NOT_UNDERSTOOD)?;
-    if bytes.is_empty() {
-        return Ok(T::default());
-    }
-    serde_json::from_slice(&bytes).map_err(|_| NOT_UNDERSTOOD)
 }
 
 async fn free(

@@ -359,8 +359,9 @@ From version 0.9.0 on, whoever posted an open haul and everybody who has a part 
 start a [party](#who-is-online-and-parties) for it in the app, which needs version 0.13.0 or
 newer, or enter the one there is. They need no code for that. A browser can't do it.
 
-- A haul has one party at most. Whoever leads a party already brings it along, so a party can
-  be for several hauls, up to 10. Everybody else leaves the party they were in, as with a code.
+- A haul has one party at most. If it has none yet, whoever leads a party brings that along, so
+  a party can be for several hauls, up to 10. Otherwise they leave the one they were in, as with
+  a code.
 - Whoever posted the haul and those who have a part of it are told that there is a party and
   **how many are in it, but not who**. That number also counts members who are offline or
   **appear offline**. So when such a member starts or enters it, the others can tell that

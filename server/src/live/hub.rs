@@ -18,7 +18,7 @@ use tokio::{
     time::Instant,
 };
 
-pub use self::status::Status;
+pub use self::{hauls::Expected, status::Status};
 use self::{
     hauls::{ForHaul, HaulParty},
     squads::Squad,

@@ -35,13 +35,13 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 
-use self::hub::{Hub, Opened, ShownParty, State as Told, Status, Who};
+use self::hub::{Expected, Hub, Opened, ShownParty, State as Told, Status, Who};
 use crate::{
     caller::Caller,
     problem::Problem,
     serve::Stay,
     store::{Account, Database},
-    web::{App, Id, body},
+    web::{App, Id, body, body_if_any},
 };
 
 /// Streams at once, of everyone together. With the other connections this stays
@@ -557,16 +557,28 @@ async fn join_party(
     .await
 }
 
+#[derive(Default, Deserialize)]
+struct Entering {
+    #[serde(default, deserialize_with = "some")]
+    expect: Option<Expected>,
+}
+
 /// No code is needed for this: whom the haul concerns is asked in the database.
 async fn enter_party_for_haul(
     State(app): State<Arc<App>>,
     caller: Caller,
     Id(id): Id,
+    request: Request,
 ) -> Result<Json<ShownParty>, Problem> {
+    app.may_ask(caller, |_| Ok(())).await?;
+    if matches!(caller, Caller::Web(_)) {
+        return Err(NOT_FOR_BROWSERS);
+    }
+    let Entering { expect } = body_if_any(request).await?;
     with_app(&app, caller, move |database, live, who, name| {
         let concerns = database.concerned_by_haul(&id, &who.account)?;
         live.change(|hub, now| {
-            hub.enter_for_haul(who, name, &id, concerns, now)?;
+            hub.enter_for_haul(who, name, &id, concerns, expect, now)?;
             party_after(hub, who, now)
         })
     })

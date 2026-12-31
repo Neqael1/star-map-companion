@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::{Hub, Id, Party, Who};
@@ -29,6 +29,16 @@ pub struct HaulParty {
     pub(super) members: usize,
 }
 
+/// What a player agreed to. Their app may have been a moment behind.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Expected {
+    /// The haul has no party yet.
+    Start,
+    /// It has one.
+    Join,
+}
+
 impl Party {
     fn is_for(&self, haul: &str) -> bool {
         self.hauls.iter().any(|it| *it.id == *haul)
@@ -39,13 +49,16 @@ impl Hub {
     /// Enter the party of this haul, and leave the one before. If it has none,
     /// it gets the one that `who` leads, or else a new one.
     ///
-    /// `concerns` is read in the same step, and `who` is one of them.
+    /// `concerns` is read in the same step, and `who` is one of them. If it isn't
+    /// as `expected`, nothing changes: somebody who meant to bring their party
+    /// along must not be taken out of it.
     pub fn enter_for_haul(
         &mut self,
         who: &Who,
         name: String,
         haul: &str,
         concerns: HashSet<String>,
+        expected: Option<Expected>,
         now: Instant,
     ) -> Result<(), Problem> {
         let account = &who.account;
@@ -61,6 +74,14 @@ impl Hub {
                 "The leader of this haul's party has removed you from it. You need its new code \
                  to get back in.",
             ));
+        }
+        let is = if found.is_some() {
+            Expected::Join
+        } else {
+            Expected::Start
+        };
+        if expected.is_some_and(|expected| expected != is) {
+            return Err(Problem::PartyChanged);
         }
         if let Some(wait) = self.haul_parties.wait(account, now) {
             return Err(Problem::RateLimited(wait));

@@ -968,8 +968,9 @@ fn the_largest_party_fits_into_a_line_that_the_app_reads() {
             number..number + 1
         } {
             let concerns = [id(0), id(number)].into();
-            let entered = clock
-                .change(|hub, now| hub.enter_for_haul(&by, widest(64), &id(haul), concerns, now));
+            let entered = clock.change(|hub, now| {
+                hub.enter_for_haul(&by, widest(64), &id(haul), concerns, None, now)
+            });
             entered.unwrap();
         }
     }
@@ -1240,8 +1241,19 @@ fn squads_have_different_names_and_there_are_only_so_many() {
 impl Clock {
     /// Press the button for the party of a haul that concerns these, by number.
     fn press(&mut self, who: &Who, haul: &str, concerns: &str) -> Result<(), Problem> {
-        let concerns = accounts(concerns);
-        self.change(|hub, now| hub.enter_for_haul(who, name(who), haul, concerns, now))
+        self.press_for(None, who, haul, concerns)
+    }
+
+    /// The same for somebody who agreed to that.
+    fn press_for(
+        &mut self,
+        expected: impl Into<Option<Expected>>,
+        who: &Who,
+        haul: &str,
+        concerns: &str,
+    ) -> Result<(), Problem> {
+        let (expected, concerns) = (expected.into(), accounts(concerns));
+        self.change(|hub, now| hub.enter_for_haul(who, name(who), haul, concerns, expected, now))
     }
 
     /// Hauls have changed: whom those with a party that are open concern now.
@@ -1333,6 +1345,56 @@ fn a_leader_brings_the_party_along_and_everybody_else_starts_another() {
     clock.press(&ada, "h5", "1").unwrap();
     assert_eq!((&*clock.crew(&cy), &*clock.is_for(&ada)), ("3*", "h5"));
     assert_eq!(clock.is_for(&cy), "h2 h1 h4");
+}
+
+#[test]
+fn nobody_leaves_a_party_for_another_than_they_agreed_to() {
+    use Expected::{Join, Start};
+    let mut clock = Clock::new();
+    let [ada, bo, cy] = [app(1), app(2), app(3)];
+    let _streams = [&ada, &bo, &cy].map(|who| clock.open(who));
+    let changed = Err(Problem::PartyChanged);
+    // Ada wants to bring hers along, but Bo has just started one.
+    let code = clock.make(&ada);
+    clock.join(&cy, &code).unwrap();
+    // The one he meant to join before that had just ended.
+    assert_eq!(clock.press_for(Join, &bo, "h1", "12"), changed);
+    assert!(clock.hub.view("a2").unwrap().party.is_none());
+    clock.press_for(Start, &bo, "h1", "12").unwrap();
+    let before = [&ada, &bo, &cy].map(|who| clock.hub.view(&who.account));
+    // However often: it uses up nothing.
+    for _ in 0..20 {
+        assert_eq!(clock.press_for(Start, &ada, "h1", "12"), changed);
+        assert_eq!(clock.press_for(Join, &ada, "h2", "12"), changed);
+    }
+    let after = [&ada, &bo, &cy].map(|who| clock.hub.view(&who.account));
+    assert_eq!(after, before);
+    // Whoever is in it has what they wanted, either way.
+    for expected in [Start, Join] {
+        clock.press_for(expected, &bo, "h1", "12").unwrap();
+    }
+    clock.press_for(Start, &ada, "h2", "12").unwrap();
+    assert_eq!((&*clock.crew(&ada), &*clock.is_for(&ada)), ("1* 3", "h2"));
+    clock.press_for(Join, &ada, "h1", "12").unwrap();
+    assert_eq!((&*clock.crew(&bo), &*clock.crew(&cy)), ("2* 1", "3*"));
+
+    // Whoever was removed is told that first, and of a limit only after this.
+    clock
+        .change(|hub, now| hub.remove("a2", "a1", now))
+        .unwrap();
+    assert_eq!(
+        refusal(clock.press_for(Start, &ada, "h1", "12")),
+        "not_allowed"
+    );
+    for _ in 0..9 {
+        clock.press_for(Join, &cy, "h1", "123").unwrap();
+        clock.change(|hub, now| hub.leave("a3", now));
+    }
+    clock.press_for(Join, &cy, "h1", "123").unwrap();
+    clock.change(|hub, now| hub.leave("a3", now));
+    assert_eq!(clock.press_for(Start, &cy, "h1", "123"), changed);
+    let refused = clock.press_for(Join, &cy, "h1", "123");
+    assert_eq!(refused, Err(Problem::RateLimited(10)));
 }
 
 #[test]
@@ -1499,7 +1561,7 @@ fn the_parties_of_hauls_come_in_an_order_that_tells_nothing() {
         let by = app(10 + number as u8);
         let concerns = ["a1".to_owned(), by.account.to_string()].into();
         clock
-            .change(|hub, now| hub.enter_for_haul(&by, name(&by), haul, concerns, now))
+            .change(|hub, now| hub.enter_for_haul(&by, name(&by), haul, concerns, None, now))
             .unwrap();
     }
     assert_eq!(

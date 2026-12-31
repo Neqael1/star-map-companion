@@ -165,6 +165,77 @@ async fn a_browser_is_told_of_a_party_but_gets_into_none() {
 }
 
 #[tokio::test]
+async fn whoever_is_a_moment_behind_is_asked_again_and_keeps_their_party() {
+    let community = Community::new().await;
+    let people = community.people(3).await;
+    let [ada, bo, cy] = &people[..] else { panic!() };
+    let haul = community.haul_of(ada, "k", 1).await;
+    community.claim(bo, &haul, 0).await;
+    let _connected = community.all_connected(&[ada, bo, cy]).await;
+    let code = community.new_party(ada).await;
+    let path = of(&haul, "/party");
+    let expecting = async |by: &Person, expect: Value| {
+        let body = json!({ "expect": expect });
+        community.ask(by, "POST", &path, body).await
+    };
+    let early = expecting(ada, json!("join")).await;
+    early.is_error(409, "party_changed");
+    let theirs = expecting(bo, json!("start")).await;
+    assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.text);
+
+    let mut stream = community.watch(ada).await;
+    let before = settled(&mut stream).await;
+    let late = expecting(ada, json!("start")).await;
+    late.is_error(409, "party_changed");
+    assert_eq!(late.text, early.text);
+    stream.is_quiet(SECOND * 5).await;
+    assert_eq!(before["party"]["code"], *code);
+    assert_eq!(before["party"]["leader"], *ada.id);
+    // Anything else isn't understood, and does nothing either.
+    let wrong = [
+        json!("leave"),
+        json!(""),
+        json!("Join"),
+        json!(1),
+        json!([]),
+    ];
+    for wrong in wrong.into_iter().chain([Value::Null]) {
+        expecting(ada, wrong).await.is_error(400, "bad_request");
+    }
+    let large = json!({ "expect": "join", "filler": "x".repeat(100_000) });
+    let answer = community.ask(ada, "POST", &path, large).await;
+    answer.is_error(400, "bad_request");
+    stream.is_quiet(SECOND * 5).await;
+
+    // Who asks and who may comes first.
+    let bad = || Some(json!({ "expect": 1 }));
+    let answer = community.api("POST", &path, STATE, bad()).await;
+    answer.is_error(401, "signed_out");
+    let cookie = in_a_browser(&community, 0).await;
+    let page = from_our_page(&cookie);
+    let answer = community.send("POST", &path, &page, bad()).await;
+    answer.is_error(403, "not_allowed");
+    expecting(cy, json!("start"))
+        .await
+        .is_error(403, "not_allowed");
+
+    // Already in it, both are right, and so is leaving it out.
+    for expect in ["join", "start"] {
+        let answer = expecting(ada, json!(expect)).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+        assert_eq!(answer.json()["leader"], *bo.id);
+    }
+    community.party(ada, "DELETE", "", Value::Null).await;
+    let more = json!({ "at": 1 });
+    let party = community.done(ada, "POST", &path, more).await;
+    assert_eq!(members(&party), [&*bo.id, &*ada.id]);
+    community.close_haul(ada, &haul).await;
+    expecting(bo, json!("start"))
+        .await
+        .is_error(409, "haul_closed");
+}
+
+#[tokio::test]
 async fn a_part_shows_the_party_at_once_and_to_nobody_else() {
     let community = Community::new().await;
     let people = community.people(4).await;
@@ -438,6 +509,36 @@ async fn all_who_press_at_once_meet_in_one_party() {
             community.party(person, "DELETE", "", Value::Null).await;
         }
         community.close_haul(poster, &haul).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_one_of_two_who_start_at_once_does_and_the_other_keeps_theirs() {
+    let (community, people) = crowd(2).await;
+    for round in 0..8 {
+        let haul = community.haul_of(&people[0], &format!("k{round}"), 1).await;
+        community.claim(&people[1], &haul, 0).await;
+        let mut codes = Vec::new();
+        for person in &people {
+            codes.push(community.new_party(person).await);
+        }
+        let start = json!({ "expect": "start" });
+        let path = of(&haul, "/party");
+        let requests = people.iter();
+        let requests = requests.map(|by| (by.token.clone(), "POST", path.clone(), start.clone()));
+        let answers = at_once(&community, requests.collect()).await;
+        let first = usize::from(answers[0].status != StatusCode::OK);
+        assert_eq!(answers[first].status, StatusCode::OK);
+        assert_eq!(answers[first].json()["code"], *codes[first]);
+        answers[1 - first].is_error(409, "party_changed");
+        // Still theirs, and for no haul.
+        let by = &people[1 - first];
+        let path = format!("/members/{}/squad", by.id);
+        let body = json!({ "squad": null });
+        let party = community.party(by, "PUT", &path, body).await.json();
+        assert_eq!(party["code"], *codes[1 - first]);
+        assert_eq!(party["hauls"], json!([]));
+        community.close_haul(&people[0], &haul).await;
     }
 }
 

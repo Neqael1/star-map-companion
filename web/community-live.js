@@ -10,6 +10,9 @@ const SETTLE = 3000; // For this long, the app may still tell of the party as it
 /** When to ask the app for news again, or null while nobody can see it. */
 export const pollDelay = ({ hidden, open, party = false }) => hidden ? null : open ? OPEN_EVERY : party ? PARTY_EVERY : CLOSED_EVERY;
 
+/** Whether this version of the app keeps everything from the game to itself, whatever was chosen before. */
+const sharingPaused = (news) => news?.share?.state === "paused";
+
 /** Whether the player has to be able to see this, even without a connection: it is on, or was until just now. */
 const sharingMatters = (news) => Boolean(news?.share?.on || news?.share?.lingering);
 
@@ -94,6 +97,9 @@ export function statusText(status, locate) {
 
 /** Whether the player's ship and location are being shared right now. `own` is what the server shows of the player. */
 export function shareText({ on, state, lingering = false, elsewhere = false }, own, connected, locate) {
+  if (state === "paused") {
+    return "Sharing your ship and location is switched off for now, until RSI confirms that players may share game telemetry with each other.";
+  }
   const seen = connected ? statusText(own, locate) : "";
   if (elsewhere && (!on || state === "no_game")) {
     return "This computer shares nothing right now, but another sign-in of yours does, such as on another computer. Your party sees: " + (seen || "neither ship nor location") + ".";
@@ -304,7 +310,7 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
       return item;
     }
     const controls = element("div", undefined, "community-controls");
-    if (!you && party.squads) {
+    if (!you && party.squads && !sharingPaused(news)) {
       const show = button("Show on map", "button quiet", "map:" + member.id, () => {
         const status = news?.party?.members.find(({ id }) => id === member.id)?.status;
         const place = status && locate(status.place);
@@ -382,6 +388,7 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     // Whoever has it on can always switch it off.
     $("community-share").hidden = !party?.squads && !sharingMatters(news);
     $("community-share-on").checked = sharing.position(share.on);
+    $("community-share-on").parentElement.hidden = $("community-share-note").hidden = sharingPaused(news);
     const own = party?.members.find(({ id }) => id === me)?.status;
     say("community-share-state", shareText(share, own, connected, locate));
     if (stopFailed && asOf > stopFailed.count && !share.lingering) {
@@ -459,7 +466,7 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
       ...flown.map(([id, title]) => button(title, "community-haul-open", "haul:" + id, () => openHaul(id), "Show the haul " + title)),
     ] : []);
     const still = party && { ...party, members: party.members.map(({ status, ...member }) => member) };
-    put("community-party-members", [still, asking, account?.id], () => party ? memberGroups(party) : []);
+    put("community-party-members", [still, asking, account?.id, sharingPaused(news)], () => party ? memberGroups(party) : []);
     drawWhereabouts(party);
   }
 
@@ -475,6 +482,8 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
       if (isSince(news.party, answered.party)) answered = null;
       else news = { ...news, party: answered.party };
     }
+    // An older app of somebody else may still tell where they are, which isn't shown either.
+    if (sharingPaused(news) && news.party) news = { ...news, party: { ...news.party, members: news.party.members.map(({ status, ...member }) => member) } };
     asOf = Math.max(asOf, asked);
     for (const it of [sharing, hiding]) it.heard();
     if (news?.connected) {

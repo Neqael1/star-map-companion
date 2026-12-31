@@ -153,7 +153,8 @@ test("the page says that others see who is online, and has the section first", (
   assert.match(page, /other members see when this app is running, unless you choose to appear offline/);
   assert.ok(page.indexOf('data-section="online"') < page.indexOf('data-section="account"'));
   assert.match(page, /id="community-live" class="community-block" hidden>/);
-  assert.match(page, /nothing from the game unless you share your ship and location with a party, post or claim a haul, or send a problem report/);
+  assert.match(page, /nothing from the game unless you post or claim a haul, or send a problem report/);
+  assert.doesNotMatch(page.match(/id="community-sign-in"[\s\S]*?<\/div>\s*<div/)[0], /location/, "nobody can share theirs for now");
   assert.match(page, /id="community-share" class="community-block" hidden>/);
   assert.doesNotMatch(page.match(/<input[^>]*id="community-share-on"[^>]*>/)[0], /checked/);
 });
@@ -161,13 +162,13 @@ test("the page says that others see who is online, and has the section first", (
 const turnAround = () => new Promise((done) => setImmediate(done));
 
 /** The section as the page has it, with an app that answers when the test wants. */
-function running(first) {
+function running(first, { locate = () => null } = {}) {
   const root = pageWith("community-live");
   const opener = element("button");
   opener.append(Object.assign(element("span"), { className: "badge" }));
   const asked = [];
   const page = {
-    root, asked, now: first, titles: {}, opened: [], heard: 0, looks: 0, said: [], look() {},
+    root, asked, now: first, titles: {}, opened: [], heard: 0, looks: 0, said: [], places: [], look() {},
     $: (id) => root.querySelector("#" + id),
     /** What is on its way, apart from the page's own checks. */
     waiting: () => asked.filter(({ settled }) => !settled),
@@ -200,7 +201,7 @@ function running(first) {
     return promise;
   };
   page.live = createCommunityLive({
-    root, opener, call, changed() {}, settled() {}, locate: () => null, showPlace() {}, onMap() {}, connectGame() {},
+    root, opener, call, changed() {}, settled() {}, locate, showPlace() {}, onMap: (members) => page.places = members, connectGame() {},
     haulTitle: (id) => page.titles[id] ?? null, openHaul: (id) => page.opened.push(id), heard: () => page.heard++,
     async lookForHauls() {
       page.looks++;
@@ -313,6 +314,42 @@ test("whoever has sharing on always finds the switch", async (context) => {
   assert.equal(await shows(inParty({ on: true }, nothing)), true, "before the window knows who is signed in");
   assert.equal(page.$("community-appear-offline").getClientRects().length, 0, "not known");
   assert.equal(page.$("community-party-none").hidden, true, "no party without a connection");
+});
+
+test("while sharing is switched off for everybody, one sentence says so and nothing can be pressed for it", async (context) => {
+  ended(context);
+  const place = { ship: null, place: ["Stanton", "Teasa Spaceport"] };
+  const page = running(news(["a1"], { me: "a1", share: { on: false, state: "paused" } }), { locate: () => ({ id: "lorville", name: "Lorville" }) });
+  const visible = (id) => page.$(id).getClientRects().length > 0;
+  await turnAround();
+  assert.equal(visible("community-share"), false, "it only matters in a party");
+
+  const paused = inParty({ state: "paused" });
+  for (const member of paused.party.members) member.status = place;
+  await page.see(paused);
+  assert.equal(page.$("community-share-state").textContent, "Sharing your ship and location is switched off for now, until RSI confirms that players may share game telemetry with each other.");
+  assert.equal(visible("community-share-state"), true);
+  for (const id of ["community-share-on", "community-share-connect", "community-share-note"]) assert.equal(visible(id), false, id);
+  // Somebody else's older app may still tell.
+  assert.deepEqual(page.places, []);
+  assert.equal(page.root.querySelector('[data-status="a2"]').textContent, "");
+  assert.equal(page.root.querySelector('[data-key="map:a2"]'), null);
+
+  await page.click("move:a2");
+  const [request] = page.waiting();
+  assert.equal(request, undefined);
+  page.root.querySelectorAll("button").find((node) => node.dataset.key === "to:s2:a2").click();
+  await turnAround();
+  await page.waiting()[0].answer(structuredClone(paused));
+  await page.see({ ...paused, party: null }); // From before the answer, which counts for a moment.
+  assert.deepEqual(page.places, [], "nor in the answer to what the player did");
+  assert.equal(page.root.querySelector('[data-status="a2"]').textContent, "");
+
+  await page.see({ ...paused, share: { on: false, state: "off" } });
+  assert.equal(visible("community-share-on"), true, "it can come back");
+  assert.equal(visible("community-share-note"), true);
+  assert.deepEqual(page.places.map(({ name }) => name), ["Bo", "Ada"]);
+  assert.notEqual(page.root.querySelector('[data-key="map:a2"]'), null);
 });
 
 test("the keyboard keeps its place in an open question when the list changes", async (context) => {

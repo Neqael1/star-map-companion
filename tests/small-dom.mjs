@@ -29,6 +29,10 @@ class Element extends EventTarget {
   }
   append(...nodes) { this.#insert(this.children.length, nodes); }
   prepend(...nodes) { this.#insert(0, nodes); }
+  remove() {
+    this.parentElement?.children.splice(this.parentElement.children.indexOf(this), 1);
+    this.parentElement = null;
+  }
   replaceWith(node) {
     this.before(node);
     this.parentElement.children.splice(this.parentElement.children.indexOf(this), 1);

@@ -36,6 +36,12 @@ test("a chosen module stays when the game only tells the ship, but not another s
   assert.equal(flownShip(ships, vehicle("DRAK_Cutter_Rambler"), "cutter").id, "cutter-rambler");
 });
 
+test("a chosen module gives way when the game tells of one that isn't known here", () => {
+  assert.equal(flownShip(ships, vehicle("RSI_Galaxy_TEMP_Medical", "RSI Galaxy"), "galaxy-cargo").id, "galaxy-base");
+  assert.equal(flownShip(ships, vehicle("RSI_Aurora_Mk2_MissileModule_TEMP", "RSI Aurora Mk II"), "aurora-2-cargo").id, "aurora-2");
+  assert.equal(flownShip(ships, vehicle("RSI_Aurora_Mk2", "RSI Aurora Mk II"), "aurora-2-cargo").id, "aurora-2-cargo");
+});
+
 test("a ship with a module says which ship it is, also after the ships are imported again", () => {
   const modules = ships.filter(({ module_of }) => module_of).map(({ id, module_of }) => [id, module_of]);
   assert.deepEqual(modules, [["aurora-2-cargo", "aurora-2"], ["galaxy-cargo", "galaxy-base"]]);

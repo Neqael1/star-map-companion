@@ -373,6 +373,27 @@ test("a model that can't be had rejects, still shows something, and is tried aga
   stage.destroy();
 });
 
+test("models that no tile shows any more are dropped, but not those that were there a moment ago", async (t) => {
+  const page = fakePage(t), stage = createHologramStage({ renderer: "2d" });
+  const model = (number) => "/models/" + number + ".glb";
+  const shown = stage.add(page.canvas(), { model: model(0) });
+  await shown.ready;
+  for (let number = 1; number <= 9; number++) {
+    const tile = stage.add(page.canvas(), { model: model(number) });
+    await tile.ready;
+    tile.remove();
+  }
+  const isLoadedAgain = async (number) => {
+    const before = page.fetched.length, tile = stage.add(page.canvas(), { model: model(number) });
+    await tile.ready;
+    return page.fetched.length > before;
+  };
+  assert.equal(await isLoadedAgain(0), false, "it is shown");
+  for (const number of [9, 4]) assert.equal(await isLoadedAgain(number), false);
+  for (const number of [1, 3]) assert.equal(await isLoadedAgain(number), true);
+  stage.destroy();
+});
+
 test("a ship without a model has the plain shape, and nothing is asked for", async (t) => {
   const page = fakePage(t), stage = createHologramStage({ renderer: "2d" }), canvas = page.canvas();
   const tile = stage.add(canvas, { model: null, layout: "quadrant" });

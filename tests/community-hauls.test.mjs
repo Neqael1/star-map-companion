@@ -1177,7 +1177,8 @@ function messages() {
     page.now = { text, work, label };
     page.all.push(text);
   };
-  const news = createNewsQueue({ free: () => !page.now && !page.window, show });
+  const hide = () => page.hide();
+  const news = createNewsQueue({ free: () => !page.now && !page.window, show, hide });
   return Object.assign(page, {
     news,
     own(text, work) {
@@ -1237,6 +1238,33 @@ screen("news that leads to the same place doesn't wait for each other", async ()
   page.news.add(trouble("Pip needs help."));
   mock.timers.tick(200);
   assert.equal(page.now.text, "Mission removed", "never in the place of an Undo");
+});
+
+screen("a message that isn't true any more is corrected, or goes", async () => {
+  const page = messages();
+  const calls = new Set(["Mira", "Bo"]);
+  let said = 0;
+  const call = (names) => {
+    const left = () => names.filter((name) => calls.has(name));
+    return { text: () => left().map((name) => name + " needs help.").join(" "), holds: () => left().length > 0, work() {}, label: "Show", group: "trouble", said: () => said++ };
+  };
+  page.news.check();
+  page.news.add(call(["Mira", "Bo"]));
+  mock.timers.tick(200);
+  page.news.check();
+  assert.deepEqual(page.all, ["Mira needs help. Bo needs help."], "still true, so it isn't said again");
+  calls.delete("Mira");
+  page.news.check();
+  assert.deepEqual([page.now.text, page.now.label, said], ["Bo needs help.", "Show", 1]);
+  page.news.add({ text: "One." });
+  mock.timers.tick(200);
+  calls.delete("Bo");
+  page.news.check();
+  assert.equal(page.now.text, "One.", "and what waited for it has its place");
+  // Never an "Undo".
+  page.own("Mission removed", () => {});
+  page.news.check();
+  assert.equal(page.now.text, "Mission removed");
 });
 
 screen("news with something to do about it has a message of its own, and is given up once it isn't true any more", async () => {

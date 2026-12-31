@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { mock } from "node:test";
-import { createBoard } from "../web/board.js";
+import { changePage, createAside, createBoard } from "../web/board.js";
 import { element, pageWith } from "./small-dom.mjs";
 
 const hulls = [
@@ -24,7 +24,7 @@ const settled = () => new Promise((resolve) => setImmediate(resolve));
 async function board(first, { paired = false, storage = memory(), shown = true, stageFails = false, cargoShip = () => null, loads = async () => {} } = {}) {
   const root = pageWith("status-board");
   const page = {
-    root, storage, gap: shown ? 150 : 2000, revision: 1, now: { revision: 1, game: "live", me: null, party: null, card: null, shared_telemetry: false, ...first }, waiting: [], asked: [], puts: [], said: [], trouble: null, opened: 0, alone: false, shared: null, tiles: [], paused: null, down: false, locks: 0,
+    root, storage, gap: shown ? 150 : 2000, revision: 1, now: { revision: 1, game: "live", me: null, party: null, card: null, shared_telemetry: false, ...first }, waiting: [], asked: [], puts: [], said: [], trouble: null, opened: 0, alone: false, shared: null, tiles: [], paused: null, down: false, silent: false, locks: 0, rechecks: 0, aside: "",
     $: (id) => root.querySelector("#" + id),
     text: (id) => root.querySelector("#" + id).textContent,
     visible: (id) => root.querySelector("#" + id).getClientRects().length > 0,
@@ -37,6 +37,7 @@ async function board(first, { paired = false, storage = memory(), shown = true, 
       await page.wait(page.gap); // It doesn't ask again at once.
       page.now = { ...page.now, ...change, revision: ++page.revision };
       for (const { answer } of page.waiting.splice(0)) answer(structuredClone(page.now));
+      if (!shown) await page.wait(page.gap); // Then nothing waits for it.
       await page.loaded();
     },
     /** The holograms come one after the other. */
@@ -74,15 +75,22 @@ async function board(first, { paired = false, storage = memory(), shown = true, 
       if (path === "/api/hulls") return Promise.resolve({ hulls });
       if (method === "PUT") {
         const { promise, resolve, reject } = Promise.withResolvers();
-        page.puts.push({ path, body, async answer() { resolve(null); await settled(); }, async fail(text) { reject(new Error(text)); await settled(); } });
+        page.puts.push({ path, body, async answer(board = null) { resolve(board); await settled(); }, async fail(text, status = 409) { reject(Object.assign(new Error(text), { status })); await settled(); } });
         signal?.addEventListener("abort", () => reject(new Error("aborted")));
         return promise;
       }
       page.asked.push(path);
-      if (page.down) return Promise.reject(new Error("gone"));
+      if (page.down) return Promise.reject(Object.assign(new Error("gone"), { status: page.status }));
+      if (page.silent) return new Promise((_, fail) => signal.addEventListener("abort", () => fail(new Error("aborted"))));
       if (path !== "/api/board?after=" + page.revision) return Promise.resolve(structuredClone(page.now));
       return new Promise((answer, fail) => {
         page.waiting.push({ answer });
+        // Without news, it says so after a while.
+        setTimeout(() => {
+          if (page.silent) return;
+          page.waiting = page.waiting.filter((one) => one.answer !== answer);
+          answer(structuredClone(page.now));
+        }, 5000);
         signal.addEventListener("abort", () => {
           page.waiting = page.waiting.filter((one) => one.answer !== answer);
           fail(new Error("aborted"));
@@ -90,7 +98,8 @@ async function board(first, { paired = false, storage = memory(), shown = true, 
       });
     },
     loadStage: async () => { if (stageFails) throw new Error("no hologram"); return stage; },
-    announce: (news) => page.said.push(news), open: () => page.opened++, trouble: (number) => page.trouble = number,
+    announce: (news) => page.said.push({ ...news, text: typeof news.text === "function" ? news.text() : news.text }), recheck: () => page.rechecks++, aside: (text) => page.aside = text,
+    open: async () => { page.opened++; }, trouble: (number) => page.trouble = number,
     connectGame: () => page.opened = "game", openCommunity: () => page.opened = "community",
     aloneChanged: (on) => page.alone = on, sharedChanged: (on) => page.shared = on,
   });
@@ -287,14 +296,76 @@ screen("a press tells the party at once, with the ship from the last time, and a
   assert.match(page.text("board-card-seen"), /sees no ship or state of you yet\. Press a state, and it sees the Drake Cutter too\.$/);
   assert.equal(page.puts.length, 0, "nothing is told that nobody pressed");
   await page.press("need-help");
-  assert.deepEqual(page.pressed(), ["need-help"], "before the app has answered");
-  assert.deepEqual(page.puts.map(({ path, body }) => [path, body]), [["/api/board/card", { ship: { id: "cutter", name: "Drake Cutter" }, state: "need-help" }]]);
+  assert.deepEqual([page.pressed(), page.state("need-help").dataset.sending, page.text("board-card-seen")], [[], "yes", "Telling your party…"], "nobody has seen it yet");
+  assert.deepEqual(page.puts.map(({ path, body }) => [path, body]), [["/api/board/card", { state: "need-help" }]]);
   await page.puts[0].answer();
-  assert.equal(page.text("board-card-seen"), "Your party sees: Drake Cutter, Need help.");
-  await page.press("need-help");
-  assert.deepEqual(page.puts[1].body, { ship: { id: "cutter", name: "Drake Cutter" }, state: null });
+  assert.deepEqual(page.puts[1].body, { ship: { id: "cutter", name: "Drake Cutter" } });
+  assert.deepEqual([page.pressed(), page.text("board-card-seen")], [["need-help"], "Your party sees: Need help. Telling it about your ship…"]);
   await page.puts[1].answer();
+  assert.equal(page.text("board-card-seen"), "Your party sees: Drake Cutter, Need help.");
+  await page.wait(1000);
+  await page.press("need-help");
+  assert.deepEqual([page.pressed(), page.state("need-help").dataset.sending], [["need-help"], "yes"], "the party still sees it");
+  assert.deepEqual(page.puts[2].body, { state: null });
+  await page.puts[2].answer();
   assert.deepEqual(page.pressed(), []);
+  assert.equal(page.text("board-card-seen"), "Your party sees: Drake Cutter.");
+  assert.equal(page.puts.length, 3);
+});
+
+const pickHammerhead = async (page) => {
+  const field = page.$("board-picker").querySelector("input");
+  field.dispatchEvent(new Event("focus"));
+  field.value = "hammer";
+  field.dispatchEvent(new Event("input"));
+  page.$("board-picker").querySelectorAll(".location-option")[0].click();
+  await settled();
+};
+
+screen("a ship that another device just chose isn't replaced by the one from the last time", async () => {
+  const storage = memory(new Map([["star-map-companion-card-ship", '{"id":"cutter","name":"Drake Cutter"}']]));
+  const page = await board({ party: party() }, { storage });
+  await page.press("ready");
+  await page.puts[0].answer({ card: { ship: { id: "hammerhead", name: "Aegis Hammerhead" }, state: "ready", at: 1 } });
+  assert.equal(page.puts.length, 1);
+  assert.equal(page.text("board-card-seen"), "Your party sees: Aegis Hammerhead, Ready.");
+
+  // Nor by one that the player chose on this device meanwhile, or took off.
+  for (const [work, bodies] of [[pickHammerhead, [{ state: "ready" }, { ship: { id: "hammerhead", name: "Aegis Hammerhead" } }]], [async (page) => page.$("board-no-ship").click(), [{ state: "ready" }, { ship: null }]]]) {
+    const other = await board({ party: party() }, { storage: memory(new Map(storage.kept)) });
+    await other.press("ready");
+    await work(other);
+    await other.puts[0].answer();
+    await other.puts[1].answer();
+    assert.deepEqual(other.puts.map(({ body }) => body), bodies);
+  }
+});
+
+screen("only what the player changed is sent, and none of it is lost on the way", async () => {
+  const page = await board({ party: party() });
+  await pickHammerhead(page);
+  await page.press("ready");
+  assert.equal(page.puts.length, 1);
+  assert.equal(page.text("board-card-seen"), "Telling your party…");
+  await page.puts[0].answer();
+  const ship = { id: "hammerhead", name: "Aegis Hammerhead" };
+  assert.deepEqual(page.puts.map(({ body }) => body), [{ ship }, { state: "ready" }]);
+  await page.puts[1].answer();
+
+  // What didn't get there goes along with what came after it.
+  const other = await board({ party: party() });
+  await pickHammerhead(other);
+  await other.press("ready");
+  await other.puts[0].fail("The community can't be reached.");
+  assert.deepEqual(other.puts[1].body, { ship, state: "ready" });
+  await other.press("damaged");
+  await other.press("ready");
+  await other.puts[1].answer();
+  assert.equal(other.puts.length, 2, "the party sees that already");
+  assert.deepEqual(other.pressed(), ["ready"]);
+  assert.equal(other.text("board-card-seen"), "Your party sees: Aegis Hammerhead, Ready.");
+  await other.press("damaged");
+  assert.deepEqual(other.puts[2].body, { state: "damaged" });
 });
 
 screen("the ship flown in the game is never put on the card", async () => {
@@ -302,7 +373,9 @@ screen("the ship flown in the game is never put on the card", async () => {
   assert.doesNotMatch(page.$("board-card").textContent, /Hammerhead/);
   assert.equal(page.$("board-picker").querySelector("input").value, "");
   await page.press("ready");
-  assert.deepEqual(page.puts[0].body, { ship: null, state: "ready" });
+  assert.deepEqual(page.puts[0].body, { state: "ready" });
+  await page.puts[0].answer();
+  assert.equal(page.puts.length, 1);
 });
 
 screen("what was pressed last counts, however quickly", async () => {
@@ -311,10 +384,101 @@ screen("what was pressed last counts, however quickly", async () => {
   assert.equal(page.puts.length, 1);
   await page.puts[0].answer();
   assert.deepEqual(page.puts.map(({ body }) => body.state), ["ready", "retreating"]);
-  assert.deepEqual(page.pressed(), ["retreating"]);
+  assert.deepEqual([page.pressed(), page.state("retreating").dataset.sending], [["ready"], "yes"]);
   await page.puts[1].fail("You're no longer in a party.");
-  assert.equal(page.text("board-card-status"), "You're no longer in a party.");
+  assert.equal(page.text("board-card-status"), "Your party wasn't told “Retreating”. You're no longer in a party.");
   assert.deepEqual(page.pressed(), ["ready"], "what the party still sees");
+});
+
+screen("whoever presses twice, again and again or for long still calls for help", async () => {
+  const page = await board({ party: party() });
+  await page.press("need-help");
+  await page.wait(5000);
+  await page.press("need-help");
+  await page.wait(1000);
+  await page.puts[0].answer();
+  assert.deepEqual([page.puts.length, page.pressed()], [1, ["need-help"]], "while the party is told");
+  for (let i = 0; i < 4; i++) {
+    await page.wait(600);
+    await page.press("need-help");
+  }
+  // The first of these came late enough to take it back, and those after it don't count.
+  assert.deepEqual(page.puts.slice(1).map(({ body }) => body), [{ state: null }]);
+  const quick = await board({ party: party() });
+  await quick.press("need-help");
+  await quick.puts[0].answer();
+  for (let i = 0; i < 4; i++) {
+    await quick.wait(600);
+    await quick.press("need-help");
+  }
+  assert.equal(quick.puts.length, 1);
+  await quick.press("ready");
+  assert.deepEqual(quick.puts[1].body, { state: "ready" }, "another button counts at once");
+  const held = Object.assign(new Event("keydown", { cancelable: true, bubbles: true }), { key: "Enter", repeat: true });
+  Object.defineProperty(held, "target", { value: quick.state("ready") });
+  quick.root.dispatchEvent(held);
+  assert.equal(held.defaultPrevented, true);
+});
+
+screen("a call that doesn't get there can't be missed, and is sent again", async () => {
+  const page = await board({ party: party() });
+  page.$("board-failed").rect = { top: 100, bottom: 200 };
+  await page.press("need-help");
+  await page.wait(9999);
+  assert.equal(page.visible("board-failed"), false);
+  await page.wait(1);
+  assert.equal(page.text("board-card-status"), "There was no answer. It isn't known whether your party was told that you need help.");
+  assert.deepEqual([page.visible("board-failed"), page.state("need-help").dataset.sending, page.state("need-help").textContent, page.pressed()], [true, "lost", "Need helpNo answer", []]);
+  assert.deepEqual([page.said, page.aside], [[], page.text("board-card-status")], "it is on the screen, unless a window is open");
+  page.$("board-again").click();
+  await settled();
+  assert.deepEqual([page.puts[1].body, page.visible("board-failed")], [{ state: "need-help" }, false]);
+  await page.puts[1].fail("Your community doesn't answer.");
+  assert.equal(page.text("board-card-status"), "Your party wasn't told that you need help. Your community doesn't answer.");
+  assert.equal(page.state("need-help").textContent, "Need helpNot told");
+  // It got there after all.
+  await page.see({ card: { ship: null, state: "need-help", at: 5 } });
+  assert.deepEqual([page.visible("board-failed"), page.pressed()], [false, ["need-help"]]);
+
+  page.$("board-failed").rect = { top: 900, bottom: 1000 };
+  await page.press("downed");
+  await page.puts[2].fail("fetch failed", undefined);
+  assert.equal(page.said.at(-1).text, "Your party wasn't told that you're downed. fetch failed");
+  assert.equal(page.said.at(-1).holds(), true);
+  await page.said.at(-1).work();
+  assert.equal(document.activeElement, page.$("board-again"));
+  await page.press("ready");
+  assert.equal(page.said.at(-1).holds(), false);
+});
+
+screen("without the community the buttons stay and say why, and nobody is said to be in no party", async () => {
+  const page = await board({ community: "connecting" });
+  assert.equal(page.text("board-party-none-text"), "Connecting to the community…");
+  assert.equal(page.visible("board-card"), false, "whether there is a party is known in a moment");
+  await page.see({ community: "connected", party: party(member("a", "ready")) });
+  assert.equal(page.state("ready").getAttribute("aria-disabled"), "false");
+  await page.see({ community: "lost" });
+  assert.equal(page.text("board-old"), "No connection to the communityThis is how your party was last.");
+  assert.equal(page.$("board-party").dataset.old, "yes");
+  assert.equal(page.tiles[0].states.at(-1).tone, "offline");
+  assert.equal(page.state("ready").getAttribute("aria-disabled"), "true");
+  assert.equal(page.text("board-card-seen"), "There is no connection to the community. Your party can't be told anything now.");
+  await page.press("need-help");
+  assert.equal(page.puts.length, 0);
+  assert.equal(page.text("board-card-status"), "Your party wasn't told that you need help. There is no connection to the community.");
+  await page.see({ party: null });
+  assert.equal(page.visible("board-card"), true);
+  assert.match(page.text("board-party-none-text"), /^No connection to the community\./);
+  assert.equal(page.visible("board-community"), false);
+  await page.see({ community: "connected", party: null });
+  assert.equal(page.visible("board-card"), false);
+  assert.match(page.text("board-party-none-text"), /^You aren't in a party\./);
+  await page.see({ community: "lost" });
+  assert.equal(page.visible("board-card"), false, "there was no party before either");
+
+  const later = await board({ community: "lost" });
+  assert.equal(later.visible("board-card"), true, "there may be one");
+  assert.doesNotMatch(later.root.textContent, /aren't in a party/);
 });
 
 screen("the ship is found by typing, remembered, and can be taken off", async () => {
@@ -328,7 +492,7 @@ screen("the ship is found by typing, remembered, and can be taken off", async ()
   assert.deepEqual(options().map((node) => node.textContent), ["Aegis Hammerhead"]);
   options()[0].click();
   await settled();
-  assert.deepEqual(page.puts[0].body, { ship: { id: "hammerhead", name: "Aegis Hammerhead" }, state: null });
+  assert.deepEqual(page.puts[0].body, { ship: { id: "hammerhead", name: "Aegis Hammerhead" } });
   assert.equal(JSON.parse(page.storage.getItem("star-map-companion-card-ship")).id, "hammerhead");
   await page.puts[0].answer();
   await page.loaded();
@@ -341,7 +505,12 @@ screen("the ship is found by typing, remembered, and can be taken off", async ()
   assert.equal(field.value, "Aegis Hammerhead", "leaving it changes nothing");
   page.$("board-no-ship").click();
   await settled();
-  assert.deepEqual(page.puts[1].body, { ship: null, state: null });
+  assert.deepEqual(page.puts[1].body, { ship: null });
+  assert.equal(document.activeElement, page.$("board-card-title"), "not the field, whose list would open");
+  await page.puts[1].answer();
+  await page.press("ready");
+  await page.puts[2].answer();
+  assert.deepEqual(page.puts.slice(2).map(({ body }) => body), [{ state: "ready" }], "it doesn't come back with a state");
 });
 
 screen("the app is asked for what is newer, often only while the board is looked at, and not by a hidden page", async () => {
@@ -371,6 +540,8 @@ screen("the app is asked for what is newer, often only while the board is looked
   assert.equal(page.asked.length, before);
   await page.wait(600);
   assert.equal(page.asked.length, before + 1);
+  assert.equal(page.asked.at(-1), "/api/board");
+  assert.equal(page.waiting.length, 0, "it keeps no connection for it");
   document.hidden = true;
   document.dispatchEvent(new Event("visibilitychange"));
   await settled();
@@ -385,7 +556,7 @@ screen("when the app is gone, what was last known stays and is said to be old, a
   page.down = true;
   await page.see({});
   await page.wait(150);
-  assert.match(page.text("board-connection"), /can't be reached\. This is how it was last/);
+  assert.match(page.text("board-old"), /^Old values, from .*\d.*The app can't be reached\. Trying again…$/);
   assert.equal(page.root.dataset.stale, "yes");
   assert.equal(page.text("board-ship-name"), "Aegis Hammerhead");
   page.down = false;
@@ -394,6 +565,85 @@ screen("when the app is gone, what was last known stays and is said to be old, a
   assert.equal(page.asked.at(-1), "/api/board");
   assert.equal(page.root.dataset.stale, "no");
   assert.equal(page.$("board-shields").children.at(-1).textContent, "Hull11%");
+});
+
+screen("an app that says nothing any more is given up, and nothing looks as if it were still so", async () => {
+  const page = await board({ me: flying({ warnings: ["missile"] }), party: party(member("a", "need-help")) });
+  await page.wait(150);
+  assert.equal(page.waiting.length, 1);
+  page.silent = true;
+  await page.wait(7999);
+  assert.deepEqual([page.root.dataset.stale, page.text("board-old").trim()], ["no", ""]);
+  await page.wait(1);
+  assert.equal(page.root.dataset.stale, "yes");
+  assert.match(page.text("board-old"), /^Old values, from /);
+  const [mine, theirs] = page.tiles;
+  assert.deepEqual([mine.states.at(-1).tone, mine.states.at(-1).warnings, theirs.states.at(-1).tone], ["offline", [], "offline"]);
+  await page.wait(1000);
+  await page.wait(8000);
+  assert.equal(page.root.dataset.stale, "yes", "also while it is asked again");
+  page.silent = false;
+  await page.wait(2000);
+  assert.deepEqual([page.root.dataset.stale, page.text("board-old").trim(), mine.states.at(-1).tone], ["no", "", "ok"]);
+});
+
+screen("a page that was away says that its values are old, unless there are newer ones at once", async () => {
+  const page = await board({ me: flying() });
+  const show = (hidden) => {
+    document.hidden = hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  show(true);
+  await page.wait(60_000);
+  show(false);
+  await settled();
+  await page.wait(300);
+  assert.equal(page.root.dataset.stale, "no");
+  show(true);
+  await page.wait(60_000);
+  page.silent = true;
+  show(false);
+  await page.wait(300);
+  assert.equal(page.root.dataset.stale, "yes");
+  assert.match(page.text("board-old"), /Asking the app…$/);
+});
+
+screen("a phone says that sharing has ended, and doesn't pretend to try", async () => {
+  const page = await board({ me: flying() }, { paired: true });
+  await page.wait(150);
+  Object.assign(page, { down: true, status: 401 });
+  await page.see({});
+  await page.wait(150);
+  assert.match(page.text("board-old"), /^Old values, from .*Phone sharing ended\. Open a new code from your computer\.$/);
+  page.status = undefined;
+  await page.wait(1000);
+  assert.match(page.text("board-old"), /Phone sharing ended/, "the computer can't be reached after that either");
+  page.down = false;
+  await page.wait(2000);
+  assert.equal(page.text("board-old").trim(), "");
+
+  const computer = await board({ me: flying() });
+  Object.assign(computer, { down: true, status: 403 });
+  await computer.wait(150);
+  assert.doesNotMatch(computer.text("board-old"), /Phone/);
+});
+
+screen("one window waits for news, and the others ask now and then", async () => {
+  const names = [];
+  let taken = true;
+  const page = await board({ me: flying() });
+  navigator.locks = { request: async (name, { ifAvailable }, run) => {
+    names.push([name, ifAvailable]);
+    return run(taken ? null : { name });
+  } };
+  await page.wait(150);
+  assert.deepEqual([names.length, page.asked.at(-1), page.waiting.length], [1, "/api/board", 0]);
+  await page.wait(499);
+  assert.equal(names.length, 1);
+  taken = false;
+  await page.wait(1);
+  assert.deepEqual(names, Array(2).fill(["star-map-companion-board", true]));
+  assert.deepEqual([page.asked.at(-1), page.waiting.length], ["/api/board?after=1", 1]);
 });
 
 screen("warnings are read out once, and numbers never", async () => {
@@ -407,7 +657,11 @@ screen("warnings are read out once, and numbers never", async () => {
   page.$("board-said").textContent = "";
   await see({ shields: { level: 90, faces: [10, 100, 100, 100] } });
   await see({ warnings: ["hit"], shields: { level: 90, faces: [0, 100, 100, 100] } });
-  assert.equal(page.text("board-said"), "", "a light that flashes");
+  assert.equal(page.text("board-said"), "", "a light that flashes, and a shield that is hit again and again");
+  await see({ shields: { level: 90, faces: [30, 100, 100, 100] } });
+  await page.wait(2000);
+  await see({ warnings: ["hit"], shields: { level: 90, faces: [0, 100, 100, 100] } });
+  assert.equal(page.text("board-said"), "Front shield down.", "lost again, which matters again");
   await see({ shields: { level: 90, faces: [10, 100, 100, 100] } });
   await page.wait(15_000);
   await see({ warnings: ["hit"], shields: { level: 90, faces: [10, 100, 100, 100] } });
@@ -416,6 +670,10 @@ screen("warnings are read out once, and numbers never", async () => {
   await page.wait(16_000);
   await see({ warnings: ["hit"], health: 80, shields: { level: 90, faces: [10, 100, 100, 100] } });
   assert.equal(page.text("board-said"), "", "it was on all the time");
+  await page.see({ me: flying({ shields: null }, { condition: "downed" }) });
+  assert.equal(page.text("board-said"), "Downed.");
+  await page.see({ me: flying({ shields: null }, { condition: "dead" }) });
+  assert.equal(page.text("board-said"), "Dead.");
 });
 
 screen("alone on a screen it keeps the screen on, and Escape or another view brings the rest back", async () => {
@@ -470,6 +728,58 @@ screen("live status is shared only by a choice of its own, and off doesn't wait"
   assert.equal(page.visible("board-share"), true, "whoever has it on can switch it off");
   await page.see({ sharing: false });
   assert.equal(page.visible("board-share"), false);
+});
+
+test("a view counts as shown once an animation has put it there, or was given up", async () => {
+  pageWith("status-board");
+  const done = [];
+  const change = (name, isAnimated) => changePage(() => done.push(name), isAnimated).then(() => done.push(name + " shown"));
+  await change("without", true);
+  assert.deepEqual(done.splice(0), ["without", "without shown"], "the browser has no animations");
+  let run;
+  document.startViewTransition = (apply) => ({ ready: Promise.reject(new Error("skipped")), updateCallbackDone: new Promise((resolve, reject) => { run = (error) => error ? reject(error) : resolve(apply()); }) });
+  const shown = change("later", true);
+  await settled();
+  assert.deepEqual(done, []);
+  run();
+  await shown;
+  assert.deepEqual(done.splice(0), ["later", "later shown"]);
+  const failed = change("failed", true);
+  run(new Error("no"));
+  await failed;
+  assert.deepEqual(done.splice(0), ["failed shown"]);
+  await change("still", false);
+  assert.deepEqual(done, ["still", "still shown"]);
+});
+
+screen("what can't wait is said in the window that is open, without taking the focus", async () => {
+  pageWith("status-board");
+  const [first, second] = [element("dialog"), element("dialog")];
+  document.body.append(first, second);
+  let open = null;
+  const aside = createAside(() => open);
+  aside("Mira needs help.");
+  assert.equal(document.body.textContent.includes("Mira"), false, "without a window, the page says it");
+  open = first;
+  aside("Mira needs help.");
+  const [line] = first.children;
+  assert.deepEqual([line.getAttribute("role"), line.textContent], ["status", ""]);
+  mock.timers.tick(50);
+  assert.equal(line.textContent, "Mira needs help.");
+  assert.equal(document.activeElement, document.body);
+  aside("Mira needs help. Bo is downed.");
+  mock.timers.tick(50);
+  assert.deepEqual([first.children.length, line.textContent], [1, "Mira needs help. Bo is downed."]);
+  mock.timers.tick(12_000);
+  assert.equal(first.children.length, 0);
+  aside("Mira needs help. Bo is downed.");
+  assert.equal(first.children.length, 0, "once in each window");
+  open = second;
+  aside("Bo is downed.");
+  mock.timers.tick(50);
+  assert.equal(second.textContent, "Bo is downed.");
+  aside("");
+  assert.equal(second.children.length, 0, "it isn't true any more");
 });
 
 test("the page says whose project this is, and reads nothing of others as markup", () => {

@@ -246,12 +246,23 @@
       <div class="board">
         <div class="board-head">
           <h2 id="board-title" tabindex="-1">Status</h2>
-          <p id="board-connection" class="warning" role="status"></p>
+          <p id="board-old" class="board-old" role="status"><strong id="board-old-title"></strong> <span id="board-old-text"></span></p>
           <button type="button" id="board-alone" class="button quiet"><svg class="icon" aria-hidden="true"><use href="#i-full"/></svg><span id="board-alone-label">Full screen</span></button>
         </div>
         <p id="board-said" class="unseen" role="status"></p>
         <p id="board-loading" class="note">Loading…</p>
         <div id="board-body-all" class="board-parts" hidden>
+          <section id="board-card" class="board-card" aria-labelledby="board-card-title" hidden>
+            <div class="board-section-head"><h3 id="board-card-title" tabindex="-1">Tell your party</h3></div>
+            <div id="board-states" class="board-states" role="group" aria-labelledby="board-card-title" aria-describedby="board-card-seen"></div>
+            <p id="board-card-seen" class="note" role="status"></p>
+            <div id="board-failed" class="board-failed" role="alert" hidden><p id="board-card-status"></p><button type="button" id="board-again" class="button">Try again</button></div>
+            <div class="board-card-top">
+              <div id="board-card-ship" class="board-tile-ship" aria-hidden="true" hidden></div>
+              <div class="board-pick"><div id="board-picker"></div><button type="button" id="board-no-ship" class="button" hidden>No ship</button></div>
+            </div>
+          </section>
+
           <section id="board-mine" class="board-mine" aria-labelledby="board-mine-title">
             <h3 id="board-mine-title" class="unseen">My ship</h3>
             <div class="board-stage">
@@ -280,19 +291,6 @@
             </div>
           </section>
 
-          <section id="board-card" class="board-card" aria-labelledby="board-card-title" hidden>
-            <div class="board-section-head"><h3 id="board-card-title">Tell your party</h3></div>
-            <div class="board-card-top">
-              <div id="board-card-ship" class="board-tile-ship" aria-hidden="true" hidden></div>
-              <div class="board-card-choice">
-                <div class="board-pick"><div id="board-picker"></div><button type="button" id="board-no-ship" class="button" hidden>No ship</button></div>
-                <p id="board-card-seen" class="note"></p>
-              </div>
-            </div>
-            <div id="board-states" class="board-states" role="group" aria-labelledby="board-card-title"></div>
-            <p id="board-card-status" class="warning" role="status"></p>
-          </section>
-
           <section id="board-share" class="board-share" aria-labelledby="board-share-title" hidden>
             <h3 id="board-share-title" class="unseen">Live status</h3>
             <label class="switch"><input type="checkbox" role="switch" id="board-share-on" aria-describedby="board-share-note">Share my live status with my party</label>
@@ -303,7 +301,7 @@
             <p id="board-share-status" class="warning" role="status"></p>
           </section>
 
-          <section class="board-party" aria-labelledby="board-party-title">
+          <section id="board-party" class="board-party" aria-labelledby="board-party-title">
             <div class="board-section-head"><h3 id="board-party-title" tabindex="-1">Party</h3><p id="board-party-count" class="note"></p></div>
             <p id="board-trouble" class="board-trouble"></p>
             <div id="board-party-none" class="empty" hidden>

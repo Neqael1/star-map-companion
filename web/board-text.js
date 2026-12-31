@@ -1,25 +1,55 @@
 // What the status board says and in which order, without the page.
 
 /**
- * What a player can press for their party. `tone` is how urgent it is, and `said` is what the others are told at once.
+ * What a player can press for their party. `tone` is how urgent it is, `said` is what the others are told at once, and
+ * `own` is the same for the player themselves.
  * The server doesn't know this list, so a newer app may have more.
  */
 export const STATES = [
   { id: "ready", name: "Ready", tone: "ok" },
   { id: "not-ready", name: "Not ready", tone: "calm" },
-  { id: "need-help", name: "Need help", tone: "danger", said: "needs help" },
-  { id: "under-attack", name: "Under attack", tone: "danger", said: "is under attack" },
+  { id: "need-help", name: "Need help", tone: "danger", said: "needs help", own: "you need help" },
+  { id: "under-attack", name: "Under attack", tone: "danger", said: "is under attack", own: "you're under attack" },
   { id: "shields-down", name: "Shields down", tone: "warning" },
   { id: "damaged", name: "Badly damaged", tone: "warning" },
   { id: "out-of-ammo", name: "Out of ammo", tone: "warning" },
   { id: "repairing", name: "Repairing", tone: "calm" },
   { id: "retreating", name: "Retreating", tone: "warning" },
-  { id: "downed", name: "Downed", tone: "danger", said: "is downed" },
+  { id: "downed", name: "Downed", tone: "danger", said: "is downed", own: "you're downed" },
 ];
 const URGENCY = ["need-help", "downed", "under-attack", "shields-down", "damaged", "out-of-ammo", "retreating"];
 
 /** One that this app doesn't know is no state. */
 export const stateOf = (card) => STATES.find(({ id }) => id === card?.state) ?? null;
+
+/**
+ * Why what is shown may not be how it is now: {title, text}, or null. `from` is the time of the last news, `old` whether
+ * they are too old, `failed` how often the app didn't answer since, and `ended` whether a phone's sharing is over.
+ */
+export function oldText({ from, old, failed, ended, news }, paired) {
+  const app = paired ? "Your computer" : "The app";
+  if (!news) return ended ? { title: "Phone sharing ended", text: "Open a new code from your computer." } : failed > 1 ? { title: app + " can't be reached", text: "Trying again…" } : null;
+  if (old) {
+    return { title: "Old values, from " + from, text: ended ? "Phone sharing ended. Open a new code from your computer." :
+      failed ? app + " can't be reached. Trying again…" : "Asking " + (paired ? "your computer" : "the app") + "…" };
+  }
+  return news.community === "lost" && news.party ? { title: "No connection to the community", text: "This is how your party was last." } : null;
+}
+
+/** What stands in the place of the party when there is none. Without news from the community, it isn't known whether there is. */
+export function partyMissing({ community }, paired) {
+  if (community === "connecting") return "Connecting to the community…";
+  if (community === "lost") return "No connection to the community. Your party shows here once it's back.";
+  return "You aren't in a party. Start or join one " + (paired ? "in Community on your computer" : "in Community") + ", and its members show here.";
+}
+
+/** What didn't get to the party, of `change` with a ship, a state or both. `reason` is null if it isn't known whether it did. */
+export function untoldText(change, reason) {
+  const state = stateOf(change);
+  const what = state ? state.own ? "that " + state.own : "“" + state.name + "”" : change.state === null ? "that you took it back" :
+    change.ship ? "that you fly the " + change.ship.name : "that you fly no ship";
+  return reason === null ? "There was no answer. It isn't known whether your party was told " + what + "." : "Your party wasn't told " + what + ". " + reason;
+}
 
 const WARNINGS = {
   missile: ["Missile incoming", "danger"],
@@ -192,10 +222,13 @@ export function troubleText(members) {
 /** Which change of a member this is, to say it only once. Null if there is nothing to say. */
 export const troubleKey = ({ id, me, card }) => !me && stateOf(card)?.said ? id + " " + card.state + " " + (card.at ?? "") : null;
 
-/** What is worth hearing about the player's own ship and body: {id, text}. Numbers that go up and down aren't. */
+/**
+ * What is worth hearing about the player's own ship and body: {id, text, flashes}. Numbers that go up and down aren't.
+ * A light that `flashes` goes on again for the same reason.
+ */
 export function alertsOf(me) {
   const vehicle = me?.vehicle;
-  const alerts = warningsOf(vehicle).map(({ id, text }) => ({ id, text }));
+  const alerts = warningsOf(vehicle).map(({ id, text }) => ({ id, text, flashes: true }));
   const faces = facesOf(vehicle);
   const down = downFaces(vehicle);
   const names = sidesOf(faces);
@@ -203,7 +236,7 @@ export function alertsOf(me) {
   else alerts.push(...down.map((index) => ({ id: "face" + index, text: names[index] + " shield down" })));
   if (hullTone(vehicle?.health) === "danger") alerts.push({ id: "hull", text: "Hull badly damaged" });
   const condition = conditionOf(me?.player);
-  if (condition.tone === "danger") alerts.push({ id: "condition", text: condition.text });
+  if (condition.tone === "danger") alerts.push({ id: condition.text, text: condition.text });
   if (known(me?.player?.oxygen) && me.player.oxygen <= LOW) alerts.push({ id: "oxygen", text: "Oxygen low" });
   return alerts;
 }

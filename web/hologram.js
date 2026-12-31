@@ -34,6 +34,8 @@ export const FLASH_GAP_MS = 400;
 const SUDDEN_LOSS = 4;
 /** Pixels of a tile beyond which its picture gets coarser. */
 const MAX_PIXELS = 1.2e6;
+/** Ships that are kept although no tile shows them any more, since players often change back. */
+const SPARE_MODELS = 6;
 
 const clamp = (value, low = 0, high = 1) => Math.min(high, Math.max(low, value));
 const mix = (a, b, t) => a + (b - a) * t;
@@ -860,6 +862,9 @@ export function createHologramStage({ reducedMotion, renderer = "auto" } = {}) {
 
   function loadModel(url) {
     if (!url) return Promise.resolve(plain);
+    const kept = models.get(url);
+    // The one that was wanted last is at the end.
+    if (models.delete(url)) models.set(url, kept);
     if (!models.has(url)) {
       const loading = fetch(url, { signal }).then(async (response) => {
         if (!response.ok) throw new Error("The ship's model can't be loaded (" + response.status + ")");
@@ -870,6 +875,12 @@ export function createHologramStage({ reducedMotion, renderer = "auto" } = {}) {
       models.set(url, loading);
     }
     return models.get(url);
+  }
+
+  function dropModels() {
+    const shown = new Set([...tiles].map(({ model }) => model));
+    const spare = [...models.keys()].filter((url) => !shown.has(url));
+    for (const url of spare.slice(0, -SPARE_MODELS)) models.delete(url);
   }
 
   const turnAt = (now) => still() || !gpu ? REST_YAW : REST_YAW + now / TURN_MS * Math.PI * 2;
@@ -1007,7 +1018,7 @@ export function createHologramStage({ reducedMotion, renderer = "auto" } = {}) {
   function add(canvas, { model, layout = null, detail = "small", interactive = false } = {}) {
     const listeners = new AbortController();
     const tile = {
-      canvas, context: canvas.getContext("2d"), layout: SHIELD_FACES[layout] ? layout : null, detail,
+      model, canvas, context: canvas.getContext("2d"), layout: SHIELD_FACES[layout] ? layout : null, detail,
       width: 0, height: 0, visible: false, dirty: true, drawn: -Infinity, appeared: Infinity, hull: null, outline: plain,
       yaw: 0, pitch: PITCH, drag: null, flares: createFlares(),
       state: { health: null, faces: [], warnings: [], tone: null },
@@ -1060,6 +1071,7 @@ export function createHologramStage({ reducedMotion, renderer = "auto" } = {}) {
       },
       remove() {
         tile.remove();
+        dropModels();
         gpu?.keep(new Set([...tiles].map(({ hull }) => hull)));
         gpu?.shrink();
         schedule();

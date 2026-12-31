@@ -506,6 +506,14 @@ export function browserStorage() {
 }
 
 /**
+ * Browsers have six connections to one address for all windows together, so only one window at a time waits for an answer.
+ * `ask(mine)` is told whether it is this one. Otherwise it asks for an answer at once, and again after a moment.
+ */
+export function takeTurn(name, ask, locks = globalThis.navigator?.locks) {
+  return locks ? locks.request(name, { ifAvailable: true }, (lock) => ask(Boolean(lock))) : ask(true);
+}
+
+/**
  * Keep this page's plan and the server's plan the same.
  *
  * `read()` returns the plan on the page and `apply(plan)` replaces it. Call `start()` once the page shows
@@ -514,7 +522,7 @@ export function browserStorage() {
  */
 export function createPlanSync({
   paired = false, read, apply, onStatus = () => {}, storage = browserStorage(), storageKey = STORAGE_KEY,
-  fetch = (...request) => globalThis.fetch(...request), timers = globalThis,
+  fetch = (...request) => globalThis.fetch(...request), timers = globalThis, locks,
 }) {
   const client = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
   // The last plan that this page and the server agreed on. Local changes are the difference from it.
@@ -735,8 +743,10 @@ export function createPlanSync({
     const known = revision;
     // After a failure, ask for an answer at once, to know that the connection is back.
     const wait = known !== null && !failures;
-    const answer = await request(wait ? ENDPOINT + "?after=" + known : ENDPOINT,
-      wait ? WAIT_TIMEOUT_MS : REQUEST_TIMEOUT_MS).finally(() => timers.clearTimeout(timer));
+    const ask = () => request(ENDPOINT, REQUEST_TIMEOUT_MS);
+    // Meanwhile there may be something to send, or nobody to wait for it.
+    const answer = await (wait ? takeTurn(STORAGE_KEY, (mine) => hidden || canSend() ? null :
+      mine ? request(ENDPOINT + "?after=" + known, WAIT_TIMEOUT_MS) : ask(), locks) : ask()).finally(() => timers.clearTimeout(timer));
     if (!answer) return;
     checkAnswer(answer);
     if (answer.body.revision !== known) {
@@ -744,7 +754,7 @@ export function createPlanSync({
       if (isChanged() && !pushTimer && !due) schedulePush();
     } else {
       unsure = null;
-      // The companion answers at once while it is closing.
+      // The companion answers at once while it is closing, and while another window waits.
       if (wait && quick) await pause(1000);
     }
   }

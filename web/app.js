@@ -17,7 +17,7 @@ import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
 import { browserStorage, createPlanSync } from "/plan-sync.js";
 import { bindCommunity } from "/community.js";
 import { createNewsQueue, ignoreHeldKeys } from "/community-hauls.js";
-import { createBoard } from "/board.js";
+import { changePage, createAside, createBoard } from "/board.js";
 import { describePlanner, rememberError, reportProblem, updateProblem } from "/feedback.js";
 import { updateNews } from "/update-news.js";
 import {
@@ -163,11 +163,19 @@ document.addEventListener("close", returnFocus, true);
 const VIEWS = ["plan", "map", "cargo", "missions", "earnings", "status"];
 const wideLayout = matchMedia("(min-width: 1200px)");
 
-/** Show the view named in the address. The flight plan is always open beside the others on wide screens. */
+// The view that is shown or about to be, and when that is done.
+let shownView;
+let viewChanged = Promise.resolve();
+
+/**
+ * Show the view named in the address. The flight plan is always open beside the others on wide screens. Resolves once
+ * it is on the page, which an animation does later.
+ */
 function showView() {
   const requested = VIEWS.find((view) => "#" + view === location.hash);
   const view = wideLayout.matches && (!requested || requested === "plan") ? "map" : requested ?? "plan";
-  if (document.body.dataset.view === view) return;
+  if (shownView === view) return viewChanged;
+  shownView = view;
   const apply = () => {
     document.body.dataset.view = view;
     for (const link of document.querySelectorAll("[data-nav]")) {
@@ -175,12 +183,9 @@ function showView() {
       else link.removeAttribute("aria-current");
     }
   };
-  const animate = document.body.dataset.view && document.startViewTransition &&
-    !matchMedia("(prefers-reduced-motion: reduce)").matches;
-  // A quick second switch cancels the first animation, which is fine.
-  if (animate) document.startViewTransition(apply).ready.catch(() => {});
-  else apply();
+  viewChanged = changePage(apply, document.body.dataset.view && !matchMedia("(prefers-reduced-motion: reduce)").matches);
   board?.show(view === "status");
+  return viewChanged;
 }
 
 let toastTimer;
@@ -190,6 +195,7 @@ let toastUndo = null;
 const communityNews = createNewsQueue({
   free: () => $("toast").hidden && !document.querySelector("dialog[open]"),
   show: showToast,
+  hide: hideToast,
 });
 
 function hideToast() {
@@ -469,7 +475,8 @@ function placeOnMap(names) {
 async function askApp(path, { method = "GET", body, signal } = {}) {
   const response = await fetch(path, { method, signal, ...body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } });
   const answer = response.status === 204 ? null : await response.json().catch(() => null);
-  if (!response.ok) throw Object.assign(new Error(answer?.error || "That didn't work. Try again."), { code: answer?.code });
+  signal?.throwIfAborted(); // It may have been given up in the middle of the answer.
+  if (!response.ok) throw Object.assign(new Error(answer?.error || "That didn't work. Try again."), { code: answer?.code, status: response.status });
   return answer;
 }
 
@@ -2455,9 +2462,11 @@ function bind() {
     storage: browserStorage(),
     paired: pairedView,
     announce: communityNews.add,
+    recheck: communityNews.check,
+    aside: createAside(() => [...document.querySelectorAll("dialog[open]")].at(-1) ?? null),
     open() {
       location.hash = "status";
-      showView();
+      return showView();
     },
     trouble: showTrouble,
     cargoShip: (vehicle, chosen = state.ship) => ships ? flownShip([...ships.values()], { class_name: vehicle.class, name: vehicle.name }, chosen)?.id : null,
@@ -2468,7 +2477,7 @@ function bind() {
       for (const node of document.querySelectorAll("[data-when-shared]")) node.hidden = !on;
     },
   });
-  board.show(document.body.dataset.view === "status");
+  board.show(shownView === "status");
   hauls = bindCommunity({
     hidden: pairedView || replayView,
     locate: placeOnMap,

@@ -336,10 +336,10 @@ function createStorage() {
 }
 
 /** A page that keeps its plan the way the app does: in memory, saved after every change. */
-function openPage({ clock, network, storage = createStorage(), paired = false, initial = plan() }) {
+function openPage({ clock, network, locks = null, storage = createStorage(), paired = false, initial = plan() }) {
   const page = { plan: JSON.parse(storage.getItem("page")) ?? copy(initial), applied: 0, status: null, storage, open: true };
   page.sync = createPlanSync({
-    paired, storage, fetch: network.fetch,
+    paired, storage, fetch: network.fetch, locks,
     timers: {
       setTimeout: (callback, delay) => clock.setTimeout(() => page.open && callback(), delay),
       clearTimeout: clock.clearTimeout,
@@ -625,6 +625,34 @@ test("one tab doesn't drop what another tab still has to send", async () => {
   await clock.run(1000);
   assert.deepEqual(server.state().plan.missions.map(({ pickups }) => pickups[0].completed), [true, true]);
   assert.deepEqual(JSON.parse(storage.getItem("star-map-companion-sync")).pending, {});
+});
+
+test("of several windows only one waits, and all of them follow", async () => {
+  const { clock, server, network, page } = setup();
+  let held = false;
+  const locks = { async request(name, { ifAvailable }, run) {
+    assert.deepEqual([typeof name, ifAvailable], ["string", true]);
+    if (held) return run(null);
+    held = true;
+    try {
+      return await run({ name });
+    } finally {
+      held = false;
+    }
+  } };
+  const windows = Array.from({ length: 7 }, () => page({ initial: plan([mission("a")]), locks }));
+  for (const { sync } of windows) void sync.start();
+  await clock.run(5000);
+  assert.equal(server.waiting(), 1);
+  assert.equal(network.open, 1, "the others ask, and hold nothing");
+  for (const [index, window] of windows.entries()) {
+    window.change(({ missions }) => { missions[0].title = "From " + index; });
+    await clock.run(2500);
+    assert.deepEqual(windows.map(({ plan }) => plan.missions[0].title), Array(7).fill("From " + index));
+  }
+  for (const { sync } of windows.slice(0, -1)) sync.hide();
+  await clock.run(3000);
+  assert.equal(server.waiting(), 1, "the one that is left waits now");
 });
 
 test("a hidden page sends its last change, holds no connection and catches up when shown", async () => {

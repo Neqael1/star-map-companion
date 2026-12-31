@@ -115,6 +115,9 @@ export function createLocationPicker(mount, places, { label, placeholder, none =
     if (browse) input.select();
     render();
   });
+  input.addEventListener("click", () => {
+    if (browse && list.hidden) render();
+  });
   input.addEventListener("keydown", (event) => {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       if (list.hidden) render();

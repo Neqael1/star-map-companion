@@ -411,10 +411,15 @@ export function isAsSent(haul, request) {
   return words(haul.note) === words(request.note) && parts(haul.parts) === parts(request.parts);
 }
 
-/** Whether a mission can be posted: null if there is nothing to offer, else why not yet, or "". */
-export function postReason(mission) {
+/**
+ * Whether a mission can be posted: null if there is nothing to offer, else why not yet, or "". `sharesTelemetry` tells
+ * whether one that only the game's telemetry knows of is for others too. That stays so if the player edits its stops,
+ * since nobody can tell then which of them are theirs.
+ */
+export function postReason(mission, sharesTelemetry = false) {
   if (partOf(mission) || mission.log?.ended || mission.log?.needsReview || !stopsOf(mission).length || allDone(mission)) return null;
-  return mission.part ? "This is one trip of a split mission. Join the trips first, then post it." : "";
+  if (mission.part) return "This is one trip of a split mission. Join the trips first, then post it.";
+  return mission.telemetry && !mission.log?.id && !sharesTelemetry ? "This contract only came from the game's telemetry, which can't be shared for now. Contracts from Game.log and missions you add yourself can be posted." : "";
 }
 
 /* Parts in the plan.

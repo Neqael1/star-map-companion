@@ -1303,7 +1303,7 @@ function createPostDialog({ dialog, plan, call, known, posted }) {
   async function send() {
     if (sending) return;
     const now = plan.mission(mission.id);
-    if (!now || postReason(now) !== "") {
+    if (!now || postReason(now, known()?.shared_telemetry) !== "") {
       say("This mission isn't in your plan any more, or can't be posted now.");
       return;
     }
@@ -1382,7 +1382,7 @@ function createPostDialog({ dialog, plan, call, known, posted }) {
     open(id) {
       const found = plan.mission(id);
       if (!found || sending) return;
-      const reason = postReason(found);
+      const reason = postReason(found, known()?.shared_telemetry);
       if (reason) plan.announce(reason);
       if (reason !== "") return;
       mission = structuredClone(found);

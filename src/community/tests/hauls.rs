@@ -550,7 +550,8 @@ async fn what_the_server_lists_reaches_the_page() {
     app.community.start();
     let pilot = Pilot::with(app);
     let nothing = json!({"state": "signed_out", "server": null, "me": null, "manage": false,
-        "revision": null, "open": [], "closed": [], "mine": [], "unsent": 0});
+        "revision": null, "open": [], "closed": [], "mine": [], "unsent": 0,
+        "shared_telemetry": crate::telemetry::SHARED_TELEMETRY});
     assert_eq!(pilot.hauls().await, nothing);
     pilot.app.sign_in(&fake).await;
     let claim = fake.give(0, 1, Some("a1"));

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { mock } from "node:test";
-import { cargoText, countParts, createCommunityHauls, hasHauls, haulDelay, haulParty, marksText, partState, partyQuestion, scuText, withHauls } from "../web/community-hauls.js";
+import { cargoText, countParts, createCommunityHauls, createNewsQueue, hasHauls, haulDelay, haulParty, marksText, partState, partyQuestion, scuText, withHauls } from "../web/community-hauls.js";
 import { fitProblem, postKey, putParts, tidyHauls } from "../web/hauls.js";
 import { haulServer } from "./hauls-server.mjs";
 import { pageWith } from "./small-dom.mjs";
@@ -33,7 +33,7 @@ function member(community, me = "a1", missions = [], { fail = null, ship = null,
   let number = me === "a1" ? 100 : 200;
   const app = {
     root, dialog, plan: { missions, splits: {}, hauls: {}, dismissed: [] }, said: [], undo: null, calls: [], fail, extra: {}, changes: 0,
-    offers, title, live, storage, claims: [], entered: [], windows: 0, slow: null,
+    offers, title, live, storage, claims: [], entered: [], windows: 0, slow: null, saved: 1, asked: 0, next: null, silent: false,
     $: (id) => root.querySelector("#" + id) ?? dialog.querySelector("#" + id),
     key: (key) => [root, dialog, offers].map((box) => box.querySelector('[data-key="' + key + '"]')).find(Boolean) ?? null,
     status: () => app.$("community-hauls-status").textContent,
@@ -42,6 +42,7 @@ function member(community, me = "a1", missions = [], { fail = null, ship = null,
     /** There is news about the party. */
     async hear(next) {
       app.live = next;
+      app.asked++;
       app.hauls.partyChanged();
       await settled();
     },
@@ -80,12 +81,23 @@ function member(community, me = "a1", missions = [], { fail = null, ship = null,
     },
     party: {
       news: () => app.live,
-      async forHaul(id) {
+      async forHaul(id, expect) {
         app.entered.push(id);
-        app.live = await app.enter(id);
+        app.expected = expect;
+        const answer = await app.enter(id, expect);
+        app.live = answer;
         app.hauls.partyChanged();
-        return "";
+        return { party: answer.party, me: "a1", more: "" };
       },
+      /** The app is asked again, and may have news by now. */
+      async look() {
+        if (app.silent) return;
+        app.live = app.next ?? app.live;
+        app.asked++;
+        app.hauls.partyChanged();
+      },
+      mark: () => app.asked,
+      knows: (mark) => app.asked > mark,
       show() { app.entered.push("shown"); },
     },
     async call(path, method, body) {
@@ -113,9 +125,16 @@ function member(community, me = "a1", missions = [], { fail = null, ship = null,
         return postKey(found);
       },
       misfit: (part) => ship ? fitProblem(ship, part) : null,
+      saved: () => app.saved,
       announce(text, undo, label) {
         app.said.push(text);
         Object.assign(app, { undo, label });
+      },
+      tell({ text, work, label, holds, said }) {
+        if (holds && !holds()) return;
+        app.said.push(text);
+        Object.assign(app, { undo: work, label });
+        said?.();
       },
     },
   });
@@ -869,4 +888,322 @@ screen("news about a party doesn't take away what the player has just done", asy
   await app.press("claim:q1");
   await app.hear(online({ haul_parties: [others(id)] }));
   assert.equal(app.status(), "You claimed part 1. It is in your plan. There is a party for Junior | Small Haul now.");
+});
+
+const changedParty = () => { throw Object.assign(new Error("This haul's party has just changed. Look again first."), { code: "party_changed" }); };
+
+screen("what the player agreed to is sent along, and nobody is taken out of their party for something else", async () => {
+  const community = haulServer();
+  const { id } = post(community, "a1");
+  const app = await looking(member(community, "a1", [], { live: online({ party: partyOf("a1") }) }));
+  await app.press("haul:" + id);
+  app.enter = changedParty;
+  // Somebody else has started it half a second ago, which the app doesn't know yet either.
+  await app.press("party");
+  assert.deepEqual([app.entered.length, app.expected, app.key("no:party")], [1, "start", null]);
+  app.next = online({ party: partyOf("a1"), haul_parties: [others(id, 1)] });
+  await app.wait(300);
+  assert.equal(partyText(app), "1 member is in this haul's party.You're in another party. Leave it and join this one?Leave it and joinCancel");
+  assert.equal(document.activeElement, app.key("no:party"), "the question that is due now");
+  assert.match(app.status(), /^This haul's party has just changed\. Look again first\./);
+  assert.equal(app.entered.length, 1, "nothing else by itself");
+  app.enter = () => online({ party: partyOf("b2", [id]), haul_parties: [others(id)] });
+  await app.press("yes0:party");
+  assert.deepEqual([app.expected, app.status()], ["join", "You joined the party for this haul."]);
+});
+
+screen("without anything to ask, the choice is shown again when the party has changed", async () => {
+  const community = haulServer();
+  const { id } = post(community, "a1");
+  const app = await looking(member(community, "a1", [], { live: online({ haul_parties: [others(id, 1)] }) }));
+  await app.press("haul:" + id);
+  app.enter = changedParty;
+  app.next = online();
+  await app.press("party");
+  assert.deepEqual([app.expected, partyText(app)], ["join", "Start a party for this haul"]);
+  assert.equal(document.activeElement, app.key("party"));
+  app.next = online({ haul_parties: [others(id, 2)] });
+  await app.press("party");
+  assert.deepEqual([app.expected, partyText(app)], ["start", "2 members are in this haul's party.Join them"]);
+  assert.equal(document.activeElement, app.key("party"));
+  assert.equal(app.entered.length, 2);
+  assert.match(app.status(), /^This haul's party has just changed\./, "the news of that party doesn't take its place");
+});
+
+screen("joining from the message shows the haul when its party has changed", async () => {
+  const community = haulServer();
+  const { id } = post(community, "a1");
+  const app = member(community, "a1", [], { live: online({ haul_parties: [others(id, 1)] }) });
+  await settled();
+  app.enter = changedParty;
+  app.next = online();
+  app.undo();
+  await settled();
+  assert.deepEqual([app.entered, app.expected, app.windows, app.said.length], [[id], "join", 1, 1]);
+  assert.equal(document.activeElement, app.key("party"));
+  assert.match(app.status(), /^This haul's party has just changed\./);
+});
+
+screen("what was done about a party is told by the answer, also if it comes without one", async () => {
+  const community = haulServer();
+  const { id } = post(community, "a1");
+  const tells = async (live, party) => {
+    const app = await looking(member(community, "a1", [], { live: online(live) }));
+    await app.press("haul:" + id);
+    app.enter = () => online({ party });
+    await app.press("party");
+    return app.status();
+  };
+  assert.match(await tells({}, null), /^You started a party for this haul\./);
+  assert.equal(await tells({ party: partyOf("a1") }, null), "Your party is the one for this haul too now.");
+  assert.equal(await tells({ haul_parties: [others(id)] }, null), "You joined the party for this haul.");
+  assert.equal(await tells({}, partyOf("b2", [id])), "You're in this haul's party.", "joined on another device just before");
+});
+
+screen("after a claim, nothing is offered about a party before there is news of it", async () => {
+  const community = haulServer();
+  const { id } = post(community, "b2");
+  const app = await looking(member(community, "a1", [], { live: online({ party: partyOf("a1") }) }));
+  await app.press("haul:" + id);
+  app.silent = true;
+  await app.press("claim:q1");
+  assert.equal(app.status(), "You claimed part 1. It is in your plan.");
+  assert.equal(partyText(app), "", "whether there is one already isn't known");
+  await app.hear(online({ party: partyOf("a1"), haul_parties: [others(id, 1)] }));
+  assert.equal(partyText(app), "1 member is in this haul's party.Join them");
+});
+
+screen("the question comes although the window finds out only later who is signed in", async () => {
+  const community = haulServer();
+  const { id } = post(community, "a1");
+  const app = member(community, "a1", [], { live: online({ haul_parties: [others(id, 1)], party: partyOf("b2") }) });
+  await settled();
+  const show = app.hauls.show;
+  let opened = false;
+  app.hauls.show = (next) => {
+    if (opened) return show(next);
+    opened = true;
+    show({ identity: null, open: true, shown: false });
+  };
+  app.undo();
+  await settled();
+  assert.equal(app.key("no:party"), null);
+  show({ identity: "one", open: true, shown: true });
+  await settled();
+  show({ identity: "one", open: true, shown: true });
+  assert.equal(document.activeElement, app.key("no:party"));
+  assert.deepEqual(app.entered, []);
+  // Cancelled is cancelled.
+  await app.press("no:party");
+  show({ identity: "one", open: true, shown: true });
+  await app.wait(2000);
+  assert.equal(app.key("no:party"), null);
+});
+
+screen("a party that starts behind another section is told when the window closes, or beside the hauls", async () => {
+  const community = haulServer();
+  const { id } = post(community, "a1");
+  const started = online({ haul_parties: [others(id, 1)] });
+  const online_ = { identity: "one", open: true, shown: false };
+  const closed = { identity: null, open: false, shown: false };
+  const open = async (storage) => {
+    const app = member(community, "a1", [], { live: online(), storage });
+    await settled();
+    app.hauls.show(online_);
+    await settled();
+    await app.hear(started);
+    await app.wait(2000);
+    assert.deepEqual(app.said, []);
+    return app;
+  };
+  const storage = memory();
+  const app = await open(storage);
+  // Reloaded before anybody was told.
+  const again = await open(storage);
+  again.hauls.show(closed);
+  await settled();
+  assert.deepEqual([again.said, again.label], [["There is a party for Junior | Small Haul now."], "Join"]);
+  app.hauls.show(closed);
+  await app.wait();
+  assert.equal(app.said.length, 0, "once on this device");
+  const other = await open();
+  other.hauls.show({ ...online_, shown: true });
+  assert.equal(other.status(), "There is a party for Junior | Small Haul now.");
+  other.hauls.show(closed);
+  await other.wait();
+  assert.deepEqual(other.said, []);
+  const over = await open();
+  await over.hear(online());
+  over.hauls.show(closed);
+  await over.wait();
+  assert.deepEqual(over.said, [], "it is over by then");
+});
+
+screen("what others did behind another section isn't lost when the window closes", async () => {
+  const community = haulServer();
+  const { id } = post(community, "a1");
+  const app = member(community, "a1");
+  await settled();
+  app.hauls.show({ identity: "one", open: true, shown: false });
+  await settled();
+  community.claim("b2", id, "q1");
+  await app.wait(2000);
+  assert.deepEqual(app.said, []);
+  app.hauls.show({ identity: null, open: false, shown: false });
+  assert.deepEqual(app.said, ["Bo claimed part 1 of Junior | Small Haul."]);
+});
+
+screen("Join waits its turn while something else is being done", async () => {
+  const community = haulServer();
+  const { id } = post(community, "a1");
+  const other = post(community, "b2", mission({ title: "Another" }));
+  const { claim } = community.claim("a1", other.id, "q1").parts[0];
+  const app = member(community, "a1", [], { live: online({ haul_parties: [others(id, 1)] }) });
+  await settled();
+  const join = app.undo;
+  await app.wait(2000);
+  const { promise, resolve } = Promise.withResolvers();
+  app.slow = promise;
+  await app.press("offer:" + claim);
+  app.enter = () => online({ party: partyOf("b2", [id]), haul_parties: [others(id, 2)] });
+  join();
+  await settled();
+  assert.deepEqual(app.entered, []);
+  resolve();
+  await settled();
+  await settled();
+  assert.deepEqual(app.entered, [id]);
+  assert.equal(app.said.at(-1), "You joined the party for this haul.");
+});
+
+screen("what is said right after something else is added to it, but not for ever", async () => {
+  const community = haulServer();
+  const { id } = post(community, "a1");
+  const app = await looking(member(community, "a1", [], { live: online() }));
+  community.claim("b2", id, "q1");
+  await app.wait(2000);
+  await app.hear(online({ haul_parties: [others(id, 1)] }));
+  assert.equal(app.status(), "Bo claimed part 1 of Junior | Small Haul. There is a party for Junior | Small Haul now.");
+  await app.wait(4000);
+  community.claim("c3", id, "q2");
+  await app.wait(2000);
+  assert.equal(app.status(), "Cy claimed part 2 of Junior | Small Haul.");
+});
+
+/* Marks and a plan that isn't saved */
+
+screen("marks that go by an older plan are asked for again", async () => {
+  const community = haulServer();
+  const { id } = post(community, "b2");
+  const app = member(community);
+  await settled();
+  const { claim } = community.claim("a1", id, "q1").parts[0];
+  app.plan = putParts(app.plan, community.get("a1", id), { me: "a1", server: "club/a", newId: () => hex(7) }).plan;
+  await app.wait();
+  const done = () => app.plan.missions[0].pickups[0].completed;
+  app.extra = { elsewhere: [{ id, part: "q1", claim, pickups: { north: true }, deliveries: {} }] };
+  app.saved = null;
+  await app.wait();
+  await app.wait(2000);
+  assert.deepEqual([done(), app.said], [false, []], "the app doesn't have the plan as it is");
+  // It is saved, but the player changes a stop while the app answers.
+  app.saved = 2;
+  mock.timers.tick(2000);
+  app.saved = 3;
+  await settled();
+  assert.equal(done(), false);
+  await app.wait(2000);
+  assert.equal(done(), true, "soon, and not only at the next usual time");
+});
+
+screen("a stop that the game says is done is looked at again soon, also after a reload", async () => {
+  const community = haulServer();
+  const { id } = post(community, "b2");
+  community.claim("a1", id, "q1");
+  const plan = putParts({ missions: [], splits: {}, hauls: {}, dismissed: [] }, community.get("a1", id), { me: "a1", server: "club/a", newId: () => hex(7) }).plan;
+  Object.assign(plan.missions[0].pickups[0], { loggedComplete: true, tickAgain: true });
+  const app = member(community, "a1", plan.missions);
+  app.saved = null;
+  await settled();
+  app.saved = 1;
+  await app.wait(2000);
+  assert.deepEqual([app.plan.missions[0].pickups[0].completed, app.plan.missions[0].pickups[0].tickAgain, app.said], [true, undefined, []]);
+});
+
+/* News outside the window */
+
+/** The page's one place for messages, as app.js has it. */
+function messages() {
+  const page = { now: null, all: [], window: false };
+  const show = (text, work, label) => {
+    page.now = { text, work, label };
+    page.all.push(text);
+  };
+  const news = createNewsQueue({ free: () => !page.now && !page.window, show });
+  return Object.assign(page, {
+    news,
+    own(text, work) {
+      news.replaced();
+      show(text, work, work && "Undo");
+    },
+    hide() {
+      page.now = null;
+      news.closed();
+      news.next();
+    },
+  });
+}
+
+screen("news waits for an open Undo, and is said afterwards", async () => {
+  const page = messages();
+  const said = [];
+  const item = (text, extra) => ({ text, said: () => said.push(text), ...extra });
+  page.own("Area18 complete", () => {});
+  page.news.add(item("One."));
+  page.news.add(item("Two."));
+  assert.deepEqual([page.now.text, said], ["Area18 complete", []]);
+  page.hide();
+  assert.deepEqual([page.now.text, said], ["One. Two.", ["One.", "Two."]]);
+  page.hide();
+  assert.equal(page.now, null, "once");
+  page.window = true;
+  page.news.add(item("Three."));
+  assert.equal(page.now, null, "nobody could press anything behind a window");
+  page.window = false;
+  page.news.next();
+  assert.equal(page.now.text, "Three.");
+});
+
+screen("news with something to do about it has a message of its own, and is given up once it isn't true any more", async () => {
+  const page = messages();
+  let there = true;
+  const join = () => {};
+  page.own("Area18 complete", () => {});
+  page.news.add({ text: "One." });
+  page.news.add({ text: "Party.", work: join, label: "Join", holds: () => there });
+  page.news.add({ text: "Two." });
+  page.hide();
+  assert.deepEqual(page.now, { text: "One. Party.", work: join, label: "Join" });
+  // Something of the player's takes its place, and then it comes back.
+  page.own("Copied");
+  page.hide();
+  assert.equal(page.now.work, join);
+  page.own("Copied");
+  there = false;
+  page.hide();
+  assert.equal(page.now.text, "Two. One.");
+});
+
+screen("news that was read doesn't come back, and it never piles up", async () => {
+  const page = messages();
+  page.news.add({ text: "Read." });
+  mock.timers.tick(3000);
+  page.own("Copied", () => {});
+  let said = 0;
+  for (let number = 1; number <= 9; number++) page.news.add({ text: number + ".", said: () => said++ });
+  page.news.add({ text: "Party.", work() {}, label: "Join" });
+  page.hide();
+  assert.deepEqual([page.now.text, said], ["8. 9. Party.", 9]);
+  page.hide();
+  assert.equal(page.now.text, "And 7 more changes.");
 });

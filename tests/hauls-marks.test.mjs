@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { followLog, followMarks, followNews, payDelivered, payFinished, payMarked, putParts, strayParts, tidyHauls } from "../web/hauls.js";
+import { followLog, followMarks, followNews, isTickDue, payDelivered, payFinished, payMarked, putParts, strayParts, tidyHauls } from "../web/hauls.js";
 import { cargoLots } from "../web/mission-cargo.js";
 import { mergePlans } from "../web/plan-sync.js";
 import { activeRun, joinParts, routeLoads, splitMission } from "../web/runs.js";
@@ -45,7 +45,7 @@ function page(app) {
       it.plan = write(it.plan, tidyHauls(read(it.plan)));
     },
     hear(news = app.news(), at = 1000) {
-      const { plan, marks } = followMarks(followNews(read(it.plan), news, newId, it.before), news, it.before);
+      const { plan, marks } = followMarks(followNews(read(it.plan), news, newId, it.before), news);
       if (JSON.stringify(plan.missions) !== JSON.stringify(it.plan.missions)) it.changes++;
       it.before = news;
       it.marks.push(...marks);
@@ -212,6 +212,71 @@ test("the game's log has the last word, and it doesn't go back and forth", () =>
   assert.deepEqual(here.done("pickups", "area18"), [false]);
 });
 
+/** Ada's plan with a pickup that the game says is done, but that was undone in a browser. */
+function undoneAgainstTheGame() {
+  const { community, id } = hauling();
+  const plan = holding({ community, id });
+  Object.assign(plan.missions[0].pickups[0], { completed: true, loggedComplete: true });
+  const app = companion(community, "a1", plan);
+  app.report();
+  mark(community, id, "q1", [false, false]);
+  const here = page(app).hear();
+  assert.deepEqual(here.done("pickups", "area18"), [false]);
+  return { community, id, app, here };
+}
+
+test("another page finishes what a closed one began, and only once", () => {
+  const { community, id, app, here } = undoneAgainstTheGame();
+  here.share();
+  // That page is closed. The next one knows only the plan, and so does an older one, which leaves it alone.
+  const [next, other] = [page(app), page(app)];
+  next.hear();
+  assert.deepEqual(next.done("pickups", "area18"), [true]);
+  other.hear().share();
+  next.share();
+  assert.equal(app.report(), 1);
+  assert.equal(community.get("a1", id).parts[0].pickups[0].done, true);
+  assert.equal(JSON.stringify(app.plan).includes("tickAgain"), false, "nothing is left to do");
+  next.tick("pickups", "area18", false).share().hear().share();
+  assert.deepEqual(next.done("pickups", "area18"), [false], "what the player undoes later stays so");
+});
+
+test("a stop isn't marked again before the app has seen that it was undone", () => {
+  const { app, here } = undoneAgainstTheGame();
+  const news = app.news();
+  assert.equal(news.elsewhere?.length, 1);
+  assert.deepEqual(here.hear(news).done("pickups", "area18"), [false]);
+  assert.deepEqual(here.share().hear().done("pickups", "area18"), [true]);
+});
+
+test("a stop that is due to be marked again is forgotten once somebody has marked it", () => {
+  const { community, app, here } = undoneAgainstTheGame();
+  here.share();
+  // As an older page does it, which doesn't know what else is there.
+  here.tick("pickups", "area18").share().hear().share();
+  assert.equal(JSON.stringify(app.plan).includes("tickAgain"), false);
+  const plan = read(app.plan);
+  assert.equal(isTickDue(plan, community.server), false);
+});
+
+test("a stop is still marked again if its mission is split, joined or kept meanwhile", () => {
+  const { community, here } = undoneAgainstTheGame();
+  assert.equal(isTickDue(read(here.plan), community.server), true);
+  assert.equal(isTickDue(read(here.plan), "another/a"), false);
+  const news = community.news("a1");
+  const pickups = (plan) => plan.missions.map((mission) => mission.pickups[0].completed);
+  const split = inTrips(here.plan);
+  const finished = followMarks(read(split), news).plan;
+  assert.deepEqual(pickups(finished), [true, true]);
+  const [whole] = here.plan.missions;
+  const joined = joinParts(split.missions, { [whole.id]: { ...whole, pickups: whole.pickups.map(({ tickAgain, ...stop }) => stop) } }, whole.id);
+  assert.equal(joined.reason, null);
+  assert.deepEqual(pickups(followMarks({ ...read(here.plan), missions: joined.missions }, news).plan), [true]);
+  const { haul: { claim, ...kept }, ...own } = whole;
+  assert.deepEqual(pickups(followMarks({ ...read(here.plan), missions: [{ ...own, kept }] }, news).plan), [true]);
+  assert.deepEqual(pickups(followMarks(read(here.plan), { ...news, server: "another/a" }).plan), [false]);
+});
+
 test("a contract that the game has completed stays so", () => {
   const { community, id } = hauling();
   const plan = holding({ community, id });
@@ -221,7 +286,7 @@ test("a contract that the game has completed stays so", () => {
   const news = { ...community.news("a1"), elsewhere: [{ id, part: "q1", claim, pickups: {}, deliveries: { depot: false } }] };
   const undone = followMarks(read(plan), news);
   assert.equal(undone.marks[0].logged, true);
-  const again = followMarks(undone.plan, community.news("a1"), news);
+  const again = followMarks(undone.plan, community.news("a1"));
   assert.deepEqual([again.plan.missions[0].deliveries[0].completed, again.marks], [true, []]);
 });
 

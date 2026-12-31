@@ -16,7 +16,7 @@ import { createLocationPicker } from "/location-picker.js";
 import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
 import { browserStorage, createPlanSync } from "/plan-sync.js";
 import { bindCommunity } from "/community.js";
-import { ignoreHeldKeys } from "/community-hauls.js";
+import { createNewsQueue, ignoreHeldKeys } from "/community-hauls.js";
 import { describePlanner, rememberError, reportProblem, updateProblem } from "/feedback.js";
 import { updateNews } from "/update-news.js";
 import {
@@ -180,11 +180,20 @@ function showView() {
 let toastTimer;
 let toastUndo = null;
 
+// What others in the community did never takes away an "Undo". It waits, also for a window in front of it to close.
+const communityNews = createNewsQueue({
+  free: () => $("toast").hidden && !document.querySelector("dialog[open]"),
+  show: showToast,
+});
+
 function hideToast() {
   clearTimeout(toastTimer);
   toastUndo = null;
   $("toast").hidden = true;
+  communityNews.closed();
   returnFocus();
+  // What was just pressed may have something to say first.
+  setTimeout(communityNews.next);
 }
 
 function undoLast() {
@@ -194,7 +203,12 @@ function undoLast() {
 }
 
 /** Confirm an action briefly, with a way to take it back, or another next step, where there is one. */
-function toast(message, undo, label = "Undo") {
+function toast(message, undo, label) {
+  communityNews.replaced();
+  showToast(message, undo, label);
+}
+
+function showToast(message, undo, label = "Undo") {
   toastUndo = undo ?? null;
   $("toast-text").textContent = message;
   $("toast-action").hidden = !undo;
@@ -582,7 +596,10 @@ function finishCargo(visit, actions = visit.actions) {
     const mission = state.missions[action.mission];
     if (action.action === "delivery" && !mission.pickups.every((pickup) => pickup.completed)) continue;
     const key = cargoKey(action.action);
-    mission[key].find((stop) => stop.location === action.location).completed = true;
+    const stop = mission[key].find((stop) => stop.location === action.location);
+    stop.completed = true;
+    // What the game's log says is no longer needed for that, see followMarks.
+    delete stop.tickAgain;
     finished.push({ id: mission.id, key, location: action.location });
   }
   const paid = payFinished(haulPlan(), earnings, finished.map(({ id }) => id), Date.now());
@@ -2447,9 +2464,12 @@ function bind() {
       definition: definitionOf,
       placeName: name,
       misfit: (part) => ships.has(state.ship) ? fitProblem(ships.get(state.ship), part) : null,
+      saved: () => planSync?.saved() ?? null,
       announce: toast,
+      tell: communityNews.add,
     },
   });
+  document.addEventListener("close", () => setTimeout(communityNews.next), true);
   $("choose-ship").addEventListener("click", () => {
     $("cargo-ship").focus();
     try {

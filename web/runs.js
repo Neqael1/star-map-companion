@@ -165,10 +165,12 @@ export function splitMission(mission, lots, capacityOrShip, newId) {
   }
 
   const contract = mission.log?.id ?? mission.contract;
+  // See followMarks.
+  const dueOn = (key, stops) => stops.map((stop) => mission[key].some(({ location, tickAgain }) => tickAgain && location === stop.location) ? { ...stop, tickAgain: true } : stop);
   const parts = trips.map((trip, index) => ({
     id: newId(),
     title: baseTitle(mission.title).slice(0, TITLE_LENGTH - 20) + " (trip " + (index + 1) + " of " + trips.length + ")",
-    ...tripStops(trip),
+    ...Object.fromEntries(Object.entries(tripStops(trip)).map(([key, stops]) => [key, dueOn(key, stops)])),
     included: mission.included !== false,
     followObjective: false,
     part: { of: id, number: index + 1, count: trips.length },
@@ -210,7 +212,11 @@ export function joinParts(missions, splits, id) {
       if (stop.completed) continue;
       const copies = parts.flatMap((part) => part[key].filter(({ location }) => location === stop.location));
       const finished = copies.filter(({ completed }) => completed).length;
-      if (!finished) continue;
+      if (!finished) {
+        // See followMarks.
+        if (copies.some(({ tickAgain }) => tickAgain)) stop.tickAgain = true;
+        continue;
+      }
       if (finished < copies.length) {
         return refuse("Only some trips have " + done + " their cargo at one of the stops. " +
           "Finish or undo that stop on every trip first.");

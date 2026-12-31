@@ -4,6 +4,8 @@ const PARTY_EVERY = 3000; // The map shows where its members are.
 const CLOSED_EVERY = 10_000;
 const NAMES_AGAIN = 20_000; // The members are read again for an unknown one, but not more often than this.
 const LONG_LIST = 10;
+const NEWS_AT_ONCE = 3;
+const SETTLE = 3000; // For this long, the app may still tell of the party as it was before the player changed it.
 
 /** When to ask the app for news again, or null while nobody can see it. */
 export const pollDelay = ({ hidden, open, party = false }) => hidden ? null : open ? OPEN_EVERY : party ? PARTY_EVERY : CLOSED_EVERY;
@@ -48,6 +50,17 @@ export function partyNews(before, after, self) {
   if (after.code !== before.code) said.push("The party has a new code.");
   said.push(...squadNews(before, after, self));
   return said.join(" ");
+}
+
+/** Whether a party can be the one that the server answered with, which may have changed again since. */
+const isSince = (party, answered) => answered ? party?.code === answered.code && (answered.hauls ?? []).every((id) => party.hauls?.includes(id)) : !party;
+
+/** The hauls that the player's party has just become the one for. Whoever leads it did that, and knows. */
+export function newHauls(before, after, self) {
+  if (!Array.isArray(before?.hauls) || !Array.isArray(after?.hauls) || after.leader === self) return [];
+  // Without the code or the leader in common it is another party, which the player has joined.
+  if (before.code !== after.code && before.leader !== after.leader) return [];
+  return after.hauls.filter((id) => !before.hauls.includes(id));
 }
 
 /** The squads that are new, renamed or gone, and what others changed about the player's own. */
@@ -119,15 +132,18 @@ export const membersOnMap = (party, self, locate) => (party?.members ?? []).flat
  * `call(path, method, body)` asks the app and throws what to say. `changed` is told when the section comes or
  * goes, and `settled` follows a redraw that may have taken the keyboard's place away. `locate(names)` finds a
  * place on the map, `showPlace(id)` shows it there, `onMap(members)` is told who is where, and `connectGame`
- * leads to the game connection. `haulTitle(id)` is what a haul is called, if that is known, `openHaul(id)` shows it, and
- * `heard` is told after every answer.
+ * leads to the game connection. `haulTitle(id)` is what a haul is called, if that is known, `lookForHauls` asks for the
+ * news of hauls, `openHaul(id)` shows one, and `heard` is told after every answer. `announce(news)` says something outside
+ * the window, see createNewsQueue.
  */
-export function createCommunityLive({ root, opener, call, changed, settled, locate, showPlace, onMap, connectGame, haulTitle, openHaul, heard: tellOthers }) {
+export function createCommunityLive({ root, opener, call, changed, settled, locate, showPlace, onMap, connectGame, haulTitle, lookForHauls, openHaul, heard: tellOthers, announce }) {
   const $ = (id) => root.querySelector("#" + id);
   const badge = opener.querySelector(".badge");
   let news = null; // The last answer. Null when signed out, or when the community has nothing of the kind.
   let heard = null; // The last one that came over a working connection, to tell what is new.
   let missed = ""; // What happened to the party while the open window showed something else.
+  let answered = null; // {party, until} of the answer to what the player did last.
+  let held = []; // The hauls it is for since then, which is also said when the window closes.
   let account = null;
   let who = null;
   let open = false; // The window, whichever section it shows.
@@ -453,13 +469,21 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     const was = place();
     // A slow action's answer may have been asked for before the switches were used.
     news = next && news && asked < asOf ? { ...next, share: news.share, visible: news.visible } : next;
+    // Nothing may be said or asked because of a state from before the player's own doing.
+    if (answered && Date.now() > answered.until) answered = null;
+    if (answered && news?.connected) {
+      if (isSince(news.party, answered.party)) answered = null;
+      else news = { ...news, party: answered.party };
+    }
     asOf = Math.max(asOf, asked);
     for (const it of [sharing, hiding]) it.heard();
     if (news?.connected) {
       const said = heard && !quiet ? partyNews(heard.party, news.party, account?.id) : "";
+      const hauls = heard && !quiet ? newHauls(heard.party, news.party, news.me) : [];
       heard = news;
       if (said && shown) tell(said);
       else if (said && open) missed = said;
+      if (hauls.length) void tellHauls(hauls, said);
     } else if (!news) heard = null;
     const focused = root.contains(document.activeElement) ? document.activeElement : null;
     if (was !== place()) changed();
@@ -472,6 +496,32 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     if (!focused || root.contains(now) && now.getClientRects().length) return;
     if ($("community-party-title").getClientRects().length) $("community-party-title").focus();
     else settled();
+  }
+
+  const flownText = (ids) => {
+    const names = ids.slice(0, NEWS_AT_ONCE).map((id) => haulTitle(id) ?? "a haul");
+    if (ids.length > names.length) names.push(ids.length - names.length + " more");
+    return "The party is for " + (names.length > 1 ? names.slice(0, -1).join(", ") + " and " : "") + names.at(-1) + " now. Whoever has a part of " + (ids.length > 1 ? "them" : "it") + " can join.";
+  };
+  /** Those that the player's party is still for. */
+  const stillFlown = (ids) => ids.filter((id) => news?.party?.hauls?.includes(id));
+
+  /** Told once, wherever the player is. `said` is what else is new. */
+  async function tellHauls(ids, said) {
+    const whose = who;
+    // One that was only just posted has no name yet.
+    if (ids.some((id) => !haulTitle(id))) await lookForHauls();
+    if (whose !== who) return;
+    if (open && !shown) held = [...new Set([...held, ...ids])];
+    else if (shown) {
+      const text = stillFlown(ids).length ? flownText(stillFlown(ids)) : "";
+      if (text) tell(said && $("community-live-status").textContent === said ? said + " " + text : text);
+    } else announceHauls(ids);
+  }
+
+  function announceHauls(ids) {
+    const whose = who;
+    announce({ text: flownText(ids), holds: () => whose === who && stillFlown(ids).length > 0, work: () => openHaul(ids[0]), label: "Show haul" });
   }
 
   async function readNames() {
@@ -529,7 +579,9 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
       if (whose === who) {
         asking = null;
         working = false;
+        answered = null;
         take(next, asked, true);
+        answered = { party: next.party, until: Date.now() + SETTLE };
         then();
       }
     } finally {
@@ -557,11 +609,15 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     }
   }
 
-  /** Start the party for a haul or join it, for the section that shows the haul. Returns what to say about sharing. */
-  async function forHaul(id) {
+  /**
+   * Start the party for a haul or join it, for the section that shows the haul. `expect` is which of the two the player
+   * agreed to, "start" or "join". Returns {party, me} from the answer, and in `more` what to say about sharing.
+   */
+  async function forHaul(id, expect) {
     if (working) throw new Error("Your party is just being changed. Try again in a moment.");
-    await change(() => call("/hauls/" + encodeURIComponent(id) + "/party", "POST", {}), () => {});
-    return sharedToo();
+    let answer;
+    await change(async () => answer = await call("/hauls/" + encodeURIComponent(id) + "/party", "POST", { expect }), () => {});
+    return { party: answer?.party ?? null, me: answer?.me, more: sharedToo() };
   }
 
   /**
@@ -627,10 +683,11 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     account = next.account;
     if (next.identity && next.identity !== who) {
       who = next.identity;
-      accounts = asking = naming = heard = null;
+      accounts = asking = naming = heard = answered = null;
       readAt = -Infinity;
       namesFailed = whole = false;
       missed = "";
+      held = [];
       stopFailed = null;
       sharing.forget();
       hiding.forget();
@@ -639,6 +696,8 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     if (next.open !== open) {
       open = next.open;
       missed = "";
+      if (!open && held.length) announceHauls(held);
+      if (!open) held = [];
       void poll();
     }
     if (next.shown !== shown) {
@@ -648,8 +707,9 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
       // Names and ranks may have changed since.
       readAt = -Infinity;
       if (shown) accounts = null;
-      tell(shown ? missed : "");
+      tell(shown ? [missed, stillFlown(held).length && flownText(stillFlown(held))].filter(Boolean).join(" ") : "");
       missed = "";
+      if (shown) held = [];
     }
     draw();
     void readNames();
@@ -737,5 +797,12 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
   document.addEventListener("visibilitychange", () => void poll());
   void poll();
 
-  return { show, news: () => news, forHaul };
+  return {
+    show, news: () => news, forHaul,
+    /** Ask for the news now. */
+    look: () => poll(),
+    /** Now, to tell with knows() whether the news on show was asked for after it. */
+    mark: () => count,
+    knows: (mark) => asOf > mark,
+  };
 }

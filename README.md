@@ -124,7 +124,7 @@ Stops that you mark on the community's web page, for example on your phone, are 
 
 If you hold a part that isn't in your plan, such as one you claimed on the web page, the app offers it under **Missions**: **Add to plan**, or **Not now**, after which this browser doesn't ask about that part again. You can still add it under **Hauls**.
 
-Whoever posted a haul, and everybody with a part of it, can choose **Start a party for this haul** on it, or join the one that has started, without a code. If you lead a party already, it becomes the one for the haul as well. The others with a part are told that there is a party and how many are in it, but not who. That's so even if you appear offline, and the app asks before you start one then. This needs a community server with version 0.9.0 or newer.
+Whoever posted a haul, and everybody with a part of it, can choose **Start a party for this haul** on it, or join the one that has started, without a code. If you lead a party already, it becomes the one for the haul as well, and its members are told. The others with a part are told that there is a party and how many are in it, but not who. That's so even if you appear offline, and the app asks before you start one then. This needs a community server with version 0.9.0 or newer.
 
 - **What is sent when you post:** the mission's title, your note, the places, cargo and boxes of each part, which parts are yours, which stops of those are done, and the game's IDs of the contract, so that apps recognize it. Afterwards, the app sends which parts you claim and which of their stops you complete. All members see it, with your name.
 - **What is never sent:** what the mission pays, your balance and earnings, your ship, where you are, and the rest of your plan.

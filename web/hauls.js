@@ -792,55 +792,56 @@ export function followNews(plan, news, newId, before = news) {
 /** Whether it is the game, and not only the player, that says a stop is done. */
 const isDoneInGame = (mission, stop) => isLogged(stop) || mission.log?.ended === "complete";
 
+/** Whether a stop is still to be marked again, see followMarks. */
+export const isTickDue = (plan, server) => [...plan.missions, ...Object.values(plan.splits ?? {})]
+  .some((mission) => (mission.haul?.server ?? server) === server && stopsOf(mission).some(({ tickAgain }) => tickAgain));
+
 /**
  * Take over the stops that were marked on another device or in a browser: `news.elsewhere` is
  * [{id, part, claim, pickups: {place: done}, deliveries}], on which the app and the community disagree although nothing
- * was done here. Returns {plan, marks}, with [{claim, title, role, location, done, logged}] for what is new to this plan.
+ * was done here. It has to go by the plan as it is here. Returns {plan, marks}, with
+ * [{claim, title, role, location, done, logged}] for what is new to this plan.
  *
  * The game has the last word. A stop that it says is done is only undone until the app has seen that, which is when an
  * answer doesn't list it any more. Being marked again then counts as this device's doing, so the community hears of it
- * as well. Otherwise the two would disagree for ever. `before` is the answer before that.
+ * as well. Otherwise the two would disagree for ever. Until then the stop has `tickAgain`, so that any page that shows
+ * the plan can finish this, also if the one that began is closed.
  */
-export function followMarks(plan, news, before = null) {
+export function followMarks(plan, news) {
   const marks = new Map();
   if (news?.state !== "ready") return { plan, marks: [] };
-  const entry = (answer, haul) => haul?.server === news.server && answer?.server === news.server &&
-    answer.elsewhere?.find(({ id, part, claim }) => id === haul.id && part === haul.part && claim === haul.claim) || null;
   let changed = false;
-  const follow = (mission, mark) => {
-    const [now, was] = [entry(news, mission.haul), entry(before, mission.haul)];
-    if (!now && !was) return mission;
+  /** `whole` for what a mission was before it was split, on which nothing is marked that wasn't. */
+  const follow = (mission, whole, mark = () => {}) => {
+    const { haul } = mission;
+    if (haul && haul.server !== news.server) return mission;
+    const entry = haul && news.elsewhere?.find(({ id, part, claim }) => id === haul.id && part === haul.part && claim === haul.claim);
     let next = mission;
     for (const [role, key] of ROLES) {
-      const stops = mission[key].map((stop) => {
-        const { location } = stop;
-        const told = now?.[key]?.[location];
-        const again = typeof told !== "boolean" && was?.[key]?.[location] === false && isDoneInGame(mission, stop);
-        const done = again || told;
-        if (typeof done !== "boolean" || done === Boolean(stop.completed)) return stop;
-        if (!again) mark(mission, role, stop, done);
-        return { ...stop, completed: done };
+      const stops = (mission[key] ?? []).map((stop) => {
+        const { tickAgain, ...rest } = stop;
+        const told = entry?.[key]?.[stop.location];
+        if (typeof told === "boolean" && told !== Boolean(stop.completed) && !(whole && told)) {
+          mark(role, stop, told);
+          return { ...rest, completed: told, ...!told && isDoneInGame(mission, stop) && { tickAgain: true } };
+        }
+        // Somebody may have marked it meanwhile, and what is done after that is theirs.
+        return !tickAgain || told === false && !stop.completed ? stop : { ...rest, completed: true };
       });
       if (stops.some((stop, index) => stop !== mission[key][index])) next = { ...next, [key]: stops };
     }
     changed ||= next !== mission;
     return next;
   };
-  const missions = plan.missions.map((mission) => follow(mission, ({ haul: { claim }, title }, role, stop, done) => {
+  const missions = plan.missions.map((mission) => follow(mission, false, (role, stop, done) => {
+    const { haul: { claim }, title } = mission;
     const logged = !done && isDoneInGame(mission, stop);
     // Every trip of a part has a stop of its own there, which is one for the community.
     const key = JSON.stringify([claim, role, stop.location]);
     if (!marks.has(key) || logged) marks.set(key, { claim, title: title.replace(/ \(trip \d+ of \d+\)$/, ""), role, location: stop.location, done, logged });
   }));
   // What was done before a mission was split stays done when its trips are joined, unless that is undone there too.
-  const undone = (stops, key, haul) => stops.map((stop) => stop.completed && entry(news, haul)?.[key]?.[stop.location] === false ? { ...stop, completed: false } : stop);
-  const splits = Object.fromEntries(Object.entries(plan.splits ?? {}).map(([id, whole]) => {
-    if (!entry(news, whole.haul)) return [id, whole];
-    const [pickups, deliveries] = ROLES.map(([, key]) => undone(whole[key], key, whole.haul));
-    if (![...pickups, ...deliveries].some((stop, index) => stop !== stopsOf(whole)[index])) return [id, whole];
-    changed = true;
-    return [id, { ...whole, pickups, deliveries }];
-  }));
+  const splits = Object.fromEntries(Object.entries(plan.splits ?? {}).map(([id, whole]) => [id, follow(whole, true)]));
   return { plan: changed ? { ...plan, missions, splits } : plan, marks: [...marks.values()] };
 }
 

@@ -509,8 +509,8 @@ export function browserStorage() {
  * Keep this page's plan and the server's plan the same.
  *
  * `read()` returns the plan on the page and `apply(plan)` replaces it. Call `start()` once the page shows
- * its saved plan, `push()` after every local change, `pushNow()` if one can't wait, and `hide()` and `show()` as
- * the page is hidden and shown.
+ * its saved plan, `push()` after every local change, `pushNow()` if the server has to see one, and `hide()` and `show()`
+ * as the page is hidden and shown. `saved()` tells which revision the page shows, or null while it differs from it.
  */
 export function createPlanSync({
   paired = false, read, apply, onStatus = () => {}, storage = browserStorage(), storageKey = STORAGE_KEY,
@@ -529,6 +529,10 @@ export function createPlanSync({
   let applying = false;
   let running = false;
   let due = false;
+  // A plan that the server has to see before what was changed since.
+  let first = null;
+  // The plan that was sent last, until it is known whether the server has it.
+  let unsure = null;
   let failures = 0;
   let recentPushes = 0;
   let pushTimer = null;
@@ -618,6 +622,7 @@ export function createPlanSync({
     if (!same(plan, pagePlan())) install(plan);
     if (isChanged()) {
       due = true;
+      endPause?.();
       interruptWait?.();
       void run();
     }
@@ -665,8 +670,13 @@ export function createPlanSync({
 
   /** Bring the server's plan to the page, keeping what changed here in the meantime. */
   function receive({ revision: next, plan }) {
+    // It did arrive, though its answer didn't. What was changed since is a change to that.
+    if (unsure && plan && same(tidy(plan), unsure)) base = unsure;
+    unsure = null;
     if (plan) {
       const shown = pagePlan();
+      if (first) first = mergePlans(base, first, plan);
+      if (first && same(first, tidy(plan))) first = null;
       // Another browser may have started the shared plan before the player added anything to it.
       // Then the missions kept here are the ones to go on with, rather than being emptied too.
       if (unshared && !plan.missions?.length) base = copy(plan);
@@ -687,8 +697,9 @@ export function createPlanSync({
   async function send() {
     clearPushTimers();
     due = false;
-    const sent = currentPlan();
-    if (!same(sent, pagePlan())) install(sent);
+    const sent = first ?? currentPlan();
+    if (!first && !same(sent, pagePlan())) install(sent);
+    unsure = sent;
     const body = JSON.stringify({ base: revision, plan: sent });
     recentPushes++;
     timers.setTimeout(() => recentPushes--, BUSY_WINDOW_MS);
@@ -700,11 +711,12 @@ export function createPlanSync({
       checkAnswer(answer);
       if (answer.status === 409) {
         receive(answer.body);
-        due ||= isChanged();
+        due ||= Boolean(first) || isChanged();
         return;
       }
       // Anything the player changed since then differs from what was sent, so it goes out next.
       base = sent;
+      first = unsure = null;
       unshared = false;
       revision = answer.body.revision;
       serverIsEmpty = false;
@@ -730,9 +742,10 @@ export function createPlanSync({
     if (answer.body.revision !== known) {
       receive(answer.body);
       if (isChanged() && !pushTimer && !due) schedulePush();
-    } else if (wait && quick) {
+    } else {
+      unsure = null;
       // The companion answers at once while it is closing.
-      await pause(1000);
+      if (wait && quick) await pause(1000);
     }
   }
 
@@ -747,7 +760,7 @@ export function createPlanSync({
     });
   }
 
-  const canSend = () => revision !== null && due && (serverIsEmpty ? !paired : isChanged());
+  const canSend = () => revision !== null && due && (serverIsEmpty ? !paired : Boolean(first) || isChanged());
 
   /** Do one thing at a time: send what is due, or else wait for news while the page is visible. */
   async function run() {
@@ -814,16 +827,23 @@ export function createPlanSync({
     report(phase, message, changed);
   }
 
-  /** Send a local change without waiting for more, so that the server sees it even if it is taken back right after. */
+  /** Send a local change without waiting for more. The server sees it even if it is taken back before it got there. */
   function pushNow() {
-    if (pushTimer && !stopped) flush();
+    if (!started || stopped || !isChanged()) return;
+    first ??= currentPlan();
+    flush();
+  }
+
+  /** The revision that the page shows, or null while something was changed that the server may not have. */
+  function saved() {
+    return !started || first || unsure || isChanged() ? null : revision;
   }
 
   /** The page is hidden or closing: send what is left and stop holding a connection. */
   function hide() {
     hidden = true;
     if (!started || stopped) return;
-    pushNow();
+    if (pushTimer) flush();
     interruptWait?.();
   }
 
@@ -844,5 +864,5 @@ export function createPlanSync({
     answered();
   }
 
-  return { start, push, pushNow, hide, show, stop };
+  return { start, push, pushNow, saved, hide, show, stop };
 }

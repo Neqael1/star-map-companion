@@ -278,7 +278,10 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
     root: $("community-hauls"), dialog: $("post-dialog"), call, settled: keepFocus, plan, offers, storage,
     party: {
       news: () => live.news(),
-      forHaul: (id) => live.forHaul(id),
+      forHaul: (id, expect) => live.forHaul(id, expect),
+      look: () => live.look(),
+      mark: () => live.mark(),
+      knows: (mark) => live.knows(mark),
       show() {
         section = "online";
         render();
@@ -298,7 +301,8 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
   });
   const live = createCommunityLive({
     root: $("community-live"), opener: open, call, changed: () => status && render(), settled: keepFocus, locate, onMap,
-    haulTitle: (id) => hauls.titleOf(id), openHaul: (id) => hauls.open(id), heard: () => hauls.partyChanged(),
+    haulTitle: (id) => hauls.titleOf(id), lookForHauls: () => hauls.look(), openHaul: (id) => hauls.open(id), heard: () => hauls.partyChanged(),
+    announce: (news) => plan.tell(news),
     showPlace(id) {
       dialog.close();
       showPlace(id);

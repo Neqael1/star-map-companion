@@ -64,7 +64,7 @@ The flight plan lists the mission, commodity, and quantity for each pickup or de
 
 ## Plan cargo loading
 
-Select your ship in **Cargo**, or leave **Use the ship I'm flying** on and let the game connection choose it when you take the controls. If cargo is recorded aboard another ship, the app asks before switching. A ship you choose yourself stays chosen until you fly a different one.
+Select your ship in **Cargo**, or leave **Use the ship I'm flying** on and let the game connection choose it when you take the controls. If cargo is recorded aboard another ship, the app asks before switching. A ship you choose yourself stays chosen until you fly a different one. The game may not say which module a ship has: choose the RSI Galaxy or the Aurora Mk II with its cargo module yourself, and it stays chosen for that ship, also as its hologram under **Status**.
 
 With a ship selected, the route never collects more than it can carry when an order that manages this can be found. Follow each pickup's suggested bay assignments in the flight plan. Each assignment includes the commodity, SCU, and delivery stop, and the delivery shows which bays to unload. The bay list shows assigned cargo currently aboard and what the next stop changes. The plan frees space after each delivery and flags cargo whose destination, amount, or capacity needs review. Mark a pickup complete to keep its bay assignments as the route updates.
 

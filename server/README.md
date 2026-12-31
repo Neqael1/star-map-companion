@@ -283,7 +283,12 @@ members then see who else is online, and can form a party of up to 50 with a cod
 characters. A browser never counts as online. The leader of a party can divide it into up
 to 10 squads and choose who leads each. Everybody can change their own squad.
 
-Since version 0.10.0 of the server, **nothing that the game itself says about a player is
+Each member can show the party a **card** with the ship they fly and how they are doing, such
+as "need help" or "repairing". Players choose both themselves in the app, and nothing of it
+comes from the game. A card stays while its player is in the party, also through a short break
+of the connection, and is gone with leaving it. This works from version 0.10.0 of the server on.
+
+Since the same version, **nothing that the game itself says about a player is
 shared with others**. Before, the members of a party could show each other which ship they
 control and where they are. That is switched off for now, because the terms for the game's
 telemetry don't say clearly whether players may share it with each other, even if all of them
@@ -292,12 +297,12 @@ it from every app, and shows nobody any of it. Apps from 0.10.0 to 0.13.0 in whi
 it turned on say "Your party doesn't see them yet. Trying…", and ask again every 15 minutes.
 
 The server knows who is connected, since when, who is in which party and squad, which
-hauls a party is for and whom its leader removed. It holds this in
-memory only: it isn't in the database, the backups, the activity log or the server's log,
+hauls a party is for, whom its leader removed, and the latest card of each member. It holds
+this in memory only: it isn't in the database, the backups, the activity log or the server's log,
 so not even owners can look it up later. Restarting or updating the server ends all
 parties. The apps connect again by themselves, most within seconds and all within a few minutes.
 
-The squads and who is in a party are only told to the members of that
+The cards, the squads and who is in a party are only told to the members of that
 party. Nobody else is, whatever their rank, and nothing shows them that something has changed.
 The one exception is the [party of a haul](#a-party-for-a-haul): that there is one, and how
 many are in it, is also told to whoever posted the haul and to those who have a part of it.
@@ -316,6 +321,8 @@ many are in it, is also told to whoever posted the haul and to those who have a 
   somebody gives the party a new code.
 - Everybody can change squads 120 times in a row, and then once every five seconds. That is
   plenty for sorting a full party.
+- Everybody can change their card 20 times in a row, and then once every two seconds. It can
+  always be taken away.
 - Signing out, being removed and deleting the account end all of it at once. After a new
   password the player has to sign in again, and keeps the place in the party meanwhile.
 
@@ -712,7 +719,7 @@ After a restore:
 All members see each other's name, rank and when they joined, who is an owner, and all
 [hauls](#hauls) with the names of who posted them and who has their parts. In the app they
 also see who is online, except for members who chose to appear offline. The
-members of one party see each other's squad.
+members of one party see each other's squad and card.
 Whoever posted a haul or has a part of it sees whether it has a party and how many are in it.
 
 The pages for browsers set three cookies, all only for signing in: one for the way to
@@ -733,8 +740,9 @@ Each guess takes a lot of memory and time, which protects good passwords but not
 So keep the backups as private as the database, and if a copy does get out, have everyone
 with a private account change their password, also wherever else they use the same.
 
-Not stored: who is online or was, parties and squads, which haul a party is for, email addresses, passwords themselves,
-IP addresses, messages, or anything from the game except the [hauls](#hauls) that members post. IP addresses are held in memory for the limits on requests and on
+Not stored: who is online or was, parties, squads and cards, which haul a party is for, email
+addresses, passwords themselves, IP addresses, messages, or anything from the game except the
+[hauls](#hauls) that members post. IP addresses are held in memory for the limits on requests and on
 wrong passwords, for an hour or two at most. Access to the player's Discord account is
 given back right after reading the ID and name. [Feedback reports](#9-feedback-reports) are held in
 memory only until they are passed on. What is in them is stored in your repository at GitHub, where

@@ -82,7 +82,7 @@ async fn the_poster_and_whoever_has_a_part_meet_in_one_party_as_agreed() {
     };
     let code = party["code"].as_str().unwrap().to_owned();
     let mut agreed = json!({
-        "code": code, "leader": bo.id, "hauls": [haul["id"]], "squads": [],
+        "code": code, "leader": bo.id, "hauls": [haul["id"]], "squads": [], "cards": true,
         "members": [member(bo, "player1")],
     });
     assert_eq!(party, agreed);

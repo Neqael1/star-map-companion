@@ -953,6 +953,13 @@ fn the_largest_party_fits_into_a_line_that_the_app_reads() {
             .hub
             .share(&member.account, &member.session, status, now)
             .unwrap();
+        let slug = "x".repeat(64);
+        let card = json!({ "ship": { "id": slug, "name": widest(80) }, "state": slug });
+        let card: Card = serde_json::from_value(card).unwrap();
+        let shown = card.checked().unwrap();
+        let at = 4_000_000_000;
+        let shown = clock.hub.show_card(&member.account, shown, at, now);
+        shown.unwrap();
     }
     // For as many hauls as it can be, and with a part of all there can be, each
     // with a party.

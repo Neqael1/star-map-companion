@@ -19,6 +19,7 @@ pub enum Problem {
     HaulClosed,
     HaulChanged,
     PartyChanged,
+    NoParty,
     WrongPassword,
     ResetInvalid,
     SignedOut,
@@ -98,6 +99,7 @@ impl Problem {
                 "party_changed",
                 "This haul's party has just changed. Look again first.",
             ),
+            Self::NoParty => (StatusCode::CONFLICT, "no_party", "You aren't in a party."),
             // The same whether or not there is such a username.
             Self::WrongPassword => (
                 StatusCode::FORBIDDEN,

@@ -1,6 +1,7 @@
 //! Who is online and who is in which party. Nothing here waits or reads the
 //! clock: every step is told what time it is.
 
+mod cards;
 mod hauls;
 mod squads;
 mod status;
@@ -18,8 +19,9 @@ use tokio::{
     time::Instant,
 };
 
-pub use self::{hauls::Expected, status::Status};
+pub use self::{cards::Card, hauls::Expected, status::Status};
 use self::{
+    cards::ShownCard,
     hauls::{ForHaul, HaulParty},
     squads::Squad,
 };
@@ -56,6 +58,8 @@ type SquadChanges = Allowance<120, 5>;
 /// How often a member may start or enter the party of a haul. Whoever the haul
 /// concerns is told each time, also outside of the party.
 type HaulParties = Allowance<10, 10>;
+/// How often a member may show their party another card.
+type Cards = Allowance<20, 2>;
 
 type Id = Arc<str>;
 
@@ -214,6 +218,7 @@ struct InParty {
     id: Id,
     name: String,
     squad: Option<Id>,
+    card: Option<Arc<ShownCard>>,
 }
 
 impl InParty {
@@ -222,6 +227,7 @@ impl InParty {
             id,
             name,
             squad: None,
+            card: None,
         }
     }
 }
@@ -246,6 +252,8 @@ pub struct ShownMember {
     online: bool,
     squad: Option<Id>,
     status: Option<Arc<Status>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    card: Option<Arc<ShownCard>>,
 }
 
 /// A party as its members see it.
@@ -256,6 +264,8 @@ pub struct ShownParty {
     /// Those it is for.
     hauls: Vec<Id>,
     squads: Vec<Squad>,
+    /// Tells apps that this server takes cards.
+    cards: bool,
     members: Vec<ShownMember>,
 }
 
@@ -304,6 +314,7 @@ pub struct Hub {
     statuses: Statuses,
     squad_changes: SquadChanges,
     haul_parties: HaulParties,
+    cards: Cards,
     /// Numbers streams and parties.
     count: u64,
     /// The revision of all hauls.
@@ -351,6 +362,7 @@ impl Hub {
         self.statuses.settle(now);
         self.squad_changes.settle(now);
         self.haul_parties.settle(now);
+        self.cards.settle(now);
     }
 
     /// When time alone will change something. Only right after `settle`.
@@ -557,12 +569,14 @@ impl Hub {
             online: online(&member.id),
             squad: member.squad.clone(),
             status: status(&member.id),
+            card: member.card.clone(),
         });
         ShownParty {
             code: party.code.clone(),
             leader: party.leader.clone(),
             hauls: party.hauls.iter().map(|haul| haul.id.clone()).collect(),
             squads: party.squads.clone(),
+            cards: true,
             members: members.collect(),
         }
     }

@@ -35,7 +35,7 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 
-use self::hub::{Expected, Hub, Opened, ShownParty, State as Told, Status, Who};
+use self::hub::{Card, Expected, Hub, Opened, ShownParty, State as Told, Status, Who};
 use crate::{
     caller::Caller,
     problem::Problem,
@@ -206,6 +206,8 @@ impl Live {
 pub const HERE: &str = "/v1/live/here";
 /// Where an app says which ship the player controls and where they are.
 pub const STATUS: &str = "/v1/live/status";
+/// Where an app says what the player wants their party to know.
+pub const CARD: &str = "/v1/live/card";
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -213,6 +215,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/v1/live", get(watch_live).head(async || Problem::NotFound))
         .route(HERE, post(still_here))
         .route(STATUS, put(set_status))
+        .route(CARD, put(set_card))
         .route("/v1/live/visible", put(set_visible))
         .route("/v1/party", post(make_party).delete(leave_party))
         .route("/v1/party/join", post(join_party))
@@ -481,6 +484,34 @@ async fn set_status(
         Some(status) => hub.share(&account, &session, status, Instant::now())?,
         None => hub.stop_sharing(&account, &session),
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct NewCard {
+    #[serde(deserialize_with = "given")]
+    card: Option<Card>,
+}
+
+/// Never written down either.
+async fn set_card(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    request: Request,
+) -> Result<StatusCode, Problem> {
+    app.may_ask(caller, |_| Ok(())).await?;
+    if matches!(caller, Caller::Web(_)) {
+        return Err(NOT_FOR_BROWSERS);
+    }
+    let NewCard { card } = body(request).await?;
+    let card = card.map(Card::checked).transpose()?.flatten();
+    let (live, at) = (app.store().live().clone(), app.now() / 1000);
+    // The database is held meanwhile, so the session can't end before this.
+    app.signed_in(caller, move |_, account, _| {
+        let mut hub = live.hub();
+        hub.show_card(&account.id, card, at, Instant::now())
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

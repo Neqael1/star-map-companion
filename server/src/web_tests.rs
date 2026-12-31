@@ -1020,8 +1020,10 @@ async fn nobody_is_waited_for_long() {
         let answer = send("POST /v1/invites", token).await;
         assert_eq!(answer, (status, error.into(), 0));
     }
-    let answer = send("POST /v1/hauls/a/party", STATE).await;
-    assert_eq!(answer, (401, "signed_out".into(), 0));
+    for what in ["POST /v1/hauls/a/party", "PUT /v1/live/card"] {
+        let answer = send(what, STATE).await;
+        assert_eq!(answer, (401, "signed_out".into(), 0), "{what}");
+    }
     // Not the code of a request that is wrong: this one can be sent again.
     for (what, token, seconds) in [
         ("POST /v1/invites", &*owner, 5),
@@ -1031,6 +1033,7 @@ async fn nobody_is_waited_for_long() {
         ("PUT /v1/hauls/a/parts/b/progress", &member, 5),
         ("DELETE /v1/hauls/a/parts/b/claim", &member, 5),
         ("POST /v1/hauls/a/party", &member, 5),
+        ("PUT /v1/live/card", &member, 5),
     ] {
         let answer = send(what, token).await;
         assert_eq!(answer, (408, "too_slow".into(), seconds), "{what}");
@@ -1210,6 +1213,8 @@ async fn nothing_secret_is_written_down() {
     }
 }
 
+#[path = "web_board_tests.rs"]
+mod board;
 #[path = "web_feedback_tests.rs"]
 mod feedback;
 #[path = "web_hauls_tests.rs"]

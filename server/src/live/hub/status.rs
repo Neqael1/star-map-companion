@@ -116,7 +116,7 @@ impl Hub {
     }
 
     /// Wake the streams of this party's members, and no others.
-    fn tell_party(&self, number: u64) {
+    pub(super) fn tell_party(&self, number: u64) {
         let members = self.parties.get(&number).into_iter();
         let members = members.flat_map(|party| &party.members);
         let members = members.filter_map(|member| self.members.get(&member.id));

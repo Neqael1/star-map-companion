@@ -10,7 +10,7 @@ use super::{
 use crate::live::SHARED_TELEMETRY;
 
 /// The delay within which changes are told together, and some more.
-const SOON: Duration = Duration::from_millis(500);
+pub const SOON: Duration = Duration::from_millis(500);
 
 fn in_a_ship(place: &[&str]) -> Value {
     json!({
@@ -38,7 +38,7 @@ impl Community {
     }
 
     /// Make a squad and return its ID.
-    async fn new_squad(&self, by: &Person, name: &str) -> String {
+    pub async fn new_squad(&self, by: &Person, name: &str) -> String {
         let body = json!({ "name": name });
         let answer = self.party(by, "POST", "/squads", body).await;
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
@@ -58,7 +58,7 @@ impl Community {
     }
 
     /// Everybody's app is connected and in one party, which the first leads.
-    async fn all_in_a_party(&self, people: &[&Person]) -> (Vec<Connected>, String) {
+    pub async fn all_in_a_party(&self, people: &[&Person]) -> (Vec<Connected>, String) {
         let mut connected = Vec::new();
         for person in people {
             connected.push(self.connect(person).await);
@@ -110,7 +110,7 @@ async fn a_party_sees_ships_places_and_squads_as_agreed() {
             "id": person.id, "name": name, "online": true, "squad": squad, "status": status,
         })
     };
-    let party = |squads: Value, members: [Value; 2]| json!({ "code": code, "leader": ada.id, "hauls": [], "squads": squads, "members": members });
+    let party = |squads: Value, members: [Value; 2]| json!({ "code": code, "leader": ada.id, "hauls": [], "squads": squads, "cards": true, "members": members });
     let expected = party(
         json!([
             { "id": red, "name": "Red", "lead": null },
@@ -472,6 +472,9 @@ async fn what_is_shared_is_never_written_down() {
     community.new_squad(ada, "Red").await;
     community.share(bo, in_a_ship(&["Lorville"])).await;
     community.share(bo, Value::Null).await;
+    community
+        .show(ada, json!({ "ship": null, "state": "ready" }))
+        .await;
     assert_eq!(written(), before);
 }
 
@@ -515,7 +518,7 @@ async fn sharing_too_often_is_refused_and_uses_up_nothing_else() {
 }
 
 /// Read whatever is still to come of what has happened.
-async fn settled(stream: &mut Stream) {
+pub async fn settled(stream: &mut Stream) {
     while tokio::time::timeout(SECOND * 3, stream.state())
         .await
         .is_ok()

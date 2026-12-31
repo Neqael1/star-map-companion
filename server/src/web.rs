@@ -133,7 +133,8 @@ impl App {
             other_limit: Limiter::new(OTHER_CLIENT, OTHER_NETWORK),
             here_limit: Limiter::new(HERE_CLIENT, HERE_NETWORK),
             // The same apps, just as many, and again apart: one may tell of a new
-            // place every few seconds. What an account may do is limited too.
+            // place or a new card every few seconds. What an account may do is
+            // limited too.
             status_limit: Limiter::new(HERE_CLIENT, HERE_NETWORK),
             discord_limit: Shared::new(DISCORD),
             guesses: Guesses::new(),
@@ -325,7 +326,7 @@ async fn guard(
         &app.sign_in_limit
     } else if still_here {
         &app.here_limit
-    } else if path == live::STATUS {
+    } else if matches!(path, live::STATUS | live::CARD) {
         &app.status_limit
     } else {
         &app.other_limit

@@ -309,8 +309,9 @@ pub struct Last {
     /// What the server itself last said about the player, while `news` already
     /// has what it accepted since.
     said: Option<Option<Whereabouts>>,
-    /// Of those in the party who share them. They come apart from the news, and
-    /// only what has changed.
+    /// All that the server has said over this connection. They come apart from
+    /// the news, and only what has changed, also for somebody who leaves the party
+    /// and is back before the server has taken theirs back.
     vitals: AllVitals,
     pub lost: Option<Instant>,
 }
@@ -822,8 +823,6 @@ async fn pass_on(community: &Community, key: &Key, stream: u64, mut lines: Lines
                 if json!(news).to_string().contains(&*key.token) {
                     break;
                 }
-                // Whoever is in the next party too is still doing the same.
-                vitals.retain(|id, _| news.member(id).is_some());
                 community.0.live.put(Last {
                     key: key.clone(),
                     stream,

@@ -264,12 +264,13 @@ async fn the_board_shows_the_vitals_of_the_others() {
     })
     .await;
 
-    // Whoever isn't in the party any more isn't shown when they are back.
-    let mut alone = party();
-    alone["members"].as_array_mut().unwrap().pop();
-    fake.say(&state_with(alone));
+    // The server says only what has changed since it last said something of
+    // somebody, even if the player has left the party and is back.
+    let last = shown(&phone).await;
+    fake.say(&state_with(json!(null)));
+    eventually("left", async || phone.board().await["party"].is_null()).await;
     renamed("XYZ789").await;
-    assert_eq!(shown(&phone).await, [nothing(), nothing()]);
+    assert_eq!(shown(&phone).await, last);
 
     // Without a connection it would soon be wrong.
     fake.say(&line(json!({"a2": hammerhead(50)})));

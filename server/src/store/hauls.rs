@@ -837,7 +837,7 @@ pub struct Progress {
     pub claim: String,
     pub pickups: Vec<bool>,
     pub deliveries: Vec<bool>,
-    /// Of the haul that this goes by. An app leaves it out: its plan has the last
-    /// word on the stops, and it asks for the others right before.
+    /// Of the haul that this goes by. Apps before 0.13.0 leave it out: they ask
+    /// how the stops are right before.
     pub version: Option<u64>,
 }

@@ -636,14 +636,14 @@ incomplete. The files in `backups` are always whole.
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.8.0 restore
+     ghcr.io/neqael1/star-map-server:0.9.0 restore
    ```
 
 3. Run the same command again with the name of the one you want at the end:
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.8.0 restore community-2026-12-27-001500.db
+     ghcr.io/neqael1/star-map-server:0.9.0 restore community-2026-12-27-001500.db
    ```
 
 4. **Start** the app.

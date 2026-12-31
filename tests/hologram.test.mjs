@@ -335,6 +335,17 @@ test("a model that can't be had rejects, still shows something, and is tried aga
   stage.destroy();
 });
 
+test("a ship without a model has the plain shape, and nothing is asked for", async (t) => {
+  const page = fakePage(t), stage = createHologramStage({ renderer: "2d" }), canvas = page.canvas();
+  const tile = stage.add(canvas, { model: null, layout: "quadrant" });
+  page.show(canvas);
+  await tile.ready;
+  page.pass(100);
+  assert.ok(page.filled > 0);
+  assert.deepEqual(page.fetched, []);
+  stage.destroy();
+});
+
 test("a removed tile and a destroyed stage leave nothing behind", async (t) => {
   const page = fakePage(t), stage = createHologramStage({ renderer: "2d" }), [a, b] = [page.canvas(), page.canvas()];
   const tiles = [a, b].map((canvas) => stage.add(canvas, { model: "/models/cutter.glb", interactive: true }));

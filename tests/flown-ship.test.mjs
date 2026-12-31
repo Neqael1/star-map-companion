@@ -27,6 +27,23 @@ test("only ships that share a hull have the same class", () => {
   assert.equal(flownShip(ships, vehicle("RSI_Aurora_Mk2"), "aurora-2-cargo").id, "aurora-2-cargo");
 });
 
+test("a chosen module stays when the game only tells the ship, but not another ship with a longer name", () => {
+  assert.equal(flownShip(ships, vehicle("RSI_Galaxy"), "galaxy-cargo").id, "galaxy-cargo");
+  assert.equal(flownShip(ships, vehicle("", "RSI Galaxy"), "galaxy-cargo").id, "galaxy-cargo");
+  assert.equal(flownShip(ships, vehicle("RSI_Galaxy"), "polaris").id, "galaxy-base");
+  assert.equal(flownShip(ships, vehicle("RSI_Galaxy_TEMP_Cargo"), "galaxy-base").id, "galaxy-cargo", "told by the game");
+  assert.equal(flownShip(ships, vehicle("DRAK_Cutter"), "cutter-rambler").id, "cutter");
+  assert.equal(flownShip(ships, vehicle("DRAK_Cutter_Rambler"), "cutter").id, "cutter-rambler");
+});
+
+test("a ship with a module says which ship it is, also after the ships are imported again", () => {
+  const modules = ships.filter(({ module_of }) => module_of).map(({ id, module_of }) => [id, module_of]);
+  assert.deepEqual(modules, [["aurora-2-cargo", "aurora-2"], ["galaxy-cargo", "galaxy-base"]]);
+  assert.ok(modules.every(([, base]) => ships.some(({ id, module_of }) => id === base && !module_of)));
+  const script = readFileSync(new URL("../scripts/import-cargo-ships.mjs", import.meta.url), "utf8");
+  for (const [id, base] of modules) assert.ok(script.includes(id.replaceAll("-", "_") + `: "${base}"`), id);
+});
+
 test("a ship without a cargo grid, or an unknown one, is not matched", () => {
   assert.equal(flownShip(ships, vehicle("AEGS_Sabre_Raven", "Aegis Sabre Raven"), "polaris"), null);
   assert.equal(flownShip(ships, vehicle("", ""), "polaris"), null);
@@ -54,6 +71,16 @@ test("boarding switches once and leaves a later manual choice alone", () => {
   assert.equal(follow({ vehicle: null }), null);
   assert.equal(follow({ chosen: "raft" }), null, "back in the same seat");
   assert.equal(follow({ chosen: "raft", vehicle: vehicle("ARGO_MOLE") }), "switch mole");
+});
+
+test("a module chosen by hand stays through a reload, another device and other seats", () => {
+  const follow = flight({ vehicle: vehicle("RSI_Galaxy"), chosen: "" });
+  assert.equal(follow(), "switch galaxy-base");
+  assert.equal(follow({ chosen: "galaxy-cargo" }), null);
+  assert.equal(follow({ chosen: "galaxy-cargo", vehicle: vehicle("AEGS_Sabre") }), null);
+  assert.equal(follow({ chosen: "galaxy-cargo" }), null, "boarded again after the fighter");
+  assert.equal(flight({ vehicle: vehicle("RSI_Galaxy"), chosen: "galaxy-cargo", cargoAboard: true })(), null, "nor does it ask");
+  assert.equal(flight({ vehicle: vehicle("RSI_Galaxy_TEMP_Cargo"), chosen: "galaxy-base" })(), "switch galaxy-cargo");
 });
 
 test("cargo aboard another ship asks first, and a fighter changes nothing", () => {

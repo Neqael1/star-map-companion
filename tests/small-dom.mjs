@@ -84,6 +84,9 @@ class Element extends EventTarget {
     for (; node.parentElement; node = node.parentElement) if (node.hidden) return [];
     return node === document.body && !node.hidden ? [{}] : [];
   }
+  /** Where a test puts it. */
+  rect = { top: 0, bottom: 0 };
+  getBoundingClientRect() { return this.rect; }
   focus() { if (this.getClientRects().length) focused = this; }
   select() {}
   scrollIntoView() {}

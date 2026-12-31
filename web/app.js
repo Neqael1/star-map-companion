@@ -7,7 +7,7 @@ import { cargoForStop, cargoLots } from "/mission-cargo.js";
 import { buildLoadingPlan, loadingForAction, loadingLayoutForAction, pinOptions } from "/loading-plan.js";
 import { activeRun, assignRuns, clearRuns, followContract, joinParts, routeLoads, runGroups, splitMission, verifyRuns } from "/runs.js";
 import { formatAmount, parseAmount, removeEntry, setAmount, summarize } from "/earnings.js";
-import { followShip } from "/flown-ship.js";
+import { flownShip, followShip } from "/flown-ship.js";
 import { createCrateEditor, describeBoxes } from "/crate-editor.js";
 import { containerLimit, createCargoDiagram, shipGroups } from "/cargo-diagram.js";
 import { createCargoScenePanel, nameList } from "/cargo-scene-panel.js";
@@ -2454,6 +2454,7 @@ function bind() {
       showView();
     },
     trouble: showTrouble,
+    cargoShip: (vehicle, chosen = state.ship) => ships ? flownShip([...ships.values()], { class_name: vehicle.class, name: vehicle.name }, chosen)?.id : null,
     connectGame: () => $("telemetry-dialog").showModal(),
     openCommunity: () => $("open-community").click(),
     aloneChanged: (alone) => document.body.classList.toggle("board-alone", alone),

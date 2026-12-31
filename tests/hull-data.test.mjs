@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readdirSync, readFileSync } from "node:fs";
+import { flownShip } from "../web/flown-ship.js";
+import { findHull } from "../web/hulls.js";
 import { parseShipModel } from "../web/ship-model.js";
 
 const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
@@ -52,6 +54,15 @@ test("has every cargo ship under its own id, name and model", () => {
     // One ship with different modules is one class, which only the first of its hulls carries.
     assert.ok(byClass.has(game_class), id);
   }
+});
+
+test("has the same hull for a vehicle by its class and by the cargo ship that it is", () => {
+  for (const hull of hulls) for (const class_name of hull.classes) {
+    const ship = flownShip(ships, { class_name, name: hull.name }, "");
+    if (ship) assert.equal(ship.id, hull.id, class_name);
+    assert.equal(findHull(hulls, class_name), hull);
+  }
+  assert.equal(flownShip(ships, { class_name: "RSI_Galaxy", name: "RSI Galaxy" }, "galaxy-cargo").id, "galaxy-cargo");
 });
 
 test("has a sound model for every hull and no model without one", () => {

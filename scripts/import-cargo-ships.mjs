@@ -22,6 +22,9 @@ const NAMES = {
   greycat_mfc: "MFC", mule: "Mule", raft: "RAFT", retaliator: "Retaliator (cargo modules)",
 };
 
+// The same ship as another one, with a module in it. The game may report the ship without saying so.
+const MODULE_OF = { aurora_2_cargo: "aurora-2", galaxy_cargo: "galaxy-base" };
+
 // Corrections where the live game data and UEX both disagree with the source.
 const smallCube = ({ width, height, length, maxSize }) => width * height * length === 8 && !maxSize;
 const CORRECTIONS = {
@@ -80,6 +83,7 @@ function buildShip({ file, manufacturer, name, source, grids }) {
     id: file.replace("zues", "zeus").replaceAll("_", "-"),
     name: manufacturer + " " + shipName(file, name),
     manufacturer,
+    ...(MODULE_OF[file] && { module_of: MODULE_OF[file] }),
     source,
     capacity: sum(grids.map(volume)),
     orientation: grids.some(({ group }) => group) ? "Bays run from the nose to the aft, port side on the left." :

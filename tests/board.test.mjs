@@ -21,7 +21,7 @@ const memory = (kept = new Map()) => ({ kept, getItem: (key) => kept.get(key) ??
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
 /** The board as the page has it, with an app that answers a question once there is something new, and timers that only run when told. */
-async function board(first, { paired = false, storage = memory(), shown = true, stageFails = false, loads = async () => {} } = {}) {
+async function board(first, { paired = false, storage = memory(), shown = true, stageFails = false, cargoShip = () => null, loads = async () => {} } = {}) {
   const root = pageWith("status-board");
   const page = {
     root, storage, gap: shown ? 150 : 2000, revision: 1, now: { revision: 1, game: "live", me: null, party: null, card: null, shared_telemetry: false, ...first }, waiting: [], asked: [], puts: [], said: [], trouble: null, opened: 0, alone: false, shared: null, tiles: [], paused: null, down: false, locks: 0,
@@ -55,6 +55,7 @@ async function board(first, { paired = false, storage = memory(), shown = true, 
   Object.assign(document, { documentElement: { requestFullscreen: async () => { document.fullscreenElement = document.documentElement; } }, fullscreenElement: null,
     exitFullscreen: async () => { document.fullscreenElement = null; }, querySelector: () => null });
   globalThis.window = globalThis;
+  globalThis.innerHeight = 800;
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: { wakeLock: { async request() {
     page.locks += 1;
     return Object.assign(new EventTarget(), { async release() { page.locks -= 1; } });
@@ -68,7 +69,7 @@ async function board(first, { paired = false, storage = memory(), shown = true, 
     pause: () => page.paused = true, resume: () => page.paused = false,
   };
   page.board = createBoard({
-    root, storage, paired,
+    root, storage, paired, cargoShip,
     ask(path, { method = "GET", body, signal } = {}) {
       if (path === "/api/hulls") return Promise.resolve({ hulls });
       if (method === "PUT") {
@@ -139,7 +140,7 @@ screen("the player's ship is shown with every side of its shield, in words and a
 
 screen("a ship without a hologram has a plain shape and its numbers, and a ground vehicle says what isn't told", async () => {
   const page = await board({ me: flying({ name: "Nova", class: "XX_Nova" }) });
-  assert.equal(page.tiles[0].options.model, "data:,");
+  assert.equal(page.tiles[0].options.model, null);
   assert.match(page.text("board-untold"), /no hologram/);
   assert.equal(page.visible("board-shields"), true);
   await page.see({ me: flying({ name: "Tumbril Cyclone", class: "TMBL_Cyclone", kind: "ground", health: null, shields: null }) });
@@ -176,6 +177,36 @@ screen("models are read one after the other, the player's own first, and one tha
   assert.deepEqual(read().slice(2), ["/models/cyclone.glb"]);
   assert.equal(page.tiles.length, 3);
   assert.equal(page.tiles[2].states[0].tone, "warning");
+});
+
+screen("a tile that can be seen gets its model before those further down", async () => {
+  const reads = [];
+  const ship = (id) => member(id, "ready", { card: { ship: { id, name: id }, state: "ready", at: 1 } });
+  const page = await board({ me: flying(), party: party(ship("cutter"), ship("cyclone")) }, {
+    loads: (model) => new Promise((done) => reads.push({ model, done })),
+  });
+  const place = (name) => page.tile(name).querySelector(".board-tile-ship");
+  place("CUTTER").rect = { top: 900, bottom: 1000 };
+  place("CYCLONE").rect = { top: 700, bottom: 820 };
+  for (let i = 0; i < 2; i++) {
+    reads[i].done();
+    await page.loaded();
+  }
+  assert.deepEqual(reads.map(({ model }) => model), ["/models/hammerhead.glb", "/models/cyclone.glb", "/models/cutter.glb"]);
+});
+
+screen("a ship has the hologram of the module that was chosen for it, where the game doesn't tell", async () => {
+  const asked = [];
+  // The player plans with one that is a Cutter, the member chose one that is a Hammerhead.
+  const page = await board({ me: flying(), party: party(member("a", "ready", { vitals: flying({ class: "AEGS_Hammerhead" }) }), member("b", null, { vitals: flying({ class: "TMBL_Cyclone" }) })) }, {
+    cargoShip(vehicle, chosen) {
+      asked.push([vehicle.class, chosen]);
+      return chosen === undefined || chosen === "cutter" ? "cutter" : null;
+    },
+  });
+  assert.deepEqual(asked.slice(-3), [["AEGS_Hammerhead", undefined], ["AEGS_Hammerhead", "cutter"], ["TMBL_Cyclone", null]]);
+  assert.deepEqual(page.tiles.map(({ options }) => options.model), ["/models/cutter.glb", "/models/cutter.glb", "/models/cyclone.glb"]);
+  assert.deepEqual(page.puts, [], "and none of it is told to the party");
 });
 
 screen("without a ship it says why, and only the computer can connect the game", async () => {

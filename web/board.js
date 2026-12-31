@@ -13,7 +13,6 @@ const ALERT_AGAIN = 15_000; // A light that flashes is said once.
 const TIMES_EVERY = 20_000;
 const MANY = 6; // With more members, the tiles are smaller.
 const SLOW_MODEL = 3000;
-const NO_MODEL = "data:,"; // The hologram of a ship that there is no model of is a plain shape.
 const TOLD_KEY = "star-map-companion-party-trouble";
 const SHIP_KEY = "star-map-companion-card-ship";
 const TOLD_LIMIT = 50;
@@ -77,18 +76,27 @@ const looks = (vehicle, tone) => ({
   health: vehicle?.health ?? null, faces: facesOf(vehicle).length ? facesOf(vehicle) : null, warnings: vehicle?.warnings ?? [], tone: tone === "calm" ? "unknown" : tone,
 });
 
-/** Reading a ship's model holds up the page for a moment, so there is one at a time, and room for other things between. */
+const onScreen = (node) => {
+  const { top, bottom } = node.getBoundingClientRect();
+  return bottom > 0 && top < window.innerHeight;
+};
+
+/**
+ * Reading a ship's model holds up the page for a moment, so there is one at a time, and room for other things between.
+ * What the player sees comes first.
+ */
 function oneByOne() {
   const waiting = [];
   let busy = false;
-  return async (load) => {
-    waiting.push(load);
+  return async (place, load) => {
+    waiting.push({ place, load });
     if (busy) return;
     busy = true;
     while (waiting.length) {
       let timer;
+      const [next] = waiting.splice(Math.max(0, waiting.findIndex(({ place }) => onScreen(place))), 1);
       // One that doesn't come doesn't hold up the others.
-      await Promise.race([waiting.shift()(), new Promise((done) => { timer = setTimeout(done, SLOW_MODEL); })]);
+      await Promise.race([next.load(), new Promise((done) => { timer = setTimeout(done, SLOW_MODEL); })]);
       clearTimeout(timer);
       if (waiting.length) await new Promise((done) => setTimeout(done, 0));
     }
@@ -111,7 +119,7 @@ function hologram(place, load, { detail, interactive = false }) {
     /** `stage` is null until the holograms can be drawn, and stays so where they can't. */
     show(stage, hull, layout, state) {
       if (!stage) return clear();
-      const model = hull?.model ?? NO_MODEL;
+      const model = hull?.model ?? null; // Without one, it is a plain shape.
       const key = model + " " + layout;
       if (made?.key === key) {
         made.state = state;
@@ -123,7 +131,7 @@ function hologram(place, load, { detail, interactive = false }) {
       const canvas = element("canvas");
       place.append(canvas);
       place.hidden = false;
-      void load(async () => {
+      void load(place, async () => {
         if (made !== mine) return;
         tile = stage.add(canvas, { model, layout, detail, interactive });
         tile.update(mine.state);
@@ -138,10 +146,12 @@ function hologram(place, load, { detail, interactive = false }) {
  * `ask(path, options)` asks the app and throws what to say. `loadStage()` gives the holograms' stage, `storage` is the
  * browser's or null, `announce(news)` says something wherever the player is, see createNewsQueue, `open()` shows this
  * view, `trouble(number)` is told how many members need the others, and `sharedChanged(on)` whether this version of the
- * app can share what the game tells. `connectGame` and `openCommunity` lead to those windows, which a paired phone
+ * app can share what the game tells. `cargoShip(vehicle, chosen)` gives the id of the cargo ship that a vehicle is, which
+ * may be one with a module that the game doesn't tell: the one with the id `chosen`, or else the one that the player plans
+ * with. `connectGame` and `openCommunity` lead to those windows, which a paired phone
  * doesn't have.
  */
-export function createBoard({ root, ask, loadStage, storage, paired, announce, open, trouble, sharedChanged, connectGame, openCommunity, aloneChanged }) {
+export function createBoard({ root, ask, loadStage, storage, paired, announce, open, trouble, sharedChanged, cargoShip, connectGame, openCommunity, aloneChanged }) {
   const $ = (id) => root.querySelector("#" + id);
   let news = null;
   let failed = 0;
@@ -271,6 +281,13 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
     startingStage = false;
   }
 
+  /** The hull of what somebody flies, in the version that they chose if the game leaves that open. */
+  function hullOf(vehicle, chosen) {
+    if (!hulls || !vehicle) return null;
+    const id = cargoShip(vehicle, chosen);
+    return hulls.find((hull) => hull.id === id) ?? findHull(hulls, vehicle.class);
+  }
+
   /* The player's own ship */
 
   function drawSides(vehicle) {
@@ -308,7 +325,7 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
     const vehicle = news.me?.vehicle ?? null;
     const player = news.me?.player ?? null;
     const missing = shipMissing(news, paired);
-    const known = vehicle && hulls ? findHull(hulls, vehicle.class) : null;
+    const known = hullOf(vehicle);
     mark($("board-mine"), "ship", vehicle ? "yes" : "no");
     $("board-missing").hidden = !missing;
     write($("board-missing-title"), missing?.title ?? "");
@@ -399,7 +416,7 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
     const { text, tone } = memberState(member);
     const vehicle = vitals?.vehicle;
     const squad = party.squads?.find(({ id }) => id === member.squad);
-    const known = !hulls ? null : vehicle ? findHull(hulls, vehicle.class) : hulls.find(({ id }) => id === card?.ship?.id) ?? null;
+    const known = vehicle ? hullOf(vehicle, card?.ship?.id ?? null) : hulls?.find(({ id }) => id === card?.ship?.id) ?? null;
     mark(tile.node, "tone", online ? tone : "offline");
     write(tile.name, member.name ?? "A member");
     write(tile.ship, vehicle?.name || card?.ship?.name || (party.cards ? "No ship chosen" : ""));

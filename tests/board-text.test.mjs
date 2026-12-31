@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { STATES, alertsOf, bodyOf, conditionOf, flightText, hullTone, layoutOf, memberState, percent, shipMissing, sidesOf, sinceText, stateOf, storesOf, tileOrder, troubleKey, troubleText, untold, warningsOf } from "../web/board-text.js";
+import { STATES, alertsOf, bodyOf, conditionOf, facesOf, flightText, hullTone, layoutOf, memberState, percent, shipMissing, sidesOf, sinceText, stateOf, storesOf, tileOrder, troubleKey, troubleText, untold, warningsOf } from "../web/board-text.js";
 
 const member = (id, state, extra) => ({ id, name: id.toUpperCase(), online: true, me: false, card: state ? { ship: null, state, at: 1000 } : null, vitals: null, ...extra });
 const ship = (extra) => ({ name: "Gladius", class: "AEGS_Gladius", kind: "ship", health: 100, shields: { level: 100, faces: [100] }, warnings: [], ...extra });
@@ -26,7 +26,9 @@ test("a shield has the sides that the game sends", () => {
   assert.deepEqual(sidesOf([1, 1]), ["Front", "Back"]);
   assert.deepEqual(sidesOf([1, 1, 1, 1]), ["Front", "Back", "Left", "Right"]);
   assert.deepEqual([sidesOf(null), sidesOf([])], [[], []]);
-  assert.equal(layoutOf({ faces: [1, 1] }, { shield: "quadrant" }), "front-back", "the game knows better");
+  assert.equal(layoutOf(ship({ shields: { faces: [1, 1] } }), { shield: "quadrant" }), "front-back", "the game knows better");
+  assert.deepEqual(facesOf(ship({ shields: { level: 40, faces: null } })), [40]);
+  assert.deepEqual(facesOf(ship({ shields: { level: null, faces: null } })), []);
   assert.equal(layoutOf(null, { shield: "quadrant" }), "quadrant");
   assert.equal(layoutOf(null, null), null);
 });
@@ -54,7 +56,7 @@ test("food and water only show when they run low", () => {
   assert.deepEqual(rows({ hunger: 60, thirst: 26 }), [["Health", "100%", "ok"], ["Oxygen", "98%", "ok"]]);
   assert.deepEqual(rows({ hunger: 25, thirst: 10 }).slice(2), [["Food", "25%", "warning"], ["Water", "10%", "danger"]]);
   assert.deepEqual([conditionOf({ condition: "downed", seat: "pilot" }).text, conditionOf({ condition: "dead" }).text, conditionOf({ condition: "up", seat: "gunner" }).text, conditionOf({ condition: "up", seat: null }).text, conditionOf(null).text],
-    ["Downed", "Dead", "In a gunner's seat", "On foot", ""]);
+    ["Downed", "Dead", "In a gunner's seat", "", ""]);
 });
 
 test("without a ship, the board says why, and what helps", () => {
@@ -113,6 +115,7 @@ test("only warnings are worth hearing, not numbers", () => {
   assert.deepEqual(said(ship({ health: 60, shields: { faces: [90, 40, 10, 1] } })), []);
   assert.deepEqual(said(ship({ shields: { faces: [90, 40, 0, 1] }, warnings: ["missile"] })), ["Missile incoming", "Left shield down"]);
   assert.deepEqual(said(ship({ shields: { faces: [0, 0] }, health: 30 })), ["Shields down", "Hull badly damaged"]);
+  assert.deepEqual(said(ship({ shields: { faces: [0, 0] }, landed: true })), [], "only switched off");
   assert.deepEqual(said(null, { condition: "downed", oxygen: 20 }), ["Downed", "Oxygen low"]);
   assert.deepEqual(alertsOf(null), []);
 });

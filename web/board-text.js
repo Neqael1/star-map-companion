@@ -41,6 +41,12 @@ const HULL_WORN = 70;
 const known = (value) => typeof value === "number" && Number.isFinite(value);
 export const percent = (value) => known(value) ? value + "%" : "";
 
+/** How full each side of the shield is. Without its sides, what is known of all of it stands for them. */
+export const facesOf = (vehicle) => vehicle?.shields?.faces?.length ? vehicle.shields.faces : known(vehicle?.shields?.level) ? [vehicle.shields.level] : [];
+
+/** A shield that is down while the ship is landed is only switched off. */
+const downFaces = (vehicle) => vehicle?.landed ? [] : facesOf(vehicle).flatMap((face, index) => face === 0 ? [index] : []);
+
 /** The names of a shield's sides, as many as it has. The game gives front and back first. */
 export const sidesOf = (faces) => {
   if (!Array.isArray(faces) || !faces.length) return [];
@@ -48,7 +54,7 @@ export const sidesOf = (faces) => {
 };
 
 /** How the shield lies around the ship. What the game sends counts for more than what is known of the hull. */
-export const layoutOf = (shields, hull) => ({ 1: "bubble", 2: "front-back", 4: "quadrant" })[shields?.faces?.length] ?? hull?.shield ?? null;
+export const layoutOf = (vehicle, hull) => ({ 1: "bubble", 2: "front-back", 4: "quadrant" })[facesOf(vehicle).length] ?? hull?.shield ?? null;
 
 /** Every problem the panel's lights show, the urgent ones first: {id, text, tone}. */
 export const warningsOf = (vehicle) => (vehicle?.warnings ?? []).filter((id) => Object.hasOwn(WARNINGS, id))
@@ -99,7 +105,8 @@ export function bodyOf(player) {
 export function conditionOf(player) {
   if (player?.condition === "dead") return { text: "Dead", tone: "danger" };
   if (player?.condition === "downed") return { text: "Downed", tone: "danger" };
-  return { text: SEATS[player?.seat] ?? (player ? "On foot" : ""), tone: "ok" };
+  // Without a seat, they may be on foot, or somewhere that the game doesn't tell.
+  return { text: SEATS[player?.seat] ?? "", tone: "ok" };
 }
 
 /**
@@ -120,7 +127,7 @@ export function shipMissing({ game, me }, paired) {
 
 /** What the game leaves out about a vehicle that it does tell of. */
 export function untold(vehicle) {
-  if (!vehicle || known(vehicle.health) || vehicle.shields) return "";
+  if (!vehicle || known(vehicle.health) || facesOf(vehicle).length) return "";
   return vehicle.kind === "ground" ? "The game doesn't tell how ground vehicles are doing." : "The game doesn't tell how this one is doing.";
 }
 
@@ -145,7 +152,7 @@ export function memberState({ online, card, vitals }) {
     const tone = hullTone(vitals.vehicle.health);
     if (first) return { text: first.text, tone: first.tone };
     if (tone === "danger") return { text: "Badly damaged", tone };
-    if (vitals.vehicle.shields?.faces?.some((face) => face === 0)) return { text: "Shields down", tone: "warning" };
+    if (downFaces(vitals.vehicle).length) return { text: "Shields down", tone: "warning" };
     if (tone === "warning") return { text: "Damaged", tone };
   }
   if (state) return { text: state.name, tone: state.tone };
@@ -189,10 +196,11 @@ export const troubleKey = ({ id, me, card }) => !me && stateOf(card)?.said ? id 
 export function alertsOf(me) {
   const vehicle = me?.vehicle;
   const alerts = warningsOf(vehicle).map(({ id, text }) => ({ id, text }));
-  const faces = vehicle?.shields?.faces ?? [];
+  const faces = facesOf(vehicle);
+  const down = downFaces(vehicle);
   const names = sidesOf(faces);
-  if (faces.length && faces.every((face) => face === 0)) alerts.push({ id: "face", text: "Shields down" });
-  else faces.forEach((face, index) => { if (face === 0) alerts.push({ id: "face" + index, text: names[index] + " shield down" }); });
+  if (down.length && down.length === faces.length) alerts.push({ id: "face", text: "Shields down" });
+  else alerts.push(...down.map((index) => ({ id: "face" + index, text: names[index] + " shield down" })));
   if (hullTone(vehicle?.health) === "danger") alerts.push({ id: "hull", text: "Hull badly damaged" });
   const condition = conditionOf(me?.player);
   if (condition.tone === "danger") alerts.push({ id: "condition", text: condition.text });

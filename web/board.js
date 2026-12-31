@@ -1,6 +1,6 @@
 // The status board: the player's own ship and body as the game tells them, what the party's members say of themselves,
 // and what the player tells the party.
-import { STATES, alertsOf, bodyOf, conditionOf, flightText, hullTone, layoutOf, levelTone, memberState, percent, shipMissing, sidesOf, sinceText, stateOf, storesOf, tileOrder, troubleKey, troubleText, untold, warningsOf } from "./board-text.js";
+import { STATES, alertsOf, bodyOf, conditionOf, facesOf, flightText, hullTone, layoutOf, levelTone, memberState, percent, shipMissing, sidesOf, sinceText, stateOf, storesOf, tileOrder, troubleKey, troubleText, untold, warningsOf } from "./board-text.js";
 import { findHull, hullChoices } from "./hulls.js";
 import { createLocationPicker } from "./location-picker.js";
 
@@ -12,6 +12,7 @@ const HELD = 5000; // For this long after the pointer or a finger moved over the
 const ALERT_AGAIN = 15_000; // A light that flashes is said once.
 const TIMES_EVERY = 20_000;
 const MANY = 6; // With more members, the tiles are smaller.
+const SLOW_MODEL = 3000;
 const NO_MODEL = "data:,"; // The hologram of a ship that there is no model of is a plain shape.
 const TOLD_KEY = "star-map-companion-party-trouble";
 const SHIP_KEY = "star-map-companion-card-ship";
@@ -71,14 +72,37 @@ function gauge(name, className) {
   };
 }
 
-/** One hologram on the page. It is made anew for another ship or another kind of shield. */
-function hologram(place, { detail, interactive = false }) {
+/** What a hologram shows of a vehicle. Without one, it is only the hull, in the colour of what was pressed. */
+const looks = (vehicle, tone) => ({
+  health: vehicle?.health ?? null, faces: facesOf(vehicle).length ? facesOf(vehicle) : null, warnings: vehicle?.warnings ?? [], tone: tone === "calm" ? "unknown" : tone,
+});
+
+/** Reading a ship's model holds up the page for a moment, so there is one at a time, and room for other things between. */
+function oneByOne() {
+  const waiting = [];
+  let busy = false;
+  return async (load) => {
+    waiting.push(load);
+    if (busy) return;
+    busy = true;
+    while (waiting.length) {
+      let timer;
+      // One that doesn't come doesn't hold up the others.
+      await Promise.race([waiting.shift()(), new Promise((done) => { timer = setTimeout(done, SLOW_MODEL); })]);
+      clearTimeout(timer);
+      if (waiting.length) await new Promise((done) => setTimeout(done, 0));
+    }
+    busy = false;
+  };
+}
+
+/** One hologram on the page. It is made anew for another ship or another kind of shield. `load` is told when to, see oneByOne. */
+function hologram(place, load, { detail, interactive = false }) {
   let tile = null;
-  let made = "";
+  let made = null; // What it shows or is about to: {key, state}.
   function clear() {
     tile?.remove();
-    tile = null;
-    made = "";
+    tile = made = null;
     place.replaceChildren();
     place.hidden = true;
   }
@@ -88,18 +112,24 @@ function hologram(place, { detail, interactive = false }) {
     show(stage, hull, layout, state) {
       if (!stage) return clear();
       const model = hull?.model ?? NO_MODEL;
-      const wanted = model + " " + layout;
-      if (wanted !== made) {
-        clear();
-        const canvas = element("canvas");
-        place.append(canvas);
-        place.hidden = false;
-        tile = stage.add(canvas, { model, layout, detail, interactive });
-        made = wanted;
-        // It shows a plain shape then, and everything is in words beside it.
-        tile.ready?.catch(() => {});
+      const key = model + " " + layout;
+      if (made?.key === key) {
+        made.state = state;
+        tile?.update(state);
+        return;
       }
-      tile.update(state);
+      clear();
+      const mine = made = { key, state };
+      const canvas = element("canvas");
+      place.append(canvas);
+      place.hidden = false;
+      void load(async () => {
+        if (made !== mine) return;
+        tile = stage.add(canvas, { model, layout, detail, interactive });
+        tile.update(mine.state);
+        // It shows a plain shape if there is no model, and everything is in words beside it.
+        await tile.ready.catch(() => {});
+      });
     },
   };
 }
@@ -139,8 +169,9 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
   const tiles = new Map();
   const told = kept(storage, TOLD_KEY, []);
   const lastShip = kept(storage, SHIP_KEY, null);
-  const ownShip = hologram($("board-ship"), { detail: "large", interactive: true });
-  const cardShip = hologram($("board-card-ship"), { detail: "small" });
+  const load = oneByOne();
+  const ownShip = hologram($("board-ship"), load, { detail: "large", interactive: true });
+  const cardShip = hologram($("board-card-ship"), load, { detail: "small" });
   const sides = { made: "", gauges: [] };
   const hull = gauge("Hull", "board-hull");
   $("board-shields").append(hull.box);
@@ -243,7 +274,7 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
   /* The player's own ship */
 
   function drawSides(vehicle) {
-    const faces = vehicle?.shields?.faces ?? [];
+    const faces = facesOf(vehicle);
     const names = sidesOf(faces);
     const key = names.join();
     const box = $("board-shields");
@@ -309,9 +340,7 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
     mark($("board-condition"), "tone", condition.tone);
     drawRows("board-vitals", bodyOf(player).map(({ name, text, tone }) => [name, text, tone]));
     if (!vehicle) ownShip.clear();
-    else ownShip.show(hulls && stage, known, layoutOf(vehicle.shields, known), {
-      health: vehicle.health ?? null, faces: vehicle.shields?.faces ?? null, warnings: vehicle.warnings ?? [], tone: hullTone(vehicle.health),
-    });
+    else ownShip.show(hulls && stage, known, layoutOf(vehicle, known), looks(vehicle, hullTone(vehicle.health)));
   }
 
   /** Says what is new, but neither numbers nor a light that goes on and off. */
@@ -350,13 +379,13 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
     state.append(said, since);
     words.append(name, ship, state, numbers, about);
     node.append(place, words);
-    return { node, name, ship, state, said, since, about, numbers, holo: hologram(place, { detail: "small" }) };
+    return { node, name, ship, state, said, since, about, numbers, holo: hologram(place, load, { detail: "small" }) };
   }
 
   /** The numbers of another player's ship and body in a line, where they share them. */
   function numbersOf(vitals) {
     const { vehicle, player } = vitals ?? {};
-    const faces = vehicle?.shields?.faces ?? [];
+    const faces = facesOf(vehicle);
     const names = sidesOf(faces);
     return [
       percent(vehicle?.health) && "Hull " + percent(vehicle.health),
@@ -382,9 +411,7 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
     write(tile.about, [!online && "Offline", member.leader && "Leader", squad?.name].filter(Boolean).join(" · "));
     write(tile.numbers, numbersOf(vitals));
     if (!vehicle && !card?.ship) tile.holo.clear();
-    else tile.holo.show(hulls && stage, known, layoutOf(vehicle?.shields, known), {
-      health: vehicle?.health ?? null, faces: vehicle?.shields?.faces ?? null, warnings: vehicle?.warnings ?? [], tone: online ? tone : "offline",
-    });
+    else tile.holo.show(hulls && stage, known, layoutOf(vehicle, known), looks(vehicle, online ? tone : "offline"));
   }
 
   function drawParty() {
@@ -520,7 +547,7 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
     write($("board-card-seen"), sees ? "Your party sees: " + sees + "." : "Your party sees no ship or state of you yet." + (ship ? " Press a state, and it sees the " + ship.name + " too." : ""));
     const known = hulls?.find(({ id }) => id === ship?.id) ?? null;
     if (!ship) cardShip.clear();
-    else cardShip.show(hulls && stage, known, known?.shield ?? null, { health: null, faces: null, warnings: [], tone: state?.tone === "calm" || !state ? "unknown" : state.tone });
+    else cardShip.show(hulls && stage, known, known?.shield ?? null, looks(null, state?.tone ?? "unknown"));
   }
 
   /* All of it */

@@ -776,7 +776,8 @@ function drawFlat(view) {
  * The one stage of a page. `reducedMotion` overrides what the system asks for; `renderer` can be "webgl",
  * which also takes WebGL without a graphics card, or "2d". By itself it is WebGL if a card draws it.
  *
- * `add` returns a tile with `ready` (rejected if the model can't be had; a plain dart is shown then),
+ * `add` returns a tile with `ready` (rejected if the model can't be had; a plain dart is shown then,
+ * as it is for a ship that has none, with `model: null`),
  * `update(state)`, which changes what it names, `hit(face)`, with the number of a face or nothing for the
  * hull, and `remove()`. The canvas needs its size from the page's styles.
  */
@@ -819,6 +820,7 @@ export function createHologramStage({ reducedMotion, renderer = "auto" } = {}) {
   });
 
   function loadModel(url) {
+    if (!url) return Promise.resolve(plain);
     if (!models.has(url)) {
       const loading = fetch(url, { signal }).then(async (response) => {
         if (!response.ok) throw new Error("The ship's model can't be loaded (" + response.status + ")");

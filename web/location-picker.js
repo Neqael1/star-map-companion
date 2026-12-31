@@ -3,9 +3,12 @@ import { normalizeLocation } from "./mission-objective.js";
 let nextPickerId = 0;
 
 /**
- * A field that suggests places while the player types. `browse` lists all of them before that, and brings the last
- * choice back when the field is left without a new one. `onSelect(place)` is told what the player chose.
+ * A field that suggests places while the player types. `browse` lists all of them before that, finds them by their words
+ * in any order, and brings the last choice back when the field is left without a new one. `onSelect(place)` is told what
+ * the player chose.
  */
+const wordsOf = (text) => text.split(/[^\p{L}\p{N}\p{M}'’]+/u).map(normalizeLocation).filter(Boolean);
+
 export function createLocationPicker(mount, places, { label, placeholder, none = "No matching location", browse = false, onSelect = () => {} }) {
   const picker = document.createElement("div");
   picker.className = "location-picker";
@@ -31,6 +34,7 @@ export function createLocationPicker(mount, places, { label, placeholder, none =
   const names = places.map((location) => ({
     location,
     names: [location.name, ...(location.aliases ?? [])].map(normalizeLocation),
+    words: browse ? [location.name, ...(location.aliases ?? [])].flatMap(wordsOf) : [],
   }));
   let selected;
   let activeIndex = -1;
@@ -56,13 +60,15 @@ export function createLocationPicker(mount, places, { label, placeholder, none =
     const query = browse && input.value === selected?.name ? "" : normalizeLocation(input.value);
     close();
     list.replaceChildren();
-    results = query ? names.flatMap(({ location, names }) => {
+    const typed = browse ? wordsOf(input.value) : [];
+    results = query ? names.flatMap(({ location, names, words }) => {
       const priority = names.includes(query) ? 0 :
         names.some((name) => name.startsWith(query)) ? 1 :
-        names.some((name) => name.includes(query)) ? 2 : -1;
+        typed.length && typed.every((part) => words.some((word) => word.startsWith(part))) ? 2 :
+        names.some((name) => name.includes(query)) ? 3 : -1;
       return priority < 0 ? [] : [{ location, priority }];
     }).sort((a, b) => a.priority - b.priority || a.location.name.localeCompare(b.location.name, undefined, { numeric: true }))
-      .slice(0, 16).map(({ location }) => location) : browse ? places : [];
+      .slice(0, browse ? Infinity : 16).map(({ location }) => location) : browse ? places : [];
     if (!query && !browse) return;
     if (!results.length) {
       const empty = document.createElement("div");

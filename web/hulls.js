@@ -21,8 +21,15 @@ export function findHull(hulls, className) {
   return best;
 }
 
-/** What the player chooses from: every hull. The maker is part of most names, but doesn't have to be typed. */
+const MARKS = { I: 1, II: 2, III: 3, IV: 4, V: 5 };
+
+/**
+ * What the player chooses from: every hull. The maker is part of most names, but doesn't have to be typed. A Mk II is
+ * also found as Mk 2, and a ship by its id, which can be what players call it, such as msr.
+ */
 export const hullChoices = (hulls) => hulls.map(({ id, name, manufacturer }) => {
   const named = name.startsWith(manufacturer + " ");
-  return { id, name, system: named ? "" : manufacturer, aliases: named ? [name.slice(manufacturer.length + 1)] : [] };
+  const short = named ? name.slice(manufacturer.length + 1) : name;
+  const numbered = short.replace(/\bMk (I{1,3}|IV|V)\b/, (_, mark) => "Mk " + MARKS[mark]);
+  return { id, name, system: named ? "" : manufacturer, aliases: [...new Set([short, numbered, id])].filter((alias) => alias !== name) };
 });

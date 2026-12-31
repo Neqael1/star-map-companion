@@ -4,8 +4,8 @@ const plainName = (name) => (name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " 
 
 /**
  * The cargo ship a telemetry vehicle stands for, or null for one without a cargo grid.
- * Entries that share a hull, such as one ship with different modules, can't be told apart
- * by the game's name, so the one already chosen is kept.
+ * The game doesn't always say which module a ship has. So a chosen ship that is the reported one
+ * with a module, see `module_of`, is kept, but one with a class of its own is the one reported.
  */
 export function flownShip(ships, vehicle, chosen) {
   if (!vehicle) return null;
@@ -15,7 +15,8 @@ export function flownShip(ships, vehicle, chosen) {
     const name = plainName(vehicle.name);
     matches = name ? ships.filter((ship) => plainName(ship.name) === name) : [];
   }
-  return matches.find(({ id }) => id === chosen) ?? matches[0] ?? null;
+  const kept = ships.find(({ id }) => id === chosen);
+  return kept && matches.some(({ id }) => id === kept.id || id === kept.module_of) ? kept : matches[0] ?? null;
 }
 
 /**

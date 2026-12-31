@@ -17,6 +17,7 @@ import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
 import { browserStorage, createPlanSync } from "/plan-sync.js";
 import { bindCommunity } from "/community.js";
 import { createNewsQueue, ignoreHeldKeys } from "/community-hauls.js";
+import { createBoard } from "/board.js";
 import { describePlanner, rememberError, reportProblem, updateProblem } from "/feedback.js";
 import { updateNews } from "/update-news.js";
 import {
@@ -66,6 +67,8 @@ let planProblem = "";
 let waypointToCopy = "";
 // The hauls of the community, where this page has them.
 let hauls = null;
+// The status board, once the page has started.
+let board = null;
 // The claims of parts with a stop that was marked as done on another device.
 const markedElsewhere = new Set();
 // The mission whose removal is being asked about, since it is a part that others wait for.
@@ -155,7 +158,7 @@ document.addEventListener("pointerdown", ({ target }) => {
 // A dialog returns the focus to the button that opened it, which may have been drawn again since.
 document.addEventListener("close", returnFocus, true);
 
-const VIEWS = ["plan", "map", "cargo", "missions", "earnings"];
+const VIEWS = ["plan", "map", "cargo", "missions", "earnings", "status"];
 const wideLayout = matchMedia("(min-width: 1200px)");
 
 /** Show the view named in the address. The flight plan is always open beside the others on wide screens. */
@@ -175,6 +178,7 @@ function showView() {
   // A quick second switch cancels the first animation, which is fine.
   if (animate) document.startViewTransition(apply).ready.catch(() => {});
   else apply();
+  board?.show(view === "status");
 }
 
 let toastTimer;
@@ -457,6 +461,21 @@ function placeOnMap(names) {
     knownPlaces.set(key, locations.get(resolveGameLocation(names, catalog.locations)) ?? null);
   }
   return knownPlaces.get(key);
+}
+
+/** Ask the app for something, and throw what to say if it refuses. */
+async function askApp(path, { method = "GET", body, signal } = {}) {
+  const response = await fetch(path, { method, signal, ...body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } });
+  const answer = response.status === 204 ? null : await response.json().catch(() => null);
+  if (!response.ok) throw Object.assign(new Error(answer?.error || "That didn't work. Try again."), { code: answer?.code });
+  return answer;
+}
+
+/** How many of the party need the others, beside the way to the board. */
+function showTrouble(number) {
+  $("board-badge").hidden = !number;
+  $("board-badge").textContent = number || "";
+  $("board-badge").setAttribute("aria-label", number + (number === 1 ? " member needs" : " members need") + " the party");
 }
 
 function showPartyMembers(members) {
@@ -2423,6 +2442,26 @@ function bind() {
   bindMoves();
   bindRuns();
   bindUpdates();
+  board = createBoard({
+    root: $("status-board"),
+    ask: askApp,
+    loadStage: async () => (await import("/hologram.js")).createHologramStage({ reducedMotion: matchMedia("(prefers-reduced-motion: reduce)").matches }),
+    storage: browserStorage(),
+    paired: pairedView,
+    announce: communityNews.add,
+    open() {
+      location.hash = "status";
+      showView();
+    },
+    trouble: showTrouble,
+    connectGame: () => $("telemetry-dialog").showModal(),
+    openCommunity: () => $("open-community").click(),
+    aloneChanged: (alone) => document.body.classList.toggle("board-alone", alone),
+    sharedChanged(on) {
+      for (const node of document.querySelectorAll("[data-when-shared]")) node.hidden = !on;
+    },
+  });
+  board.show(document.body.dataset.view === "status");
   hauls = bindCommunity({
     hidden: pairedView || replayView,
     locate: placeOnMap,

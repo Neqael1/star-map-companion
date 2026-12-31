@@ -147,6 +147,7 @@ function waitingNews() {
  * Says the community's news outside its window, but never in the place of another message, such as one with "Undo".
  * `free` tells whether there is room, and `show(text, work, label)` says it. News is {text, work, label, holds, said}:
  * `work` is what can be done about it, `holds` tells whether it is still true, and `said` follows once it is said.
+ * News of one `group` leads to the same place, so it shares a message, also with one that is already there.
  * Call `next` when there may be room again, `closed` when a message has gone, and `replaced` when another takes its place.
  */
 export function createNewsQueue({ free, show }) {
@@ -157,9 +158,12 @@ export function createNewsQueue({ free, show }) {
     const all = waiting.take();
     if (!all.length) return;
     // One message has room for one thing to do, which goes last. The rest doesn't have to wait for it.
-    const [first, ...others] = all.filter(({ work }) => work);
-    const items = [...all.filter(({ work }) => !work), ...first ? [first] : []];
-    waiting.add(others);
+    const first = all.find(({ work }) => work);
+    const together = (item) => item === first || first?.group && item.group === first.group;
+    waiting.add(all.filter((item) => item.work && !together(item)));
+    say([...all.filter(({ work }) => !work), ...all.filter((item) => item.work && together(item))]);
+  }
+  function say(items) {
     const { work, label } = items.at(-1);
     shown = { items, at: Date.now() };
     show(items.map(({ text }) => text).join(" "), work, label);
@@ -168,6 +172,10 @@ export function createNewsQueue({ free, show }) {
   return {
     next,
     add(news) {
+      if (news.group && shown?.items.at(-1).group === news.group) {
+        say([...shown.items.filter(({ group, holds }) => group === news.group && (!holds || holds())), news].slice(-NEWS_AT_ONCE));
+        return;
+      }
       waiting.add([news]);
       setTimeout(next, TOGETHER);
     },

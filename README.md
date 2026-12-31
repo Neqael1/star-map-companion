@@ -2,6 +2,8 @@
 
 A local Rust flight planner for Star Citizen hauling and delivery contracts. It opens in a browser and supports a schematic overview and individual charts of Stanton, Pyro, and Nyx.
 
+This is an independent project. It is neither endorsed nor supported by Roberts Space Industries (RSI) or Cloud Imperium Games.
+
 ## Install
 
 Download the archive for your operating system from [GitHub Releases](https://github.com/Neqael1/star-map-companion/releases).
@@ -19,7 +21,7 @@ If the app can't write to its own folder, it links to the release page instead. 
 
 ## Find your way around
 
-The **flight plan** shows your next stop and the whole route. In a wide window it stays open on the left, beside one of four views: **Map**, **Cargo**, **Missions**, and **Earnings**. In a narrower window it is a tab of its own, and on a phone the tabs are along the bottom. In the flight plan and on box outlines, green means loading and orange means unloading.
+The **flight plan** shows your next stop and the whole route. In a wide window it stays open on the left, beside one of five views: **Map**, **Cargo**, **Missions**, **Earnings**, and **Status**. In a narrower window it is a tab of its own, and on a phone the tabs are along the bottom. In the flight plan and on box outlines, green means loading and orange means unloading.
 
 ## Plan a route
 
@@ -88,6 +90,19 @@ The flight plan shows one run at a time and moves on when it is finished. **Fly 
 
 **Earnings** lists the missions you complete with totals for this session, today, and everything listed. The game's log doesn't say what a contract paid, so the amount comes from the change in your aUEC balance while the game connection is on. When two contracts finish together, or your balance changes more than once around that time, the amount is left for you to enter. Buying or selling within seconds of finishing can still make it wrong, so check it then. You can correct any amount, or enter the reward when you add or edit a mission, and what you enter is kept. An hourly rate appears once a session covers enough time.
 
+## Status board
+
+**Status** shows how your ship and your party are doing, on the computer and on a paired phone or tablet. **Full screen** leaves only the board, for a second screen, and keeps that screen on where the browser allows it.
+
+**Your ship** is a hologram with its shields around it, next to the numbers: each side of the shield, the hull, weapons that are ready, decoys and noise, and warnings such as an incoming missile. It also says whether you're landed and how long a quantum travel still takes. Beside it are your own health and oxygen, and food and water once they run low. All of it comes from [game telemetry](#connect-game-telemetry) on your computer and stays with you: only your own paired devices get it. The game only tells whoever flies a ship how it is doing, so gunners and passengers don't see it. It doesn't tell how ground vehicles are doing.
+
+**Tell your party** is for the members of your [party](#community). Pick the ship you're flying and press how it goes: **Ready**, **Need help**, **Under attack**, **Badly damaged** and so on. Press the same one again to take it back. The buttons are large enough for a tablet beside your keyboard. Everybody in the party sees it at once under **Party**, with a hologram of the ship and since when. Those in trouble come first, and **Need help**, **Under attack** and **Downed** are also announced in every other view of the app.
+
+- **What is sent:** only the ship you picked and the state you pressed, to your community's server, which passes them on to your party. It doesn't store them, and forgets them when you leave the party. The app never fills them in from the game.
+- **What isn't sent:** anything that the game tells about your ship or you. The shields and numbers of other members are therefore not on the board. The app is prepared to show them live, for members who agree to share theirs, but that is switched off until RSI confirms that players may share game telemetry with each other.
+
+The party's part needs a community server with version 0.10.0 or newer.
+
 ## Community
 
 This is the start of the app's org features, and it is optional: everything else works without it.
@@ -134,7 +149,7 @@ This needs a community server with version 0.6.0 or newer; on older ones, nothin
 
 ### What a community knows
 
-The server keeps your Discord ID and display name, or your username and a hash of your password. It also keeps your rank, the days you joined and were last seen, and what kind of device you use. Other members see your name, rank and when you joined. Owners, and members who may remove others, also see on which day you were last there, once that day is over. That's so even if you appear offline. An activity log keeps for 90 days who joined, was removed or changed something. The server gets nothing from the game, unless you post or claim a [haul](#hauls), or send a [problem report](#report-a-problem). **Delete account** removes it all, also your name from the log, except the title and note of hauls you posted. Copies can stay in the server's backups for about 14 days.
+The server keeps your Discord ID and display name, or your username and a hash of your password. It also keeps your rank, the days you joined and were last seen, and what kind of device you use. Other members see your name, rank and when you joined. Owners, and members who may remove others, also see on which day you were last there, once that day is over. That's so even if you appear offline. An activity log keeps for 90 days who joined, was removed or changed something. The server gets nothing from the game, unless you post or claim a [haul](#hauls), or send a [problem report](#report-a-problem). What you tell your party on the [status board](#status-board) is only passed on, and not stored. **Delete account** removes it all, also your name from the log, except the title and note of hauls you posted. Copies can stay in the server's backups for about 14 days.
 
 The app keeps your sign-in in the system keyring. If the server is down, you stay signed in and the rest of the app works as usual. A browser stays signed in for 7 days.
 

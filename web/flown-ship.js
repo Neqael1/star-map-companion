@@ -1,5 +1,5 @@
 // The game writes the same ship with and without a "_GS" part, depending on where the name comes from.
-const plain = (gameClass) => (gameClass ?? "").toLowerCase().split("_").filter((part) => part && part !== "gs").join("_");
+export const plain = (gameClass) => (gameClass ?? "").toLowerCase().split("_").filter((part) => part && part !== "gs").join("_");
 const plainName = (name) => (name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 
 /**

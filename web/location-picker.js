@@ -1,8 +1,12 @@
-import { normalizeLocation } from "/mission-objective.js";
+import { normalizeLocation } from "./mission-objective.js";
 
 let nextPickerId = 0;
 
-export function createLocationPicker(mount, places, { label, placeholder }) {
+/**
+ * A field that suggests places while the player types. `browse` lists all of them before that, and brings the last
+ * choice back when the field is left without a new one. `onSelect(place)` is told what the player chose.
+ */
+export function createLocationPicker(mount, places, { label, placeholder, none = "No matching location", browse = false, onSelect = () => {} }) {
   const picker = document.createElement("div");
   picker.className = "location-picker";
   const input = document.createElement("input");
@@ -44,8 +48,12 @@ export function createLocationPicker(mount, places, { label, placeholder }) {
     input.setCustomValidity("");
     close();
   };
+  const choose = (location) => {
+    select(location);
+    onSelect(location);
+  };
   const render = () => {
-    const query = normalizeLocation(input.value);
+    const query = browse && input.value === selected?.name ? "" : normalizeLocation(input.value);
     close();
     list.replaceChildren();
     results = query ? names.flatMap(({ location, names }) => {
@@ -54,14 +62,14 @@ export function createLocationPicker(mount, places, { label, placeholder }) {
         names.some((name) => name.includes(query)) ? 2 : -1;
       return priority < 0 ? [] : [{ location, priority }];
     }).sort((a, b) => a.priority - b.priority || a.location.name.localeCompare(b.location.name, undefined, { numeric: true }))
-      .slice(0, 16).map(({ location }) => location) : [];
-    if (!query) return;
+      .slice(0, 16).map(({ location }) => location) : browse ? places : [];
+    if (!query && !browse) return;
     if (!results.length) {
       const empty = document.createElement("div");
       empty.className = "location-option location-empty";
       empty.setAttribute("role", "option");
       empty.setAttribute("aria-disabled", "true");
-      empty.textContent = "No matching location";
+      empty.textContent = none;
       list.append(empty);
     }
     results.forEach((location, index) => {
@@ -76,7 +84,7 @@ export function createLocationPicker(mount, places, { label, placeholder }) {
       system.textContent = location.system;
       option.append(system);
       option.addEventListener("mousedown", (event) => event.preventDefault());
-      option.addEventListener("click", () => select(location));
+      option.addEventListener("click", () => choose(location));
       list.append(option);
     });
     list.hidden = false;
@@ -92,12 +100,15 @@ export function createLocationPicker(mount, places, { label, placeholder }) {
   };
 
   input.addEventListener("input", () => {
-    if (!input.value.trim()) selected = null;
+    if (!input.value.trim() && !browse) selected = null;
     input.removeAttribute("aria-invalid");
     input.setCustomValidity(input.value.trim() ? "Choose a location from the suggestions." : "");
     render();
   });
-  input.addEventListener("focus", render);
+  input.addEventListener("focus", () => {
+    if (browse) input.select();
+    render();
+  });
   input.addEventListener("keydown", (event) => {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       if (list.hidden) render();
@@ -107,7 +118,7 @@ export function createLocationPicker(mount, places, { label, placeholder }) {
       activate(activeIndex < 0 && direction < 0 ? results.length - 1 : activeIndex + direction);
     } else if (event.key === "Enter" && list.hidden === false && results.length) {
       event.preventDefault();
-      select(results[activeIndex < 0 ? 0 : activeIndex]);
+      choose(results[activeIndex < 0 ? 0 : activeIndex]);
     } else if (event.key === "Escape") {
       event.preventDefault();
       select(selected);
@@ -116,6 +127,7 @@ export function createLocationPicker(mount, places, { label, placeholder }) {
   input.addEventListener("blur", () => {
     window.setTimeout(() => {
       if (document.activeElement === input) return;
+      if (browse) select(selected);
       close();
       if (input.validity.customError) input.setAttribute("aria-invalid", "true");
     }, 100);

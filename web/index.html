@@ -36,6 +36,8 @@
     <symbol id="i-earnings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v10M15 9.2c-.6-.8-1.7-1.2-3-1.2-1.7 0-2.9.8-2.9 2s1.2 1.7 2.9 2 3 .8 3 2.1-1.3 2-3 2c-1.4 0-2.5-.5-3.1-1.4"/></symbol>
     <symbol id="i-update" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14"/></symbol>
     <symbol id="i-community" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 19.5c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5M15.5 5.2a3 3 0 0 1 0 5.6M17.5 14.4c2.1.8 3.5 2.6 3.5 5.1"/></symbol>
+    <symbol id="i-status" viewBox="0 0 24 24"><path d="M12 3.200l7.500 2.800v5.500c0 4.500-3 7.700-7.500 9.300-4.500-1.600-7.500-4.800-7.500-9.300V6z"/><path d="M7.800 12.300h2.300l1.500-3.300 1.700 5.500 1.300-2.200h1.700"/></symbol>
+    <symbol id="i-full" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-6.500 6.500M10 20H4v-6M4 20l6.500-6.500"/></symbol>
     <symbol id="i-report" viewBox="0 0 24 24"><path d="M5 4.5h14a1.5 1.5 0 0 1 1.5 1.5v9.5A1.5 1.5 0 0 1 19 17h-6.5L8 20.5V17H5a1.5 1.5 0 0 1-1.5-1.5V6A1.5 1.5 0 0 1 5 4.5zM12 7.5v4M12 14v.1"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
   </svg>
@@ -51,6 +53,7 @@
       <a href="#cargo" data-nav="cargo"><svg class="icon" aria-hidden="true"><use href="#i-cargo"/></svg><span>Cargo</span></a>
       <a href="#missions" data-nav="missions"><svg class="icon" aria-hidden="true"><use href="#i-missions"/></svg><span>Missions</span><span id="mission-badge" class="badge" hidden></span></a>
       <a href="#earnings" data-nav="earnings"><svg class="icon" aria-hidden="true"><use href="#i-earnings"/></svg><span>Earnings</span></a>
+      <a href="#status" data-nav="status"><svg class="icon" aria-hidden="true"><use href="#i-status"/></svg><span>Status</span><span id="board-badge" class="badge urgent" hidden></span></a>
     </nav>
     <div class="app-actions">
       <button type="button" id="open-feedback" class="button quiet" aria-label="Report a problem" title="Report a problem"><svg class="icon" aria-hidden="true"><use href="#i-report"/></svg><span>Report a problem</span></button>
@@ -238,6 +241,82 @@
         </div>
       </div>
     </section>
+
+    <section id="status-board" class="view board-view" data-panel="status" aria-labelledby="board-title">
+      <div class="board">
+        <div class="board-head">
+          <h2 id="board-title" tabindex="-1">Status</h2>
+          <p id="board-connection" class="warning" role="status"></p>
+          <button type="button" id="board-alone" class="button quiet"><svg class="icon" aria-hidden="true"><use href="#i-full"/></svg><span id="board-alone-label">Full screen</span></button>
+        </div>
+        <p id="board-said" class="unseen" role="status"></p>
+        <p id="board-loading" class="note">Loading…</p>
+        <div id="board-body-all" class="board-parts" hidden>
+          <section id="board-mine" class="board-mine" aria-labelledby="board-mine-title">
+            <h3 id="board-mine-title" class="unseen">My ship</h3>
+            <div class="board-stage">
+              <div id="board-ship" class="board-hologram" aria-hidden="true" hidden></div>
+              <div id="board-ship-words" class="board-ship-words" hidden>
+                <p id="board-ship-name" class="board-name"></p>
+                <p id="board-flight"></p>
+                <ul id="board-warnings" class="board-warnings" aria-label="Warnings"></ul>
+                <p id="board-untold" class="note"></p>
+              </div>
+              <div id="board-missing" class="board-missing" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-status"/></svg>
+                <p id="board-missing-title" class="board-name"></p>
+                <p id="board-missing-text"></p>
+                <button type="button" id="board-connect" class="button primary" hidden>Connect the game</button>
+              </div>
+            </div>
+            <div class="board-numbers">
+              <div id="board-shields" class="board-shields" role="group" aria-label="Shields and hull" hidden></div>
+              <dl id="board-stores" class="board-rows" hidden></dl>
+              <div id="board-body" class="board-body" hidden>
+                <h3 id="board-body-title">You</h3>
+                <p id="board-condition"></p>
+                <dl id="board-vitals" class="board-rows" hidden></dl>
+              </div>
+            </div>
+          </section>
+
+          <section id="board-card" class="board-card" aria-labelledby="board-card-title" hidden>
+            <div class="board-section-head"><h3 id="board-card-title">Tell your party</h3></div>
+            <div class="board-card-top">
+              <div id="board-card-ship" class="board-tile-ship" aria-hidden="true" hidden></div>
+              <div class="board-card-choice">
+                <div class="board-pick"><div id="board-picker"></div><button type="button" id="board-no-ship" class="button" hidden>No ship</button></div>
+                <p id="board-card-seen" class="note"></p>
+              </div>
+            </div>
+            <div id="board-states" class="board-states" role="group" aria-labelledby="board-card-title"></div>
+            <p id="board-card-status" class="warning" role="status"></p>
+          </section>
+
+          <section id="board-share" class="board-share" aria-labelledby="board-share-title" hidden>
+            <h3 id="board-share-title" class="unseen">Live status</h3>
+            <label class="switch"><input type="checkbox" role="switch" id="board-share-on" aria-describedby="board-share-note">Share my live status with my party</label>
+            <details id="board-share-about">
+              <summary>What your party sees then</summary>
+              <p id="board-share-note" class="note">While this is on and you play, the members of your party see what the game tells about your ship and you: hull, shields, warnings, weapons and decoys, whether you're landed, where a quantum travel goes, your health, oxygen, food and water, and whether you're downed. Nobody else does, and the server never saves it. It's separate from sharing your ship and location.</p>
+            </details>
+            <p id="board-share-status" class="warning" role="status"></p>
+          </section>
+
+          <section class="board-party" aria-labelledby="board-party-title">
+            <div class="board-section-head"><h3 id="board-party-title" tabindex="-1">Party</h3><p id="board-party-count" class="note"></p></div>
+            <p id="board-trouble" class="board-trouble"></p>
+            <div id="board-party-none" class="empty" hidden>
+              <p id="board-party-none-text"></p>
+              <button type="button" id="board-community" class="button">Open Community</button>
+            </div>
+            <p id="board-party-old" class="note" hidden>This community's server doesn't pass on yet what members say of themselves. It needs version 0.10.0 or newer.</p>
+            <p id="board-party-empty" class="note" hidden>Nobody else is in it yet. Its code is in Community.</p>
+            <ul id="board-tiles" class="board-tiles" aria-labelledby="board-party-title" hidden></ul>
+          </section>
+        </div>
+      </div>
+    </section>
   </main>
 
 
@@ -372,6 +451,7 @@
       <p id="restart-note" class="note" hidden>Your plan is kept. Phones need to scan the code again, and a game passphrase you chose not to remember has to be entered again.</p>
       <label class="switch"><input type="checkbox" role="switch" id="auto-update">Install updates automatically</label>
       <p class="note">New versions are downloaded in the background and used the next time the app starts. It never restarts by itself.</p>
+      <p id="about-app" class="note">Star Map Companion is an independent project. It is neither endorsed nor supported by Roberts Space Industries or Cloud Imperium Games.</p>
     </div>
   </dialog>
 
@@ -398,8 +478,8 @@
           <p id="community-host" class="note"></p>
           <div class="telemetry-controls"><button type="submit" id="community-continue" class="button primary" aria-describedby="community-host">Sign in</button></div>
         </form>
-        <p id="community-privacy" class="note">You sign in on a page in your browser, with Discord or with a private account, whichever that community offers. With Discord, its server stores your Discord name and ID and never gets your Discord password. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game unless you post or claim a haul, or send a problem report. Other members see your name, rank and when you joined, and the community's activity log keeps what was done for 90 days.</p>
-        <p id="community-live-privacy" class="note">If the server shows who is online, other members see when this app is running, unless you choose to appear offline.</p>
+        <p id="community-privacy" class="note">You sign in on a page in your browser, with Discord or with a private account, whichever that community offers. With Discord, its server stores your Discord name and ID and never gets your Discord password. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game unless you <span data-when-shared hidden>share your ship, location or live status with a party, </span>post or claim a haul, or send a problem report. Other members see your name, rank and when you joined, and the community's activity log keeps what was done for 90 days.</p>
+        <p id="community-live-privacy" class="note">If the server shows who is online, other members see when this app is running, unless you choose to appear offline. What you tell a party under Status, which is a ship you pick and how it goes, is passed on to its members and not saved.<span data-when-shared hidden> In a party, you can let its members see your ship and location, and separately how your ship and you are doing. Each is off until you switch it on, and the server never saves it.</span></p>
         <p id="community-hauls-privacy" class="note">If the community has hauls, you can post a mission there for others to help with. You see everything that is sent before you post it. If you claim a part, members see that and which of its stops you completed. The server saves all this, and deletes it 30 days after the haul is closed at the latest.</p>
       </div>
       <div class="telemetry-controls">

@@ -149,7 +149,7 @@ test("the leader's actions on others ask first, and nothing is read as markup", 
 });
 
 test("the page says that others see who is online, and has the section first", () => {
-  const page = read("index.html");
+  const page = read("index.html").replaceAll(/<span data-when-shared hidden>.*?<\/span>/g, "");
   assert.match(page, /other members see when this app is running, unless you choose to appear offline/);
   assert.ok(page.indexOf('data-section="online"') < page.indexOf('data-section="account"'));
   assert.match(page, /id="community-live" class="community-block" hidden>/);

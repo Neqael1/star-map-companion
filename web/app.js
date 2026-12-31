@@ -21,7 +21,7 @@ import { createBoard } from "/board.js";
 import { describePlanner, rememberError, reportProblem, updateProblem } from "/feedback.js";
 import { updateNews } from "/update-news.js";
 import {
-  answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, partNote, partOf, payDelivered, payEnded, payFinished, payMarked, postKey, postReason, rewardText, tidyHauls, wholeQuestion,
+  answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, loggedDefinition, partNote, partOf, payDelivered, payEnded, payFinished, payMarked, postKey, postReason, rewardText, tidyHauls, wholeQuestion,
 } from "/hauls.js";
 
 const $ = (id) => document.getElementById(id);
@@ -371,10 +371,8 @@ function changeHaulPlan(next) {
   replan();
 }
 
-/** The game's ID for this kind of contract. */
-function definitionOf(mission) {
-  return loggedHauls.find(({ id }) => id === mission.log?.id)?.definition ?? mission.telemetry?.definition ?? null;
-}
+/** The game's ID for this kind of contract, as far as its log has it. */
+const definitionOf = (mission) => loggedDefinition(mission, loggedHauls);
 
 /** What has to be answered first about a mission that may be the whole of a haul the plan has parts of. */
 function haulQuestion(mission) {

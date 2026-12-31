@@ -376,14 +376,20 @@ export function draftProblem(draft) {
   return "";
 }
 
-/** The whole request for a new haul, and nothing but what it is about. */
+/** What the game's log calls this kind of contract. `logged` are the hauls in it. */
+export const loggedDefinition = (mission, logged) => logged.find(({ id }) => id === mission.log?.id)?.definition || null;
+
+/**
+ * The whole request for a new haul, and nothing but what it is about. `definition` is from the game's log: what only
+ * telemetry says, and the player doesn't see here, isn't for others.
+ */
 export function haulRequest(mission, draft, { key, note, definition = null, place }) {
   // The community refuses what is too long, and an ID that was cut would be another one.
   const short = (id, length) => typeof id === "string" && id && id.length <= length ? id : null;
   const contract = short(mission.log?.id, 100);
   return {
     key, title: postTitle(mission), note: plain(note, MAX_NOTE) || null,
-    contract: contract ? { id: contract, definition: short(definition ?? mission.telemetry?.definition, 200) } : null,
+    contract: contract ? { id: contract, definition: short(definition, 200) } : null,
     parts: draft.parts.map((part) => ({ ...partStops(draft, part, place), mine: part.mine })),
   };
 }

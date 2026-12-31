@@ -11,6 +11,7 @@ mod routing;
 mod runs;
 mod settings;
 mod shared_plan;
+mod ship_models;
 mod telemetry;
 mod telemetry_service;
 mod tray;
@@ -790,122 +791,6 @@ mod host_tests {
 
 const PAGE: &str = include_str!("../web/index.html");
 
-/// The hull model a ship's `scene.model` in `data/cargo-ships.json` points to.
-fn ship_model(file: &str) -> Option<&'static [u8]> {
-    macro_rules! models {
-        ($($file:literal)*) => {
-            match file {
-                $($file => Some(include_bytes!(concat!("../web/models/", $file))),)*
-                _ => None,
-            }
-        };
-    }
-    models!(
-        "100i.glb"
-        "125a.glb"
-        "135c.glb"
-        "300i.glb"
-        "315p.glb"
-        "325a.glb"
-        "350r.glb"
-        "400i.glb"
-        "600i.glb"
-        "600i-touring.glb"
-        "890.glb"
-        "a2-herc.glb"
-        "andromeda.glb"
-        "apollo-medivac.glb"
-        "apollo-triage.glb"
-        "aquila.glb"
-        "asgard.glb"
-        "aurora-2.glb"
-        "aurora-2-cargo.glb"
-        "aurora-cl.glb"
-        "aurora-es.glb"
-        "aurora-ln.glb"
-        "aurora-lx.glb"
-        "aurora-mr.glb"
-        "aurora-se.glb"
-        "avenger-titan.glb"
-        "c1-spirit.glb"
-        "c2-herc.glb"
-        "c8-pisces.glb"
-        "c8x-pisces.glb"
-        "carrack.glb"
-        "caterpillar.glb"
-        "centaurus.glb"
-        "clipper.glb"
-        "corsair.glb"
-        "csv-sm.glb"
-        "cutlass-black.glb"
-        "cutlass-blue.glb"
-        "cutlass-red.glb"
-        "cutter.glb"
-        "cutter-rambler.glb"
-        "cutter-scout.glb"
-        "cyclone.glb"
-        "f7c-hornet-2.glb"
-        "fortune.glb"
-        "freelancer.glb"
-        "freelancer-dur.glb"
-        "freelancer-max.glb"
-        "freelancer-mis.glb"
-        "galaxy-base.glb"
-        "golem-ox.glb"
-        "greycat-mfc.glb"
-        "hammerhead.glb"
-        "hermes.glb"
-        "hull-a.glb"
-        "hull-b.glb"
-        "hull-c.glb"
-        "hyun.glb"
-        "idris-m.glb"
-        "idris-p.glb"
-        "intrepid.glb"
-        "ironclad.glb"
-        "ironclad-assault.glb"
-        "liberator.glb"
-        "m2-herc.glb"
-        "m80.glb"
-        "mole.glb"
-        "moth.glb"
-        "mpuv-c.glb"
-        "mpuv-t.glb"
-        "msr.glb"
-        "mule.glb"
-        "mustang-alpha.glb"
-        "nomad.glb"
-        "paladin.glb"
-        "perseus.glb"
-        "phoenix.glb"
-        "polaris.glb"
-        "prowler-utility.glb"
-        "raft.glb"
-        "railen.glb"
-        "reclaimer.glb"
-        "redeemer.glb"
-        "reliant-kore.glb"
-        "reliant-tana.glb"
-        "retaliator.glb"
-        "salvation.glb"
-        "shiv.glb"
-        "srv.glb"
-        "starfarer.glb"
-        "starfarer-gemini.glb"
-        "starlancer-max.glb"
-        "starlancer-tac.glb"
-        "syulen.glb"
-        "taurus.glb"
-        "tiburon.glb"
-        "tyilui.glb"
-        "utv.glb"
-        "valkyrie.glb"
-        "vulture.glb"
-        "zeus-cl.glb"
-        "zeus-es.glb"
-    )
-}
-
 fn font(file: &str) -> Option<&'static [u8]> {
     macro_rules! fonts {
         ($($file:literal)*) => {
@@ -1108,7 +993,7 @@ fn common_routes() -> Router<Arc<Catalog>> {
         .route(
             "/models/{file}",
             get(|Path(file): Path<String>| async move {
-                ship_model(&file)
+                ship_models::ship_model(&file)
                     .map(|model| ([(header::CONTENT_TYPE, "model/gltf-binary")], model))
                     .ok_or(StatusCode::NOT_FOUND)
             }),
@@ -1425,22 +1310,6 @@ mod tests {
         }))
         .unwrap();
         serde_json::from_str(&make_plan(catalog, &request).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn serves_every_ship_model_the_cargo_data_names() {
-        let data: Value = serde_json::from_str(include_str!("../data/cargo-ships.json")).unwrap();
-        let ships = data["ships"].as_array().unwrap();
-        let models: Vec<_> = ships
-            .iter()
-            .filter_map(|ship| ship["scene"]["model"].as_str())
-            .collect();
-        assert_eq!(models.len(), ships.len());
-        for model in models {
-            let file = model.strip_prefix("/models/").unwrap();
-            assert!(ship_model(file).unwrap().starts_with(b"glTF"), "{file}");
-        }
-        assert!(ship_model("../main.rs").is_none());
     }
 
     #[tokio::test]

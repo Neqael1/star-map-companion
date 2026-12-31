@@ -18,6 +18,8 @@ pub struct Script {
     here: Option<(u16, Value)>,
     /// What it answers to a ship and a place, instead of accepting them.
     pub status: Option<Fault>,
+    /// The same for a card.
+    pub card: Option<(u16, &'static str)>,
 }
 
 struct Lines(mpsc::UnboundedReceiver<Bytes>);
@@ -109,6 +111,10 @@ impl Script {
                 }
                 Some(_) => unreachable!("not scripted"),
             },
+            "PUT /v1/live/card" => {
+                let (status, body) = self.card.unwrap_or((204, ""));
+                (StatusCode::from_u16(status).unwrap(), body).into_response()
+            }
             "POST /v1/party/squads" | "DELETE /v1/party/squads/s1" => {
                 json_answer(200, squads(json!(null)))
             }

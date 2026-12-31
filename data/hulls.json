@@ -1,0 +1,3 @@
+{"hulls": [
+  {"id": "hammerhead", "name": "Aegis Hammerhead", "manufacturer": "Aegis", "kind": "ship", "classes": ["AEGS_Hammerhead"], "model": "/models/hammerhead.glb", "shield": "quadrant", "size": {"length": 120, "width": 72, "height": 16}}
+]}

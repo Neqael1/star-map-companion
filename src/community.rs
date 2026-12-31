@@ -6,10 +6,13 @@
 //! The key goes to the address that issued it and nowhere else: never to the
 //! page, a paired phone, a log or an error. It is kept in the system keyring.
 //! Everything else in the companion works without any of this.
+mod card;
 mod hauls;
 mod live;
 pub mod reports;
 mod share;
+
+pub use self::{card::Card, live::BoardParty};
 
 use std::{
     collections::VecDeque,
@@ -1978,6 +1981,7 @@ async fn read_log(
 
 #[cfg(test)]
 mod tests {
+    mod board;
     mod hauls;
     mod live;
     mod reports;
@@ -1988,7 +1992,7 @@ mod tests {
     use super::*;
     use crate::{
         Catalog, Feedback, MobileShare, PhoneSharing, Services, SharedPlan, TelemetryService,
-        update::Updater,
+        board::Board, update::Updater,
     };
     use axum::body::Body;
     use http_body_util::BodyExt;
@@ -1996,6 +2000,7 @@ mod tests {
         collections::HashMap,
         fs,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
     };
     use tokio::net::TcpListener;
     use tower::ServiceExt;
@@ -2316,11 +2321,16 @@ mod tests {
     }
 
     fn phone_and_desktop(community: &Community) -> (Router, Router) {
+        in_front_of(community, TelemetryService::disconnected())
+    }
+
+    /// The same with a game.
+    fn in_front_of(community: &Community, telemetry: TelemetryService) -> (Router, Router) {
         let catalog = Arc::new(Catalog::load().unwrap());
-        let telemetry = TelemetryService::disconnected();
+        let board = Board::new(&telemetry, community);
         let plan = SharedPlan::load(None);
         let feedback = Feedback::with(catalog.clone(), &plan, community, || None);
-        let phone = crate::mobile_app(catalog.clone(), telemetry.clone(), &plan, &feedback);
+        let phone = crate::mobile_app(catalog.clone(), telemetry.clone(), &plan, &board, &feedback);
         let sharing = PhoneSharing {
             share: MobileShare::default(),
             mobile_app: phone.clone(),
@@ -2333,6 +2343,7 @@ mod tests {
             sharing,
             &Services {
                 shared_plan: &plan,
+                board: &board,
                 updater: &Updater::new(),
                 community,
                 feedback: &feedback,

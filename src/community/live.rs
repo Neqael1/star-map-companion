@@ -35,12 +35,16 @@ use tokio::{
 
 use super::{
     ANSWER_LIMIT, Community, Key, NAME_LIMIT, RECHECK, REFRESH_EVERY, Trouble, WHOLE,
-    asked_to_wait, finish, finish_or_trouble, hauls, is_id, known, plain, refusal, refused,
-    request,
+    asked_to_wait,
+    card::{self, Card},
+    finish, finish_or_trouble, hauls, is_id, known, plain, refusal, refused, request,
     share::{self, Whereabouts},
     unexpected,
 };
-use crate::{ApiError, feedback::words::Community as Private, https, telemetry::SHARED_TELEMETRY};
+use crate::{
+    ApiError, feedback::words::Community as Private, https, telemetry::SHARED_TELEMETRY,
+    vitals::Vitals,
+};
 
 /// While there is no connection: at least this long until the next try. The
 /// longest wait doubles each time, and how long it really is comes down to
@@ -85,6 +89,13 @@ struct PartyMember {
     squad: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status: Option<Whereabouts>,
+    /// What they say about themselves.
+    #[serde(
+        default,
+        deserialize_with = "card::read",
+        skip_serializing_if = "Option::is_none"
+    )]
+    card: Option<Card>,
     /// The server shows something of them, even if it isn't kept here.
     #[serde(skip)]
     is_shown: bool,
@@ -108,6 +119,42 @@ struct Party {
     /// The hauls it is for. `None` if the server knows no parties for hauls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hauls: Option<Vec<String>>,
+    /// The server takes cards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cards: bool,
+}
+
+/// What the status board shows of a party.
+#[derive(Serialize)]
+pub struct BoardParty {
+    cards: bool,
+    members: Vec<BoardMember>,
+    squads: Vec<BoardSquad>,
+}
+
+#[derive(Serialize)]
+struct BoardMember {
+    id: String,
+    name: String,
+    online: bool,
+    me: bool,
+    leader: bool,
+    squad: Option<String>,
+    card: Option<Card>,
+    /// From the game, as they have agreed to.
+    vitals: Option<Vitals>,
+}
+
+#[derive(Serialize)]
+struct BoardSquad {
+    id: String,
+    name: String,
+}
+
+impl BoardParty {
+    pub fn own_card(&self) -> Option<Card> {
+        self.members.iter().find(|member| member.me)?.card.clone()
+    }
 }
 
 /// There is a party for a haul that the player has to do with.
@@ -360,6 +407,30 @@ impl Live {
             party: member.is_some(),
             shown: member.is_some_and(|it| it.is_shown),
         })
+    }
+
+    /// Whether the server takes cards. `None` without a party, as far as is known.
+    pub fn takes_cards(&self, key: &Key) -> Option<bool> {
+        let last = self.last();
+        let last = last.as_ref().filter(|last| last.key == *key)?;
+        Some(last.news.party.as_ref()?.cards)
+    }
+
+    /// The server has accepted another card of `me`. What has come since it was
+    /// asked may be older than that, and if not, says the same.
+    pub fn change_card(
+        &self,
+        key: &Key,
+        me: &str,
+        after: impl FnOnce(Option<&Card>) -> Option<Card>,
+    ) {
+        let mut last = self.last();
+        if let Some(last) = last.as_mut().filter(|last| last.key == *key)
+            && let Some(member) = last.news.member_mut(me)
+        {
+            member.card = after(member.card.as_ref());
+            self.changed.send_replace(());
+        }
     }
 
     /// What the last news for this key says about that, if there was any.
@@ -732,6 +803,35 @@ impl Community {
     /// their ship can always see that, and stop it.
     pub fn news(&self) -> Option<Told> {
         self.news_with(None)
+    }
+
+    /// Told whenever `board_party` may be another one.
+    pub fn watch_party(&self) -> watch::Receiver<()> {
+        self.0.live.watch()
+    }
+
+    /// The party of whoever is signed in now, for the status board.
+    pub fn board_party(&self) -> Option<BoardParty> {
+        let Told { news, me, .. } = self.news()?;
+        let party = news.party?;
+        let members = party.members.into_iter().map(|member| BoardMember {
+            me: member.id == me,
+            leader: member.id == party.leader,
+            id: member.id,
+            name: member.name,
+            online: member.online,
+            squad: member.squad,
+            card: member.card,
+            vitals: None,
+        });
+        let squads = party.squads.unwrap_or_default().into_iter();
+        Some(BoardParty {
+            cards: party.cards,
+            members: members.collect(),
+            squads: squads
+                .map(|Squad { id, name, .. }| BoardSquad { id, name })
+                .collect(),
+        })
     }
 
     /// The same with the party that the server has just answered this key with,

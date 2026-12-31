@@ -1140,7 +1140,8 @@ async fn a_stop_ticked_anywhere_is_sent_once_with_nothing_else() {
     let catalog = Arc::new(Catalog::load().unwrap());
     let telemetry = TelemetryService::disconnected();
     let feedback = Feedback::with(catalog.clone(), &pilot.plan, &pilot.app.community, || None);
-    let phone = crate::mobile_app(catalog, telemetry, &pilot.plan, &feedback);
+    let board = Board::new(&telemetry, &pilot.app.community);
+    let phone = crate::mobile_app(catalog, telemetry, &pilot.plan, &board, &feedback);
     pilot
         .plans_on(&phone, json!([mission(&claim, &["everus"])]))
         .await;

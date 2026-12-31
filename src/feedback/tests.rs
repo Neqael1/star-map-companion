@@ -6,7 +6,7 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use super::*;
-use crate::{MobileShare, PhoneSharing, Services, TelemetryService, update::Updater};
+use crate::{MobileShare, PhoneSharing, Services, TelemetryService, board::Board, update::Updater};
 
 const HOST: &str = "127.0.0.1:4173";
 const DRAFT: &str = "/api/feedback/draft";
@@ -50,7 +50,8 @@ impl Rig {
         let plan = SharedPlan::load(None);
         let community = Community::none();
         let feedback = Feedback::with(catalog.clone(), &plan, &community, log);
-        let phone = crate::mobile_app(catalog.clone(), telemetry.clone(), &plan, &feedback);
+        let board = Board::new(&telemetry, &community);
+        let phone = crate::mobile_app(catalog.clone(), telemetry.clone(), &plan, &board, &feedback);
         let sharing = PhoneSharing {
             share: MobileShare::default(),
             mobile_app: phone.clone(),
@@ -58,6 +59,7 @@ impl Rig {
         };
         let services = Services {
             shared_plan: &plan,
+            board: &board,
             updater: &Updater::new(),
             community: &community,
             feedback: &feedback,

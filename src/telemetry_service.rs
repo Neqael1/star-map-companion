@@ -36,6 +36,8 @@ const VITALS_AGE: Duration = Duration::from_secs(5);
 const FRAMES: usize = 8;
 const MAX_RETRY: Duration = Duration::from_secs(30);
 pub const MAX_AGE: Duration = Duration::from_secs(10);
+/// It isn't known yet whether there is a saved passphrase.
+const RESTORING: &str = "restoring";
 const UNAVAILABLE: &str = "The telemetry background service is unavailable.";
 
 #[derive(Clone, Serialize, Default)]
@@ -242,6 +244,25 @@ impl TelemetryService {
         (service, say)
     }
 
+    /// Shows what a test wants of the player, and whether it is connected at all.
+    #[cfg(test)]
+    pub fn showing() -> (Self, impl Fn(bool, Option<Vitals>) + Clone + use<>) {
+        let (publish, status) = watch::channel(TelemetryStatus::default());
+        let (show, vitals) = watch::channel(None);
+        let service = Self {
+            commands: mpsc::channel(1).0,
+            status,
+            vitals,
+            balances: Arc::default(),
+        };
+        let publish = Arc::new((publish, show));
+        let say = move |enabled, vitals: Option<Vitals>| {
+            publish.1.send_replace(vitals.map(Arc::new));
+            publish.0.send_modify(|status| status.enabled = enabled);
+        };
+        (service, say)
+    }
+
     /// `read` passes on every frame and returns why there are no more.
     fn start<F>(
         vault: Vault,
@@ -252,7 +273,7 @@ impl TelemetryService {
     {
         let (commands, mut inbox) = mpsc::channel::<Command>(8);
         let (publish, status) = watch::channel(TelemetryStatus {
-            phase: "restoring",
+            phase: RESTORING,
             message: "Checking for a saved telemetry passphrase…".into(),
             ..Default::default()
         });
@@ -338,8 +359,13 @@ impl TelemetryService {
         }
     }
 
+    /// Whether the player wants to be connected, as far as is known.
+    pub fn is_wanted(&self) -> bool {
+        let status = self.status.borrow();
+        status.enabled || status.phase == RESTORING
+    }
+
     /// How the player and what they fly are doing. `None` if that isn't known now.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the status board comes next"))]
     pub fn vitals(&self) -> watch::Receiver<Shown> {
         self.vitals.clone()
     }

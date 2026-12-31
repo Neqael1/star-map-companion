@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod board;
 mod community;
 mod feedback;
 mod game_log;
@@ -31,6 +32,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use board::Board;
 use feedback::{Feedback, Side};
 use mission::{Action, Mission};
 use mobile_share::{MobileShare, ShareInvite};
@@ -1222,6 +1224,42 @@ fn common_routes() -> Router<Arc<Catalog>> {
             }),
         )
         .route(
+            "/board.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/board.js"),
+                )
+            }),
+        )
+        .route(
+            "/board-text.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/board-text.js"),
+                )
+            }),
+        )
+        .route(
+            "/hulls.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/hulls.js"),
+                )
+            }),
+        )
+        .route(
+            "/hologram.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/hologram.js"),
+                )
+            }),
+        )
+        .route(
             "/map.js",
             get(|| async {
                 (
@@ -1264,6 +1302,7 @@ fn mobile_app(
     catalog: Arc<Catalog>,
     telemetry: TelemetryService,
     shared_plan: &SharedPlan,
+    board: &Board,
     feedback: &Feedback,
 ) -> Router {
     common_routes()
@@ -1274,6 +1313,7 @@ fn mobile_app(
         .route("/api/mobile-telemetry", get(telemetry_status))
         .layer(Extension(telemetry))
         .merge(shared_plan.routes())
+        .merge(board.routes())
         .merge(feedback.routes(Side::Paired))
         .with_state(catalog)
 }
@@ -1281,6 +1321,7 @@ fn mobile_app(
 /// What brings its own routes along.
 struct Services<'a> {
     shared_plan: &'a SharedPlan,
+    board: &'a Board,
     updater: &'a update::Updater,
     community: &'a community::Community,
     feedback: &'a Feedback,
@@ -1323,6 +1364,7 @@ fn desktop_app(
         .layer(Extension(telemetry))
         .layer(Extension(sharing))
         .merge(services.shared_plan.routes())
+        .merge(services.board.routes())
         .merge(services.feedback.routes(Side::Computer))
         .with_state(catalog)
         .layer(middleware::from_fn_with_state(host, check_host))
@@ -1364,7 +1406,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shared_plan = SharedPlan::open(address.port());
     let community = community::Community::new(address.port());
     let feedback = Feedback::new(catalog.clone(), &shared_plan, &community);
-    let mobile_app = mobile_app(catalog.clone(), telemetry.clone(), &shared_plan, &feedback);
+    let board = Board::new(&telemetry, &community);
+    let mobile_app = mobile_app(
+        catalog.clone(),
+        telemetry.clone(),
+        &shared_plan,
+        &board,
+        &feedback,
+    );
     let sharing = PhoneSharing {
         share: MobileShare::default(),
         mobile_app,
@@ -1378,6 +1427,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sharing,
         &Services {
             shared_plan: &shared_plan,
+            board: &board,
             updater: &updater,
             community: &community,
             feedback: &feedback,
@@ -1402,8 +1452,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         // The party shouldn't see for longer where the player was.
         community.close().await;
-        // Answer the devices that wait for a change to the plan.
+        // Answer the devices that wait for a change to the plan or the board.
         shared_plan.close();
+        board.close();
         restart
     })
     .await?;

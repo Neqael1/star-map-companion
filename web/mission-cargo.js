@@ -303,6 +303,8 @@ export function cargoLots(missions) {
     for (const key of new Set([...pickups.keys(), ...deliveries.keys()])) {
       const sources = pickups.get(key) ?? [];
       const destinations = deliveries.get(key) ?? [];
+      // Boxes for a delivery that is done, which can be marked before its pickup is, need nothing more.
+      if (!sources.length && destinations.every(({ stop }) => stop.completed)) continue;
       const commodity = (sources[0] ?? destinations[0]).item.commodity;
       if (!sources.length || !destinations.length) {
         warn("Identify both pickup and delivery amounts for " + commodity + ".");

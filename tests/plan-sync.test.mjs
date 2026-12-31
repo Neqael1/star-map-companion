@@ -392,6 +392,29 @@ test("the computer starts the shared plan and a phone only shows it", async () =
   assert.deepEqual([ids(browser.plan), ids(desktop.plan)], [["a"], ["a"]]);
 });
 
+test("a change that can't wait is seen by the server before the next one undoes it", async () => {
+  for (const now of [true, false]) {
+    const { clock, server, page } = setup();
+    const desktop = page({ initial: plan([mission("a")]) });
+    void desktop.sync.start();
+    await clock.run(1000);
+    const seen = [];
+    const { handle } = server;
+    server.handle = (path, options) => {
+      if (options.method === "PUT") seen.push(JSON.parse(options.body).plan.missions[0].pickups[0].completed);
+      return handle(path, options);
+    };
+    const set = (completed) => desktop.change(({ missions }) => { missions[0].pickups[0].completed = completed; });
+    set(true);
+    if (now) desktop.sync.pushNow();
+    await new Promise(setImmediate);
+    set(false);
+    await clock.run(2000);
+    assert.deepEqual(seen, now ? [true, false] : [], "without it, nothing was ever different");
+    assert.equal(server.state().plan.missions[0].pickups[0].completed, false);
+  }
+});
+
 test("an empty browser that starts the shared plan doesn't empty the one with missions", async () => {
   const { clock, server, page } = setup();
   const empty = page({ initial: plan([]) });

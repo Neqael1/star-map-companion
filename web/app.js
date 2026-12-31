@@ -14,13 +14,13 @@ import { createCargoScenePanel, nameList } from "/cargo-scene-panel.js";
 import { resolveGameLocation } from "/game-location.js";
 import { createLocationPicker } from "/location-picker.js";
 import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
-import { createPlanSync } from "/plan-sync.js";
+import { browserStorage, createPlanSync } from "/plan-sync.js";
 import { bindCommunity } from "/community.js";
 import { ignoreHeldKeys } from "/community-hauls.js";
 import { describePlanner, rememberError, reportProblem, updateProblem } from "/feedback.js";
 import { updateNews } from "/update-news.js";
 import {
-  answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, partNote, partOf, payDelivered, payEnded, payFinished, postKey, postReason, rewardText, tidyHauls, wholeQuestion,
+  answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, partNote, partOf, payDelivered, payEnded, payFinished, payMarked, postKey, postReason, rewardText, tidyHauls, wholeQuestion,
 } from "/hauls.js";
 
 const $ = (id) => document.getElementById(id);
@@ -66,6 +66,8 @@ let planProblem = "";
 let waypointToCopy = "";
 // The hauls of the community, where this page has them.
 let hauls = null;
+// The claims of parts with a stop that was marked as done on another device.
+const markedElsewhere = new Set();
 // The mission whose removal is being asked about, since it is a part that others wait for.
 let givingBack = null;
 // Stops the player opened or closed in the flight plan, by location and visit order.
@@ -292,6 +294,7 @@ function showPlan(plan) {
   $("cargo-ship").value = state.ship;
   $("auto-ship").checked = state.autoShip;
   editSameMission(editing, "This mission was removed on another device.");
+  takePay(payMarked(haulPlan(), state.earnings, markedElsewhere, Date.now()));
   renderMissions();
   renderLocationFollow();
   replan();
@@ -1124,7 +1127,9 @@ function placeChoice(mission, choice) {
 function removePart(mission, said) {
   if (mission === editingMission) $("mission-dialog").close();
   const before = haulPlan();
-  const { id, part } = partOf(mission);
+  const { id, part, claim } = partOf(mission);
+  // It may still be the player's in the community, but they have just taken it out.
+  hauls?.leave(claim);
   const isGone = (other) => partOf(other)?.id === id && partOf(other).part === part;
   changeHaulPlan(dropPart(before, id, part));
   toast(said, () => {
@@ -1380,6 +1385,7 @@ function renderMissions() {
     return row;
   });
   updateList("mission-list", byRun(entries));
+  hauls?.planChanged();
   renderEarnings();
   renderSelection();
 }
@@ -2406,21 +2412,27 @@ function bind() {
     showPlace: showOnMap,
     onMap: showPartyMembers,
     haulsChanged: () => renderMissions(),
+    offers: { root: $("haul-offers"), title: $("missions-title") },
+    storage: browserStorage(),
     plan: {
       read: haulPlan,
       write: changeHaulPlan,
       follow(change) {
         const before = haulPlan();
-        const next = change(before);
+        const { plan: next, claims } = change(before);
         if (next !== before) takeHaulPlan(next);
+        for (const claim of claims) markedElsewhere.add(claim);
+        const paid = takePay(payMarked(haulPlan(), state.earnings, markedElsewhere, Date.now()));
         const due = payDelivered(haulPlan(), state.earnings);
         if (due.hauls.length) {
           takePay(due);
           takeHaulPlan(tidyHauls(haulPlan()));
         }
-        if (next === before && !due.hauls.length) return;
+        if (next === before && !paid && !due.hauls.length) return;
         renderMissions();
         replan();
+        // The app has to see this as it is, before the player changes the same stop.
+        planSync?.pushNow();
       },
       newId: missionId,
       mission: (id) => state.missions.find((mission) => mission.id === id),

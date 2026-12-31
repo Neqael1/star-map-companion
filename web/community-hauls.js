@@ -1,9 +1,9 @@
 // Hauls that members post for others to help with: a section of the Community window, and the window for posting one.
 import { cargoText, countParts, day, describeBoxes, partProgress, partState, plural, scuText } from "./haul-text.js";
 import {
-  dropPart, followNews, hasCargoAboard, haulNews, haulRequest, haulsToClose, isAboard, isAsSent, joinDraft, divideDraft, draftProblem, enterLoad,
+  dropPart, followMarks, followNews, hasCargoAboard, haulNews, haulRequest, haulsToClose, isAboard, isAsSent, joinDraft, divideDraft, draftProblem, enterLoad,
   loadAmount, missingParts, missionsOfPart, postKey, postReason, postTitle, putParts, restoreWhole, sameContractHauls, strayCargo,
-  suggestParts, takePart, wrongTotals,
+  strayParts, suggestParts, takePart, wrongTotals,
 } from "./hauls.js";
 
 const OPEN_EVERY = 2000;
@@ -11,6 +11,10 @@ const CLOSED_EVERY = 10_000;
 const CLOSE_AGAIN = 60_000; // A haul that couldn't be closed is tried again after this.
 const LONG_LIST = 10;
 const NEWS_AT_ONCE = 3;
+const OFFER_AFTER = 1500; // Another tab may just be putting the part into the plan.
+const LEFT_KEY = "star-map-companion-left-parts";
+const PARTIES_KEY = "star-map-companion-haul-parties";
+const LEFT_LIMIT = 200;
 
 /** When to ask the app for news again, or null while nobody can see it. */
 export const haulDelay = ({ hidden, open }) => hidden ? null : open ? OPEN_EVERY : CLOSED_EVERY;
@@ -59,15 +63,90 @@ const write = (node, text) => {
 
 const list = (names) => names.length < 2 ? names.join("") : names.slice(0, -1).join(", ") + " and " + names.at(-1);
 
+/** What was marked on another device, in words: one text for each part and way. `marks` are those of followMarks. */
+export function marksText(marks, placeName) {
+  const groups = new Map();
+  for (const mark of marks) {
+    const key = JSON.stringify([mark.claim, mark.done, mark.logged]);
+    groups.set(key, [...groups.get(key) ?? [], mark]);
+  }
+  return [...groups.values()].map((same) => {
+    const [{ title, done, logged }] = same;
+    const what = [["pickup", "picked up at "], ["delivery", "delivered at "]].flatMap(([role, words]) => {
+      const places = same.filter((mark) => mark.role === role).map(({ location }) => placeName(location));
+      return places.length ? [words + list(places)] : [];
+    });
+    return (done ? "Marked" : "Undone") + " on another device: " + what.join(", ") + " for " + title + "." +
+      (logged ? " The game's log says that it is done, so it is marked again." : "");
+  });
+}
+
+/** What a part is called that isn't in the plan. */
+export const offerText = ({ title, number, parts }) => "You hold " + (parts > 1 ? "part " + number + " of " : "the haul ") + title + ", which isn't in your plan.";
+
+/**
+ * How it is with the party for a haul: {state, members, other, leads, hidden}, with the state "in" for a member of it,
+ * "there" for others and "none". `other` is another party of the player's, which they may lead. Null without a
+ * connection, and where the community has no parties for hauls. `live` is the news about who is online.
+ */
+export function haulParty(live, id) {
+  if (!live?.connected || !Array.isArray(live.haul_parties)) return null;
+  const { party, visible, me } = live;
+  if (party?.hauls?.includes(id)) return { state: "in", members: party.members.length, other: false, leads: party.leader === me, hidden: visible === false };
+  const members = live.haul_parties.find(({ haul }) => haul === id)?.members ?? 0;
+  return { state: members ? "there" : "none", members, other: Boolean(party), leads: party?.leader === me, hidden: visible === false };
+}
+
+/** What to ask before the player goes to the party for a haul: {text, yes}, or null if it does no more than they expect. */
+export function partyQuestion({ state, other, leads, hidden }) {
+  if (state === "there") return other ? { text: "You're in another party. Leave it and join this one?", yes: "Leave it and join" } : null;
+  // A party that they lead already becomes the one for the haul as well.
+  const leaves = other && !leads;
+  if (!leaves && !hidden) return null;
+  return {
+    text: [
+      hidden && "You appear offline. If you start a party, whoever posted this haul and everybody with a part of it will see that there is one, and its members will see you.",
+      leaves ? "You're in another party. Leave it and start one for this haul?" : "Start it anyway?",
+    ].filter(Boolean).join(" "),
+    yes: leaves ? "Leave it and start one" : "Start it",
+  };
+}
+
+/** Something that this device remembers, also in its other tabs and after a reload. Without storage, only this page does. */
+function kept(storage, key, otherwise) {
+  let last = otherwise;
+  return {
+    read() {
+      try {
+        const value = storage.getItem(key);
+        return value === null ? last : JSON.parse(value) ?? otherwise;
+      } catch {
+        return last;
+      }
+    },
+    write(value) {
+      last = value;
+      try {
+        storage.setItem(key, JSON.stringify(value));
+      } catch { /* See above. */ }
+    },
+  };
+}
+
 /**
  * `call(path, method, body)` asks the app and throws what to say, with the `code` of a refusal. `changed` is told
  * when the section or what can be done with missions comes or goes, `settled` follows a redraw that may have taken
  * the keyboard's place away, and `openWindow` shows this section. `plan` is the player's plan:
  *   read() and write(plan) with {missions, splits, hauls, dismissed}, mission(id), newId(), definition(mission),
  *   postKey(id, fresh), placeName(id), which is empty for a place the map doesn't have, misfit(part) as fitProblem gives it,
- *   follow(change), which writes only what differs, and announce(text, undo) for what is said outside the window.
+ *   follow(change), which writes only what differs, where change(plan) returns {plan, claims} with the parts on which
+ *   something was marked as done elsewhere, and announce(text, work, label) for what is said outside the window, with
+ *   "Undo" or another thing to do.
+ * `offers` is {root, title}: where the missions are listed, for parts that aren't among them. `party` is the player's:
+ * news() as in createCommunityLive, forHaul(id), which starts or joins the one for a haul and returns what else there is
+ * to say, and show(). `storage` is the browser's, or null.
  */
-export function createCommunityHauls({ root, dialog, call, changed, settled, openWindow, plan }) {
+export function createCommunityHauls({ root, dialog, offers, call, changed, settled, openWindow, plan, party, storage }) {
   const $ = (id) => root.querySelector("#" + id);
   let news = null;
   let before = null; // The answer before that, see followNews.
@@ -81,9 +160,18 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
   let quiet = false; // The next news has the player's own doing in it.
   let unread = null; // {id, text} of a haul that couldn't be read, and what was said about it.
   let lost = null; // A haul that isn't in the community any more.
-  let missed = ""; // What happened while the open window showed something else.
+  let missed = []; // What happened while the open window showed something else, the latest last.
   let timer;
   let whole = { open: false, closed: false };
+  let hurry = false; // Something is to be looked at again soon.
+  let answers = 0; // How many times the community has told its hauls.
+  let done = ""; // What was said about the player's own last action.
+  let stray = { server: null, parts: new Map() }; // Parts that aren't in the plan, by their claim, with {since, offered}.
+  let adding = null; // The claim of the one that is being added.
+  let shownOffers = "[]";
+  const left = kept(storage, LEFT_KEY, []); // Claims that this device doesn't offer any more.
+  const toldParties = kept(storage, PARTIES_KEY, {}); // {server, hauls} that are known to have a party.
+  const nameless = new Map(); // Hauls with a party, but no name so far, and how many answers there were then.
   const known = new Map(); // Whole hauls that were looked at or changed, by ID.
   const triedToClose = new Map();
   const drawn = new Map();
@@ -263,6 +351,95 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     return row;
   }
 
+  /* The party for a haul */
+
+  const concerns = (haul) => !haul.closed_at && (haul.poster?.id === news.me || haul.parts.some(({ holder }) => holder?.id === news.me));
+
+  function drawParty(haul) {
+    const about = haul && concerns(haul) ? haulParty(party.news(), haul.id) : null;
+    // One that was asked about something else, such as a party that the player has left since, is no longer to be answered.
+    if (asking?.key === "party" && asking.text !== (about && about.state !== "in" ? partyQuestion(about)?.text : undefined)) asking = null;
+    const open = asking?.key === "party" && asking;
+    put("community-haul-party", [about, open && open.text], () => {
+      if (!about) return [];
+      const { state, members, other, leads } = about;
+      const text = state === "in" ? "You're in this haul's party." : state === "there" ? plural(members, "member") + (members === 1 ? " is" : " are") + " in this haul's party." :
+        other && leads ? "The party that you lead will be the one for this haul too." : "";
+      const words = element("p", text);
+      // Where the keyboard goes afterwards, see partRow.
+      words.tabIndex = -1;
+      words.dataset.key = "party-state";
+      if (open) return [...text ? [words] : [], question(open)];
+      const [label, work] = state === "in" ? ["Show the party", () => party.show()] :
+        [state === "there" ? "Join them" : "Start a party for this haul", () => goToParty(haul.id)];
+      return [...text ? [words] : [], button(label, "button", "party", work, state === "there" ? "Join this haul's party" : undefined)];
+    });
+  }
+
+  function goToParty(id) {
+    const about = haulParty(party.news(), id);
+    if (!about || about.state === "in") return draw();
+    const doubt = partyQuestion(about);
+    const go = () => act(() => enterParty(id), () => keyed("party-state"));
+    if (doubt) ask("party", doubt.text, [doubt.yes, go]);
+    else void go();
+  }
+
+  /** Start the party for a haul or join it, whichever it is by now, and say what it was. */
+  async function enterParty(id) {
+    const led = haulParty(party.news(), id)?.leads;
+    const more = await party.forHaul(id);
+    const now = party.news()?.party;
+    return (now?.leader !== news?.me ? "You joined the party for this haul." : led ? "Your party is the one for this haul too now." :
+      "You started a party for this haul. Those with a part of it can join now.") + more;
+  }
+
+  /** From the message about a party. What has to be asked first is asked beside the haul. */
+  function joinParty(id) {
+    const about = haulParty(party.news(), id);
+    if (about?.state === "there" && !partyQuestion(about)) {
+      void act(() => enterParty(id), undefined, plan.announce);
+      return;
+    }
+    openWindow();
+    choose(id);
+    if (about?.state === "there") goToParty(id);
+  }
+
+  /** Say that there is a party for a haul of the player's, once on this device. */
+  function followParties() {
+    const live = party.news();
+    if (news?.state !== "ready" || working || !live?.connected || !Array.isArray(live.haul_parties) || live.me !== news.me) return;
+    const told = toldParties.read();
+    const before = told.server === news.server && Array.isArray(told.hauls) ? told.hauls : [];
+    const there = live.haul_parties.map(({ haul }) => haul);
+    for (const id of nameless.keys()) if (!there.includes(id)) nameless.delete(id);
+    const fresh = there.filter((id) => !before.includes(id) && !live.party?.hauls?.includes(id));
+    // It may be a haul that the next answer brings.
+    const waiting = fresh.filter((id) => !titleOf(id) && !(nameless.get(id) < answers));
+    let ask = false;
+    for (const id of waiting) if (!nameless.has(id)) {
+      nameless.set(id, answers);
+      ask = true;
+    }
+    const now = there.filter((id) => !waiting.includes(id));
+    if (told.server !== news.server || JSON.stringify(now) !== JSON.stringify(before)) toldParties.write({ server: news.server, hauls: now });
+    const said = fresh.filter((id) => !waiting.includes(id));
+    if (said.length === 1) say("There is a party for " + (titleOf(said[0]) ?? "a haul") + " now.", () => joinParty(said[0]), "Join");
+    else if (said.length) say("There are parties for " + list(said.map((id) => titleOf(id) ?? "a haul")) + " now.", openWindow, "Show hauls");
+    if (ask) void poll();
+  }
+
+  const titleOf = (id) => (summaryOf(id) ?? wholeHaul(id))?.title ?? null;
+
+  /** What others did is told once, where the player is. */
+  function say(text, work, label) {
+    // What the player has just done stays to be read.
+    if (shown) tell(done && $("community-hauls-status").textContent === done ? done + " " + text : text);
+    else if (open) missed = [...missed, text].slice(-NEWS_AT_ONCE);
+    else plan.announce(text, work, label);
+  }
+
   const mayClose = (haul) => !haul.closed_at && news.state === "ready" && (news.manage || haul.poster?.id === news.me);
   const canPutBack = (haul) => haul.closed_at && haul.outcome === "cancelled" && Boolean(plan.read().hauls[haul.id]?.original);
 
@@ -278,8 +455,9 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
       about.closed_at && (about.outcome === "delivered" ? "Delivered " : "Cancelled ") + "on " + day(about.closed_at) + ". Closed hauls are deleted after 30 days at most.",
     ].filter(Boolean) : [waiting].filter(Boolean);
     put("community-haul-facts", [lines, haul?.note], () => [...lines.map((line) => element("p", line, "note")), ...haul?.note ? [element("blockquote", haul.note)] : []]);
-    const flown = haul && plan.read().missions.map(({ haul: of, kept }) => of ?? kept).filter((of) => of?.id === haul.id);
     if (asking && !haul) asking = null;
+    drawParty(haul);
+    const flown = haul && plan.read().missions.map(({ haul: of, kept }) => of ?? kept).filter((of) => of?.id === haul.id);
     const question_ = asking && [asking.key, asking.text];
     put("community-haul-parts", [waiting, haul?.parts, haul?.closed_at, haul?.poster, news.state, news.manage, news.me, flown, question_, haul?.parts.map(plan.misfit)], () =>
       haul ? haul.parts.map((part, index) => partRow(haul, part, index)) : waiting ? [element("li", waiting, "note")] : []);
@@ -315,8 +493,8 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
 
   /* Actions */
 
-  /** One at a time. `work` returns what to say, and `focus` finds the keyboard's next place. */
-  async function act(work, focus = () => null) {
+  /** One at a time. `work` returns what to say with `speak`, and `focus` finds the keyboard's next place. */
+  async function act(work, focus = () => null, speak = tell) {
     if (working) return;
     working = quiet = true;
     latest += 1;
@@ -337,7 +515,8 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     if (whose === who) {
       asking = null;
       draw();
-      tell(said);
+      speak(said);
+      done = speak === tell ? said : "";
       if (shown) (failed ? $("community-haul-title") : focus() ?? $("community-haul-title")).focus();
       if (failed && chosen) void read(chosen);
     }
@@ -347,24 +526,100 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
   const newPlan = (haul, options) => {
     learn(haul);
     const put = putParts(plan.read(), haul, { me: news.me, server: news.server, newId: plan.newId, ...options });
+    const back = new Set(haul.parts.filter(({ id }) => options.parts?.includes(id) ?? true).map((part) => part.claim));
+    if (left.read().some((claim) => back.has(claim))) left.write(left.read().filter((claim) => !back.has(claim)));
     plan.write(put.plan);
+  };
+
+  /** Don't offer a part again that the player doesn't want in their plan. */
+  const leave = (claim) => {
+    if (claim) left.write([...left.read().filter((it) => it !== claim), claim].slice(-LEFT_LIMIT));
+    drawOffers();
   };
 
   /** The places of a part that this version of the app doesn't have on its map. */
   const unknownPlaces = (part) => [...part.pickups, ...part.deliveries].filter(({ place }) => !plan.placeName(place.id));
 
+  async function bringIn(id, part) {
+    const haul = await call(path(id));
+    // It may have been out of reach when it was asked last.
+    if (!news) await poll();
+    if (!news) throw new Error("Your community can't be reached right now. Try again in a moment.");
+    const held = haul.parts.find((it) => it.id === part);
+    learn(haul);
+    if (held?.holder?.id !== news.me) throw new Error("This part isn't yours any more.");
+    if (haul.closed_at) throw new Error("This haul has just been closed.");
+    if (unknownPlaces(held).length) throw new Error("Your app's map doesn't have every place of this part. Update the app first.");
+    const aboard = strayCargo(plan.read(), haul, [part]);
+    if (aboard.length) throw new Error("Your plan has the whole contract, with cargo from " + list(aboard.map(plan.placeName)) + " aboard that isn't in this part. Undo that stop or finish it first.");
+    newPlan(haul, { parts: [part] });
+  }
+
   function addToPlan(id, part) {
     void act(async () => {
-      const haul = await call(path(id));
-      const held = haul.parts.find((it) => it.id === part);
-      learn(haul);
-      if (held?.holder?.id !== news.me) throw new Error("This part isn't yours any more.");
-      if (unknownPlaces(held).length) throw new Error("Your app's map doesn't have every place of this part. Update the app first.");
-      const stray = strayCargo(plan.read(), haul, [part]);
-      if (stray.length) throw new Error("Your plan has the whole contract, with cargo from " + list(stray.map(plan.placeName)) + " aboard that isn't in this part. Undo that stop or finish it first.");
-      newPlan(haul, { parts: [part] });
+      await bringIn(id, part);
       return "It is in your plan.";
     }, () => keyed("part:" + part));
+  }
+
+  /* Parts that the player holds, but that aren't in this plan: beside the missions */
+
+  /** Note which parts those are. One is only offered once it has been missing for a moment, and not while one is on its way. */
+  function seekParts() {
+    const before = stray.server === news.server ? stray.parts : new Map();
+    const busy = working || post.isSending();
+    const now = Date.now();
+    stray = {
+      server: news.server,
+      parts: new Map(strayParts(plan.read(), news, wholeHaul).map((part) => {
+        const was = before.get(part.claim);
+        const offered = Boolean(was?.offered || was && !busy && now - was.since >= OFFER_AFTER);
+        hurry ||= !offered && !left.read().includes(part.claim);
+        return [part.claim, { ...part, offered, since: was && !busy ? was.since : now }];
+      })),
+    };
+  }
+
+  function drawOffers() {
+    const current = plan.read();
+    const skipped = left.read();
+    const parts = [...stray.parts.values()].filter(({ offered, claim, haul, part }) => offered && !skipped.includes(claim) && !missionsOfPart(current, haul, part).length);
+    const shows = JSON.stringify([parts.map(({ claim, title }) => [claim, title]), parts.some(({ claim }) => claim === adding) && adding]);
+    if (shows === shownOffers) return;
+    shownOffers = shows;
+    const inside = offers.root.contains(document.activeElement);
+    const key = inside ? document.activeElement.dataset.key : null;
+    offers.root.replaceChildren(...parts.map((part) => {
+      const row = element("li", undefined, "haul-offer");
+      const name = (part.parts > 1 ? "part " + part.number + " of " : "") + part.title;
+      const actions = element("div", undefined, "community-row-actions");
+      const add = part.claim === adding ? "Adding…" : "Add to plan";
+      actions.append(button(add, "button primary", "offer:" + part.claim, () => addOffered(part, name), add + " " + name),
+        button("Not now", "button", "later:" + part.claim, () => {
+          leave(part.claim);
+          plan.announce("You can still add it under Hauls in the Community window.");
+        }, "Not now: " + name));
+      row.append(element("p", offerText(part)), actions);
+      return row;
+    }));
+    offers.root.hidden = !parts.length;
+    // Not on the next one, or a key pressed twice would answer that as well.
+    if (inside) (key && offers.root.querySelector('[data-key="' + CSS.escape(key) + '"]') || offers.title).focus({ preventScroll: true });
+  }
+
+  function addOffered({ claim, haul, part }, name) {
+    if (working) return;
+    adding = claim;
+    drawOffers();
+    void act(async () => {
+      try {
+        await bringIn(haul, part);
+      } finally {
+        adding = null;
+        drawOffers();
+      }
+      return name[0].toUpperCase() + name.slice(1) + " is in your plan now.";
+    }, undefined, plan.announce);
   }
 
   function claim(haul, part, name) {
@@ -409,6 +664,7 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     } catch (error) {
       if (!["part_taken", "haul_closed", "not_found"].includes(error.code)) throw error;
     }
+    leave(claimed);
     plan.write(dropPart(plan.read(), id, part));
   }
 
@@ -476,22 +732,32 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     const last = news;
     news = next;
     if (next?.state === "ready") {
-      plan.follow((current) => followNews(current, next, plan.newId, before));
-      const told = quiet || working ? [] : haulNews(before, next);
+      answers++;
+      let marks = [];
+      plan.follow((current) => {
+        const marked = followMarks(followNews(current, next, plan.newId, before), next, before);
+        marks = marked.marks;
+        return { plan: marked.plan, claims: marks.filter((mark) => mark.done).map(({ claim }) => claim) };
+      });
+      // The app may have to see what the game's log says once more, and soon.
+      hurry ||= marks.length > 0;
+      const told = [...marksText(marks, plan.placeName), ...quiet || working ? [] : haulNews(before, next)];
       quiet = working;
       before = next;
-      if (told.length) {
-        const text = told.slice(0, NEWS_AT_ONCE).join(" ") + (told.length > NEWS_AT_ONCE ? " And " + plural(told.length - NEWS_AT_ONCE, "more change") + "." : "");
-        if (shown) tell(text);
-        else if (open) missed = text;
-        else plan.announce(text);
-      }
+      if (told.length) say(told.slice(0, NEWS_AT_ONCE).join(" ") + (told.length > NEWS_AT_ONCE ? " And " + plural(told.length - NEWS_AT_ONCE, "more change") + "." : ""));
       void closeEnded();
-    } else if (!hasHauls(next)) before = null;
+      seekParts();
+      followParties();
+    } else {
+      if (!hasHauls(next)) before = null;
+      // Without an answer it isn't known, so what is offered stays.
+      if (next && (["signed_out", "unsupported"].includes(next.state) || next.server && next.server !== stray.server)) stray = { server: null, parts: new Map() };
+    }
     if (!hasHauls(next)) chosen = asking = null;
     const focused = root.contains(document.activeElement);
     if (had !== hasHauls(next) || could !== canPost() || last?.server !== next?.server) changed();
     draw();
+    drawOffers();
     if (chosen && unread?.id === chosen && next?.state === "ready") void read(chosen);
     if (focused && !root.contains(document.activeElement)) settled();
   }
@@ -523,7 +789,8 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
   function schedule() {
     clearTimeout(timer);
     const delay = haulDelay({ hidden: document.hidden, open });
-    if (delay !== null) timer = setTimeout(poll, delay);
+    if (delay !== null) timer = setTimeout(poll, hurry ? OPEN_EVERY : delay);
+    hurry = false;
   }
 
   /** `identity` tells one sign-in from another, and is null while there is none. */
@@ -535,21 +802,21 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
       asking = null;
       known.clear();
       drawn.clear();
-      missed = "";
+      missed = [];
       tell("");
     }
     if (next.open !== open) {
       open = next.open;
       if (!open) chosen = null;
-      missed = "";
+      missed = [];
       void poll();
     }
     if (next.shown !== shown) {
       shown = next.shown;
       asking = null;
       whole = { open: false, closed: false };
-      tell(shown ? missed : "");
-      missed = "";
+      tell(shown ? missed.join(" ") : "");
+      missed = [];
       draw();
       if (shown && chosen) $("community-haul-title").focus();
     }
@@ -594,6 +861,16 @@ export function createCommunityHauls({ root, dialog, call, changed, settled, ope
     /** Whether the community may not know yet what the player did on their parts. */
     isBehind: () => !canPost() || news.unsent > 0,
     post: (mission) => post.open(mission),
+    titleOf,
+    /** The player has taken this part out of the plan, though it is still theirs. */
+    leave,
+    /** The plan may have other missions now. */
+    planChanged: drawOffers,
+    /** There is news about the player's party or those for hauls. */
+    partyChanged() {
+      followParties();
+      if (chosen && news && !root.hidden) drawParty(wholeHaul(chosen));
+    },
     open(id) {
       openWindow();
       choose(id);
@@ -909,6 +1186,7 @@ function createPostDialog({ dialog, plan, call, known, posted }) {
   for (const id of ["post-close", "post-cancel"]) $(id).addEventListener("click", () => dialog.close());
 
   return {
+    isSending: () => sending,
     open(id) {
       const found = plan.mission(id);
       if (!found || sending) return;

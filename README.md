@@ -120,6 +120,12 @@ A mission that is too big for one ship can be flown by several members. Choose *
 
 The game pays only the player who accepted the contract, so agree among yourselves on how to share the reward. A mission you posted counts once in your **Earnings**, for all of it, when the haul is delivered. When the game ends that contract, the app of whoever posted it closes the haul. A haul also closes once all its parts are delivered.
 
+Stops that you mark on the community's web page, for example on your phone, are marked in your plan too, while the app's page is open and visible on the computer. They count for your route, runs, cargo bays and **Earnings** as if you had marked them in the app. If `Game.log` says that a stop is done, it stays done.
+
+If you hold a part that isn't in your plan, such as one you claimed on the web page, the app offers it under **Missions**: **Add to plan**, or **Not now**, after which this browser doesn't ask about that part again. You can still add it under **Hauls**.
+
+Whoever posted a haul, and everybody with a part of it, can choose **Start a party for this haul** on it, or join the one that has started, without a code. If you lead a party already, it becomes the one for the haul as well. The others with a part are told that there is a party and how many are in it, but not who. That's so even if you appear offline, and the app asks before you start one then. This needs a community server with version 0.9.0 or newer.
+
 - **What is sent when you post:** the mission's title, your note, the places, cargo and boxes of each part, which parts are yours, which stops of those are done, and the game's IDs of the contract, so that apps recognize it. Afterwards, the app sends which parts you claim and which of their stops you complete. All members see it, with your name.
 - **What is never sent:** what the mission pays, your balance and earnings, your ship, where you are, and the rest of your plan.
 - **How long it is kept:** the server stores hauls, and deletes them 30 days after they are closed at the latest. Closed ones go earlier when there are many: it keeps the newest 50 of each member who posts, and 1,000 in all. The activity log keeps for 90 days who posted a haul, and who closed one or freed a part of somebody else, with the haul's title. If you delete your account, your parts are free again, your open hauls are closed and your name is gone from all of them. The title and note you wrote stay until the haul is deleted.

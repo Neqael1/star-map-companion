@@ -167,7 +167,7 @@ function running(first) {
   opener.append(Object.assign(element("span"), { className: "badge" }));
   const asked = [];
   const page = {
-    root, asked, now: first,
+    root, asked, now: first, titles: {}, opened: [], heard: 0,
     $: (id) => root.querySelector("#" + id),
     /** What is on its way, apart from the page's own checks. */
     waiting: () => asked.filter(({ settled }) => !settled),
@@ -199,7 +199,10 @@ function running(first) {
     asked.push(Object.assign(request, { answer: settle(resolve), fail: settle((text) => reject(new Error(text))) }));
     return promise;
   };
-  page.live = createCommunityLive({ root, opener, call, changed() {}, settled() {}, locate: () => null, showPlace() {}, onMap() {}, connectGame() {} });
+  page.live = createCommunityLive({
+    root, opener, call, changed() {}, settled() {}, locate: () => null, showPlace() {}, onMap() {}, connectGame() {},
+    haulTitle: (id) => page.titles[id] ?? null, openHaul: (id) => page.opened.push(id), heard: () => page.heard++,
+  });
   page.live.show({ account: accounts[0], identity: "example a1", open: true, shown: true });
   return page;
 }
@@ -334,4 +337,52 @@ test("the box for a member is named after them, and says what its buttons do", a
   const names = [...box.all()].filter(({ tagName }) => tagName === "button").map((button) => button.getAttribute("aria-label") ?? button.textContent);
   assert.deepEqual(names, ["Move Bo to the squad Bravo", "Take Bo out of the squad", "Don't have Bo lead Alpha any more", "Make Bo the leader", "Remove Bo from the party", "Cancel"]);
   assert.match(box.textContent, /^BoMove to squadBravo/);
+});
+
+const OFF = { on: false, state: "off", lingering: false, elsewhere: false };
+
+test("the party says which hauls it is for, with a way to each", async (context) => {
+  ended(context);
+  const page = running(news(["a1", "a2"], { me: "a1", share: OFF, party: party(["a1", "a2"], { hauls: ["h1", "h2"] }), haul_parties: [] }));
+  page.titles.h1 = "<b>Quartz</b>";
+  await turnAround();
+  const box = page.$("community-party-hauls");
+  assert.equal(box.textContent, "This party is for<b>Quartz</b>a haul");
+  assert.equal([...box.all()].some(({ tagName }) => tagName === "b"), false, "only text");
+  page.root.querySelector('[data-key="haul:h2"]').focus();
+  // The name comes with the news of hauls.
+  page.titles.h2 = "Copper";
+  await page.see(page.now);
+  assert.match(box.textContent, /Copper$/);
+  assert.equal(document.activeElement.dataset.key, "haul:h2");
+  await page.click("haul:h2");
+  assert.deepEqual(page.opened, ["h2"]);
+  for (const hauls of [[], undefined]) {
+    await page.see(news(["a1", "a2"], { me: "a1", share: OFF, party: party(["a1", "a2"], { hauls }) }));
+    assert.equal(box.hidden, true);
+  }
+});
+
+test("the party for a haul is started once, and its answer is the news", async (context) => {
+  ended(context);
+  const page = running(news(["a1"], { me: "a1", share: OFF, haul_parties: [] }));
+  await turnAround();
+  const going = page.live.forHaul("h1");
+  await assert.rejects(page.live.forHaul("h1"), /just being changed/);
+  const [request, ...more] = page.waiting();
+  assert.deepEqual([request.path, request.method, more], ["/hauls/h1/party", "POST", []]);
+  const heard = page.heard;
+  page.now = news(["a1"], { me: "a1", share: { on: true, state: "sharing" }, party: party(["a1"], { hauls: ["h1"], squads: [] }), haul_parties: [{ haul: "h1", members: 1 }] });
+  await request.answer(page.now);
+  assert.equal(await going, " Its members see your ship and location while you play.");
+  assert.deepEqual(page.live.news().party.hauls, ["h1"]);
+  assert.ok(page.heard > heard, "the haul's own section is told");
+  const failing = page.live.forHaul("h2");
+  const refused = assert.rejects(failing, /full/);
+  await page.waiting()[0].fail("This party is full.");
+  await refused;
+  assert.equal(page.$("community-live-status").textContent, "", "it is said where it was asked");
+  const third = page.live.forHaul("h2");
+  await page.waiting()[0].answer(page.now);
+  await third;
 });

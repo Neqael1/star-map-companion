@@ -119,9 +119,10 @@ export const membersOnMap = (party, self, locate) => (party?.members ?? []).flat
  * `call(path, method, body)` asks the app and throws what to say. `changed` is told when the section comes or
  * goes, and `settled` follows a redraw that may have taken the keyboard's place away. `locate(names)` finds a
  * place on the map, `showPlace(id)` shows it there, `onMap(members)` is told who is where, and `connectGame`
- * leads to the game connection.
+ * leads to the game connection. `haulTitle(id)` is what a haul is called, if that is known, `openHaul(id)` shows it, and
+ * `heard` is told after every answer.
  */
-export function createCommunityLive({ root, opener, call, changed, settled, locate, showPlace, onMap, connectGame }) {
+export function createCommunityLive({ root, opener, call, changed, settled, locate, showPlace, onMap, connectGame, haulTitle, openHaul, heard: tellOthers }) {
   const $ = (id) => root.querySelector("#" + id);
   const badge = opener.querySelector(".badge");
   let news = null; // The last answer. Null when signed out, or when the community has nothing of the kind.
@@ -435,6 +436,12 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     drawNaming(party);
     if (asking && !stands(party)) asking = null;
     say("community-party-code", party?.code ?? "");
+    const flown = (party?.hauls ?? []).map((id) => [id, haulTitle(id) ?? "a haul"]);
+    $("community-party-hauls").hidden = !flown.length;
+    put("community-party-hauls", flown, () => flown.length ? [
+      element("span", "This party is for", "note"),
+      ...flown.map(([id, title]) => button(title, "community-haul-open", "haul:" + id, () => openHaul(id), "Show the haul " + title)),
+    ] : []);
     const still = party && { ...party, members: party.members.map(({ status, ...member }) => member) };
     put("community-party-members", [still, asking, account?.id], () => party ? memberGroups(party) : []);
     drawWhereabouts(party);
@@ -457,6 +464,7 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     const focused = root.contains(document.activeElement) ? document.activeElement : null;
     if (was !== place()) changed();
     draw();
+    tellOthers();
     void readNames();
     // Only when this took the control away: a player who is reading isn't moved every second. One that was
     // drawn anew has the keyboard's place already.
@@ -505,37 +513,55 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
     if (delay !== null) timer = setTimeout(poll, delay);
   }
 
-  /** One action at a time; each answers with the news as it is then. */
-  async function act(work, done, focus = () => $("community-party-title")) {
-    if (working) return;
+  /** Have something changed and take over the answer, which is the news as it is then. `then` follows if that still matters. */
+  async function change(work, then) {
     working = true;
     latest += 1; // An answer from before would undo it.
     schedule();
     root.setAttribute("aria-busy", "true");
-    tell("");
     const whose = who;
     const asked = ++count;
-    let failed = false;
+    let failed = true;
     try {
       const next = await work();
       latest += 1; // So would one that is still on its way now.
+      failed = false;
       if (whose === who) {
         asking = null;
         working = false;
         take(next, asked, true);
+        then();
+      }
+    } finally {
+      working = false;
+      root.removeAttribute("aria-busy");
+      draw();
+      // Part of it may have been done all the same.
+      if (failed) void poll();
+      else schedule();
+    }
+  }
+
+  /** One action at a time. `done` returns what to say. */
+  async function act(work, done, focus = () => $("community-party-title")) {
+    if (working) return;
+    tell("");
+    const whose = who;
+    try {
+      await change(work, () => {
         tell(done());
         if (shown) focus()?.focus();
-      }
+      });
     } catch (error) {
-      failed = true;
       if (whose === who) tell(error.message);
     }
-    working = false;
-    root.removeAttribute("aria-busy");
-    draw();
-    // Part of it may have been done all the same.
-    if (failed) void poll();
-    else schedule();
+  }
+
+  /** Start the party for a haul or join it, for the section that shows the haul. Returns what to say about sharing. */
+  async function forHaul(id) {
+    if (working) throw new Error("Your party is just being changed. Try again in a moment.");
+    await change(() => call("/hauls/" + encodeURIComponent(id) + "/party", "POST", {}), () => {});
+    return sharedToo();
   }
 
   /**
@@ -711,5 +737,5 @@ export function createCommunityLive({ root, opener, call, changed, settled, loca
   document.addEventListener("visibilitychange", () => void poll());
   void poll();
 
-  return { show, news: () => news };
+  return { show, news: () => news, forHaul };
 }

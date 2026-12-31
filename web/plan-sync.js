@@ -496,7 +496,8 @@ const MAX_RETRY_MS = 15_000;
 // Browsers refuse larger requests that may outlive the page.
 const KEEPALIVE_BYTES = 60_000;
 
-function browserStorage() {
+/** What this browser keeps, or null if it doesn't let the page keep anything. */
+export function browserStorage() {
   try {
     return globalThis.localStorage;
   } catch {
@@ -508,7 +509,8 @@ function browserStorage() {
  * Keep this page's plan and the server's plan the same.
  *
  * `read()` returns the plan on the page and `apply(plan)` replaces it. Call `start()` once the page shows
- * its saved plan, `push()` after every local change, `hide()` and `show()` as the page is hidden and shown.
+ * its saved plan, `push()` after every local change, `pushNow()` if one can't wait, and `hide()` and `show()` as
+ * the page is hidden and shown.
  */
 export function createPlanSync({
   paired = false, read, apply, onStatus = () => {}, storage = browserStorage(), storageKey = STORAGE_KEY,
@@ -812,11 +814,16 @@ export function createPlanSync({
     report(phase, message, changed);
   }
 
+  /** Send a local change without waiting for more, so that the server sees it even if it is taken back right after. */
+  function pushNow() {
+    if (pushTimer && !stopped) flush();
+  }
+
   /** The page is hidden or closing: send what is left and stop holding a connection. */
   function hide() {
     hidden = true;
     if (!started || stopped) return;
-    if (pushTimer) flush();
+    pushNow();
     interruptWait?.();
   }
 
@@ -837,5 +844,5 @@ export function createPlanSync({
     answered();
   }
 
-  return { start, push, hide, show, stop };
+  return { start, push, pushNow, hide, show, stop };
 }

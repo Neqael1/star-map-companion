@@ -789,6 +789,61 @@ export function followNews(plan, news, newId, before = news) {
   return next === plan ? plan : tidyHauls(next);
 }
 
+/** Whether it is the game, and not only the player, that says a stop is done. */
+const isDoneInGame = (mission, stop) => isLogged(stop) || mission.log?.ended === "complete";
+
+/**
+ * Take over the stops that were marked on another device or in a browser: `news.elsewhere` is
+ * [{id, part, claim, pickups: {place: done}, deliveries}], on which the app and the community disagree although nothing
+ * was done here. Returns {plan, marks}, with [{claim, title, role, location, done, logged}] for what is new to this plan.
+ *
+ * The game has the last word. A stop that it says is done is only undone until the app has seen that, which is when an
+ * answer doesn't list it any more. Being marked again then counts as this device's doing, so the community hears of it
+ * as well. Otherwise the two would disagree for ever. `before` is the answer before that.
+ */
+export function followMarks(plan, news, before = null) {
+  const marks = new Map();
+  if (news?.state !== "ready") return { plan, marks: [] };
+  const entry = (answer, haul) => haul?.server === news.server && answer?.server === news.server &&
+    answer.elsewhere?.find(({ id, part, claim }) => id === haul.id && part === haul.part && claim === haul.claim) || null;
+  let changed = false;
+  const follow = (mission, mark) => {
+    const [now, was] = [entry(news, mission.haul), entry(before, mission.haul)];
+    if (!now && !was) return mission;
+    let next = mission;
+    for (const [role, key] of ROLES) {
+      const stops = mission[key].map((stop) => {
+        const { location } = stop;
+        const told = now?.[key]?.[location];
+        const again = typeof told !== "boolean" && was?.[key]?.[location] === false && isDoneInGame(mission, stop);
+        const done = again || told;
+        if (typeof done !== "boolean" || done === Boolean(stop.completed)) return stop;
+        if (!again) mark(mission, role, stop, done);
+        return { ...stop, completed: done };
+      });
+      if (stops.some((stop, index) => stop !== mission[key][index])) next = { ...next, [key]: stops };
+    }
+    changed ||= next !== mission;
+    return next;
+  };
+  const missions = plan.missions.map((mission) => follow(mission, ({ haul: { claim }, title }, role, stop, done) => {
+    const logged = !done && isDoneInGame(mission, stop);
+    // Every trip of a part has a stop of its own there, which is one for the community.
+    const key = JSON.stringify([claim, role, stop.location]);
+    if (!marks.has(key) || logged) marks.set(key, { claim, title: title.replace(/ \(trip \d+ of \d+\)$/, ""), role, location: stop.location, done, logged });
+  }));
+  // What was done before a mission was split stays done when its trips are joined, unless that is undone there too.
+  const undone = (stops, key, haul) => stops.map((stop) => stop.completed && entry(news, haul)?.[key]?.[stop.location] === false ? { ...stop, completed: false } : stop);
+  const splits = Object.fromEntries(Object.entries(plan.splits ?? {}).map(([id, whole]) => {
+    if (!entry(news, whole.haul)) return [id, whole];
+    const [pickups, deliveries] = ROLES.map(([, key]) => undone(whole[key], key, whole.haul));
+    if (![...pickups, ...deliveries].some((stop, index) => stop !== stopsOf(whole)[index])) return [id, whole];
+    changed = true;
+    return [id, { ...whole, pickups, deliveries }];
+  }));
+  return { plan: changed ? { ...plan, missions, splits } : plan, marks: [...marks.values()] };
+}
+
 /** How a haul ended: "delivered", "cancelled", "gone" after it was deleted, or nothing while it is open. */
 function closedAs(id, { mine, open, closed }) {
   const haul = [...mine, ...open, ...closed].find((it) => it.id === id);
@@ -956,6 +1011,13 @@ export function payFinished(plan, earnings, ids, at) {
   return paid;
 }
 
+/**
+ * Parts with a stop that was marked on another device. `claims` are remembered for as long as the page is open: what is
+ * still missing may have been done on a third one, whose plan arrives later. A mission that was paid isn't paid again.
+ */
+export const payMarked = (plan, earnings, claims, at) =>
+  payFinished(plan, earnings, missionIds(plan.missions.filter(({ haul }) => haul && claims.has(haul.claim))), at);
+
 /** The player's own hauls that were delivered. One of the game's contracts waits for the game, unless the haul is deleted first. */
 export function payDelivered(plan, earnings) {
   const paid = { earnings, missions: [], hauls: [] };
@@ -1001,6 +1063,20 @@ export function isPaidByGame(plan, mission) {
 /** Parts that the player holds but that aren't in this plan, such as those claimed on another computer. */
 export function missingParts(plan, haul, me) {
   return haul.closed_at ? [] : haul.parts.filter((part) => part.holder?.id === me && part.claim && !isIn(plan.missions, haul.id, part.id));
+}
+
+/**
+ * What to offer of the hauls in the news: [{claim, haul, part, title, number, parts}], for parts that still have to be
+ * flown. `newest(id)` is the newest that is known of a haul.
+ */
+export function strayParts(plan, { mine, me }, newest) {
+  return mine.map(({ id }) => newest(id)).flatMap((haul) => {
+    // The answer to a posting got lost, and the mission is still whole. Posting it again puts that right, but with a
+    // part beside it, its cargo would be in the plan twice.
+    if (haul.poster?.id === me && !plan.hauls?.[haul.id] && plan.missions.some((mission) => !partOf(mission) && postTitle(mission) === haul.title)) return [];
+    return missingParts(plan, haul, me).filter((part) => partProgress(part) !== "delivered")
+      .map((part) => ({ claim: part.claim, haul: haul.id, part: part.id, title: haul.title, number: haul.parts.indexOf(part) + 1, parts: haul.parts.length }));
+  });
 }
 
 /** What others did with the hauls that concern the player, in words, from two answers after each other. */

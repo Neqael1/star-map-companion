@@ -1,7 +1,7 @@
 //! The live connection against a small server that says what a test wants.
 
 use super::*;
-use crate::community::live::*;
+use crate::{community::live::*, telemetry::SHARED_TELEMETRY};
 use tokio::sync::mpsc;
 
 /// What the server has for the live connection.
@@ -62,6 +62,7 @@ pub fn squads(status: Value) -> Value {
 
 /// What the page is told of sharing while it is off.
 pub fn off(state: &str) -> Value {
+    let state = if SHARED_TELEMETRY { state } else { "paused" };
     json!({"on": false, "state": state, "lingering": false, "elsewhere": false})
 }
 

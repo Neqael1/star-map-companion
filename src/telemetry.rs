@@ -8,6 +8,10 @@ use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use prost::Message;
 use serde::Serialize;
 
+/// Whether anything that the game says may be sent to a community server, or taken
+/// from one. While this is off, no setting and no server can change that.
+pub const SHARED_TELEMETRY: bool = cfg!(feature = "shared-telemetry");
+
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_GRPC_FRAME_BYTES: usize = 1024 * 1024;
 const TELEMETRY_METHOD: &str = "/sc.game.telemetry.v1.GameTelemetryService/TelemetryStream";

@@ -5,6 +5,9 @@
 //! connected, and the player is in a party on a server that has squads, which
 //! is how a server shows that it knows what to do with them. The app sends
 //! them itself, so the page needn't be open.
+//!
+//! All of this is switched off unless `SHARED_TELEMETRY` is set. What is left then
+//! is to have a server show nothing more of what was sent before that.
 use std::{
     path::Path,
     sync::{
@@ -30,7 +33,7 @@ use super::{
 };
 use crate::{
     settings,
-    telemetry::Snapshot,
+    telemetry::{SHARED_TELEMETRY, Snapshot},
     telemetry_service::{TelemetryService, TelemetryStatus},
 };
 
@@ -61,6 +64,7 @@ pub const PLACE_LIMIT: usize = 8;
 
 pub const STILL_SEEN: &str =
     "Your party may still see your ship and location for up to 3 more minutes.";
+pub const PAUSED: &str = "Sharing your ship and location is switched off for now, until RSI confirms that players may share game telemetry with each other.";
 const NOT_SAVED: &str = "Sharing is off now, but may be on again when the app restarts.";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -216,6 +220,8 @@ pub struct Share {
 #[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
+    /// Nobody can share anything in this version.
+    Paused,
     Unsupported,
     Off,
     NoParty,
@@ -250,6 +256,11 @@ pub fn fingerprint(address: &Address, account: &str) -> String {
 
 impl Share {
     pub fn new(settings: Option<&Path>) -> Self {
+        if !SHARED_TELEMETRY && let Some(file) = settings {
+            // Whoever wants to share once that is possible again has to say so
+            // then. If this fails, there is the next start.
+            let _ = settings::set_shares_as(file, None);
+        }
         Self {
             on: watch::Sender::new(settings.and_then(settings::shares_as)),
             choices: AtomicU64::new(0),
@@ -263,7 +274,7 @@ impl Share {
     }
 
     pub fn is_on(&self, account: &str) -> bool {
-        self.on.borrow().as_deref() == Some(account)
+        SHARED_TELEMETRY && self.on.borrow().as_deref() == Some(account)
     }
 
     /// What there is to share, and until when that is known.
@@ -309,6 +320,7 @@ impl Share {
         let connected = matches!(connection, Some((_, None)));
         let told = self.told.load(Ordering::Relaxed);
         let state = match squads {
+            _ if !SHARED_TELEMETRY => Phase::Paused,
             Some(false) => Phase::Unsupported,
             _ if !on => Phase::Off,
             None if connected => Phase::NoParty,
@@ -628,6 +640,9 @@ impl Community {
     /// Switching it off is done at once, whatever else is going on. Switching it
     /// on takes effect once it is saved, unless the player has chosen again.
     async fn set_sharing(&self, on: bool) -> Result<(), String> {
+        if on && !SHARED_TELEMETRY {
+            return Err(PAUSED.into());
+        }
         let share = &self.0.share;
         let account = self.account();
         if on && account.is_none() {
@@ -693,4 +708,17 @@ pub async fn set_share(
     let work = community.clone();
     finish(async move { work.set_sharing(request.on).await }).await?;
     Ok::<_, ApiError>(Json(community.news()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_switch_stands_above_whatever_was_chosen() {
+        let share = Share::new(None);
+        share.on.send_replace(Some("mira".into()));
+        assert_eq!(share.is_on("mira"), SHARED_TELEMETRY);
+        assert!(!share.is_on("bo"));
+    }
 }

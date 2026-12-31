@@ -40,7 +40,7 @@ use super::{
     share::{self, Whereabouts},
     unexpected,
 };
-use crate::{ApiError, feedback::words::Community as Private, https};
+use crate::{ApiError, feedback::words::Community as Private, https, telemetry::SHARED_TELEMETRY};
 
 /// While there is no connection: at least this long until the next try. The
 /// longest wait doubles each time, and how long it really is comes down to
@@ -85,6 +85,9 @@ struct PartyMember {
     squad: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status: Option<Whereabouts>,
+    /// The server shows something of them, even if it isn't kept here.
+    #[serde(skip)]
+    is_shown: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -143,7 +146,10 @@ impl Party {
         for member in &mut self.members {
             member.squad = member.squad.take().filter(|id| ids.contains(id));
             let status = member.status.take().filter(|_| known);
-            member.status = status.and_then(Whereabouts::checked);
+            let status = status.and_then(Whereabouts::checked);
+            member.is_shown = status.is_some();
+            // Older apps may still share it.
+            member.status = status.filter(|_| SHARED_TELEMETRY);
         }
         for squad in self.squads.iter_mut().flatten() {
             squad.name = plain(&squad.name, 64);
@@ -352,7 +358,7 @@ impl Live {
             connected: last.lost.is_none(),
             lost: last.lost.map(|at| at.elapsed()).unwrap_or_default(),
             party: member.is_some(),
-            shown: member.is_some_and(|it| it.status.is_some()),
+            shown: member.is_some_and(|it| it.is_shown),
         })
     }
 
@@ -379,6 +385,7 @@ impl Live {
     pub fn show_status(&self, key: &Key, asked: u64, me: &str, status: Whereabouts) {
         self.correct(key, asked, |last| {
             if let Some(member) = last.news.member_mut(me) {
+                member.is_shown = true;
                 let before = member.status.replace(status);
                 last.said.get_or_insert(before);
             }
@@ -394,6 +401,7 @@ impl Live {
             && let Some(said) = last.said.take()
             && let Some(member) = last.news.member_mut(me)
         {
+            member.is_shown = said.is_some();
             member.status = said;
             self.changed.send_replace(());
         }
@@ -757,7 +765,7 @@ impl Community {
             news.party = party;
         }
         let squads = news.party.as_ref().map(|party| party.squads.is_some());
-        let seen = news.member(&me).is_some_and(|it| it.status.is_some());
+        let seen = news.member(&me).is_some_and(|it| it.is_shown);
         let connection = Some((last.stream, last.lost.map(|at| at.elapsed())));
         let share = self.0.share.shown(&account, connection, squads, seen);
         Some(Told { news, me, share })

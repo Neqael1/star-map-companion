@@ -1981,7 +1981,9 @@ mod tests {
     mod hauls;
     mod live;
     mod reports;
+    #[cfg(feature = "shared-telemetry")]
     mod share;
+    mod squads;
 
     use super::*;
     use crate::{

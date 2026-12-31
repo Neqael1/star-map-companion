@@ -2,7 +2,7 @@
 # Change the lines marked CHANGE.
 services:
   star-map-server:
-    image: ghcr.io/neqael1/star-map-server:0.9.0
+    image: ghcr.io/neqael1/star-map-server:0.10.0
     container_name: star-map-server
     restart: unless-stopped
     ports:

@@ -423,11 +423,15 @@ async function sending() {
   await all.clock.run(1000);
   const seen = [];
   const { handle } = all.server;
-  const at = { answer: true };
+  const at = { answer: true, ends: [] };
   all.server.handle = (path, options) => {
     if (options.method !== "PUT") return handle(path, options);
     const answer = handle(path, options);
-    if (answer.status === 200) seen.push(JSON.parse(options.body).plan.missions[0].pickups[0].completed);
+    if (answer.status === 200) {
+      const sent = JSON.parse(options.body).plan;
+      seen.push(sent.missions[0].pickups[0].completed);
+      at.ends.push(sent.end);
+    }
     if (!at.answer) throw new TypeError("Connection lost");
     return answer;
   };
@@ -452,7 +456,7 @@ test("a change that the server has to see gets there first, however long that ta
 });
 
 test("what another device changed meanwhile stays when a change is sent first", async () => {
-  const { clock, server, page, desktop, seen, set, done } = await sending();
+  const { clock, server, page, desktop, seen, set, done, at } = await sending();
   const other = page();
   void other.sync.start();
   await clock.run(1000);
@@ -467,6 +471,7 @@ test("what another device changed meanwhile stays when a change is sent first", 
   await clock.run(5000);
   assert.deepEqual([seen.slice(-2), done()], [[true, false], [false, false]]);
   assert.deepEqual([server.state().plan.end, desktop.plan.end], ["Lorville", "Lorville"]);
+  assert.deepEqual([...new Set(at.ends)], ["Lorville"], "nor is it gone for a moment");
 });
 
 test("a change stays undone although the answer to it got lost", async () => {
@@ -509,9 +514,10 @@ test("the page knows whether the server has the plan as it is shown", async () =
   set(true);
   assert.equal(desktop.sync.saved(), null);
   desktop.sync.pushNow();
-  await new Promise(setImmediate);
   set(false);
-  assert.equal(desktop.sync.saved(), null, "something else is on its way");
+  assert.equal(desktop.sync.saved(), null, "something else is to be sent");
+  await new Promise(setImmediate);
+  assert.equal(desktop.sync.saved(), null, "or on its way");
   await clock.run(5000);
   assert.equal(desktop.sync.saved(), server.revision);
   assert.notEqual(desktop.sync.saved(), before, "the plan looks the same, but was another in between");

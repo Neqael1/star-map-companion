@@ -131,6 +131,7 @@ function member(community, me = "a1", missions = [], { fail = null, ship = null,
         Object.assign(app, { undo, label });
       },
       tell({ text, work, label, holds, said }) {
+        if (app.busy) return;
         if (holds && !holds()) return;
         app.said.push(text);
         Object.assign(app, { undo: work, label });
@@ -747,6 +748,7 @@ screen("a party for a haul is started with one press, by those it is for", async
   await app.press("haul:" + id);
   assert.equal(partyText(app), "", "whoever has no part of it isn't told of any party");
   await app.press("claim:q1");
+  await app.wait(1500);
   assert.equal(partyText(app), "Start a party for this haul");
   app.enter = () => online({ party: partyOf("a1", [id], ["a1"]), haul_parties: [others(id, 1)] });
   app.key("party").focus();
@@ -922,6 +924,9 @@ screen("without anything to ask, the choice is shown again when the party has ch
   await app.press("party");
   assert.deepEqual([app.expected, partyText(app)], ["join", "Start a party for this haul"]);
   assert.equal(document.activeElement, app.key("party"));
+  app.key("claim:q1").focus();
+  await app.hear(online());
+  assert.equal(document.activeElement, app.key("claim:q1"), "the keyboard is only moved once");
   app.next = online({ haul_parties: [others(id, 2)] });
   await app.press("party");
   assert.deepEqual([app.expected, partyText(app)], ["start", "2 members are in this haul's party.Join them"]);
@@ -961,16 +966,29 @@ screen("what was done about a party is told by the answer, also if it comes with
 });
 
 screen("after a claim, nothing is offered about a party before there is news of it", async () => {
-  const community = haulServer();
-  const { id } = post(community, "b2");
-  const app = await looking(member(community, "a1", [], { live: online({ party: partyOf("a1") }) }));
-  await app.press("haul:" + id);
-  app.silent = true;
-  await app.press("claim:q1");
-  assert.equal(app.status(), "You claimed part 1. It is in your plan.");
-  assert.equal(partyText(app), "", "whether there is one already isn't known");
-  await app.hear(online({ party: partyOf("a1"), haul_parties: [others(id, 1)] }));
-  assert.equal(partyText(app), "1 member is in this haul's party.Join them");
+  for (const there of [true, false]) {
+    const community = haulServer();
+    const { id } = post(community, "b2");
+    const app = await looking(member(community, "a1", [], { live: online({ party: partyOf("a1") }) }));
+    await app.press("haul:" + id);
+    await app.press("claim:q1");
+    assert.equal(app.status(), "You claimed part 1. It is in your plan.");
+    await app.wait(1000);
+    // The app was asked again, but the server hasn't told it yet.
+    await app.hear(app.live);
+    assert.equal(partyText(app), "", "whether there is one already isn't known");
+    if (there) {
+      await app.hear(online({ party: partyOf("a1"), haul_parties: [others(id, 1)] }));
+      assert.equal(partyText(app), "1 member is in this haul's party.Join them", "at once");
+      continue;
+    }
+    app.silent = true;
+    await app.wait(1000);
+    app.hauls.partyChanged();
+    assert.equal(partyText(app), "", "that is still from before");
+    await app.hear(app.live);
+    assert.match(partyText(app), /Start a party for this haul$/);
+  }
 });
 
 screen("the question comes although the window finds out only later who is signed in", async () => {
@@ -993,6 +1011,18 @@ screen("the question comes although the window finds out only later who is signe
   show({ identity: "one", open: true, shown: true });
   assert.equal(document.activeElement, app.key("no:party"));
   assert.deepEqual(app.entered, []);
+  // Nor if only the section comes later.
+  show({ identity: null, open: false, shown: false });
+  opened = false;
+  app.hauls.show = (next) => {
+    if (opened) return show(next);
+    opened = true;
+    show({ identity: "one", open: true, shown: false });
+  };
+  app.undo();
+  await settled();
+  show({ identity: "one", open: true, shown: true });
+  assert.equal(document.activeElement, app.key("no:party"));
   // Cancelled is cancelled.
   await app.press("no:party");
   show({ identity: "one", open: true, shown: true });
@@ -1026,6 +1056,14 @@ screen("a party that starts behind another section is told when the window close
   app.hauls.show(closed);
   await app.wait();
   assert.equal(app.said.length, 0, "once on this device");
+  // It still waits behind an Undo when the page is reloaded.
+  const behind = memory();
+  const waiting = member(community, "a1", [], { live: started, storage: behind });
+  waiting.busy = true;
+  await settled();
+  const reloaded = member(community, "a1", [], { live: started, storage: behind });
+  await settled();
+  assert.deepEqual([waiting.said.length, reloaded.said.length], [0, 1]);
   const other = await open();
   other.hauls.show({ ...online_, shown: true });
   assert.equal(other.status(), "There is a party for Junior | Small Haul now.");
@@ -1161,6 +1199,7 @@ screen("news waits for an open Undo, and is said afterwards", async () => {
   page.own("Area18 complete", () => {});
   page.news.add(item("One."));
   page.news.add(item("Two."));
+  mock.timers.tick(200);
   assert.deepEqual([page.now.text, said], ["Area18 complete", []]);
   page.hide();
   assert.deepEqual([page.now.text, said], ["One. Two.", ["One.", "Two."]]);
@@ -1168,6 +1207,7 @@ screen("news waits for an open Undo, and is said afterwards", async () => {
   assert.equal(page.now, null, "once");
   page.window = true;
   page.news.add(item("Three."));
+  mock.timers.tick(200);
   assert.equal(page.now, null, "nobody could press anything behind a window");
   page.window = false;
   page.news.next();
@@ -1179,11 +1219,13 @@ screen("news with something to do about it has a message of its own, and is give
   let there = true;
   const join = () => {};
   page.own("Area18 complete", () => {});
-  page.news.add({ text: "One." });
   page.news.add({ text: "Party.", work: join, label: "Join", holds: () => there });
-  page.news.add({ text: "Two." });
+  page.news.add({ text: "One." });
+  page.news.add({ text: "Another party.", work() {}, label: "Join" });
+  mock.timers.tick(200);
   page.hide();
-  assert.deepEqual(page.now, { text: "One. Party.", work: join, label: "Join" });
+  assert.deepEqual(page.now, { text: "One. Party.", work: join, label: "Join" }, "what came later doesn't have to wait until that is gone");
+  mock.timers.tick(3000);
   // Something of the player's takes its place, and then it comes back.
   page.own("Copied");
   page.hide();
@@ -1191,19 +1233,27 @@ screen("news with something to do about it has a message of its own, and is give
   page.own("Copied");
   there = false;
   page.hide();
-  assert.equal(page.now.text, "Two. One.");
+  assert.equal(page.now.text, "One. Another party.");
 });
 
 screen("news that was read doesn't come back, and it never piles up", async () => {
   const page = messages();
-  page.news.add({ text: "Read." });
+  page.news.add({ text: "Read" });
+  page.news.add({ text: "together." });
+  mock.timers.tick(200);
+  assert.equal(page.now.text, "Read together.");
   mock.timers.tick(3000);
   page.own("Copied", () => {});
   let said = 0;
   for (let number = 1; number <= 9; number++) page.news.add({ text: number + ".", said: () => said++ });
   page.news.add({ text: "Party.", work() {}, label: "Join" });
   page.hide();
-  assert.deepEqual([page.now.text, said], ["8. 9. Party.", 9]);
+  assert.deepEqual([page.now.text, said], ["8. 9. And 7 more changes. Party.", 9]);
   page.hide();
-  assert.equal(page.now.text, "And 7 more changes.");
+  assert.equal(page.now, null);
+  // What there is something to do about goes last.
+  page.news.add({ text: "Party.", work() {}, label: "Join" });
+  for (let number = 1; number <= 5; number++) page.news.add({ text: number + "." });
+  page.hide();
+  assert.equal(page.now.text, "4. 5. And 3 more changes. Party.");
 });

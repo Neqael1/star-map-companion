@@ -13,6 +13,8 @@ const LONG_LIST = 10;
 const NEWS_AT_ONCE = 3;
 const JUST_SAID = 4000; // What is said within this time after something else is added to it.
 const LOOK_AGAIN = 300;
+const TOGETHER = 200; // News that comes at almost the same time is one message.
+const CLAIM_KNOWN = 1500; // The server collects changes for a moment before it tells the app of them.
 const OFFER_AFTER = 1500; // Another tab may just be putting the part into the plan.
 const READ_AFTER = 2000;
 const LEFT_KEY = "star-map-companion-left-parts";
@@ -120,8 +122,9 @@ function waitingNews() {
   let items = [];
   let more = 0;
   return {
-    add(...news) {
-      items.push(...news);
+    /** What was there before goes in front. */
+    add(news, before = false) {
+      items = before ? [...news, ...items] : [...items, ...news];
       while (items.length > NEWS_AT_ONCE) {
         // Rather one that leads nowhere.
         const [{ count = 1, said }] = items.splice(Math.max(0, items.findIndex(({ work }) => !work)), 1);
@@ -153,10 +156,10 @@ export function createNewsQueue({ free, show }) {
     if (!free()) return;
     const all = waiting.take();
     if (!all.length) return;
-    // One message has room for one thing to do.
-    const end = all.findIndex(({ work }) => work);
-    const items = end < 0 ? all : all.slice(0, end + 1);
-    waiting.add(...all.slice(items.length));
+    // One message has room for one thing to do, which goes last. The rest doesn't have to wait for it.
+    const [first, ...others] = all.filter(({ work }) => work);
+    const items = [...all.filter(({ work }) => !work), ...first ? [first] : []];
+    waiting.add(others);
     const { work, label } = items.at(-1);
     shown = { items, at: Date.now() };
     show(items.map(({ text }) => text).join(" "), work, label);
@@ -165,15 +168,15 @@ export function createNewsQueue({ free, show }) {
   return {
     next,
     add(news) {
-      waiting.add(news);
-      next();
+      waiting.add([news]);
+      setTimeout(next, TOGETHER);
     },
     closed() {
       shown = null;
     },
     replaced() {
       // It comes back if it could hardly be read, or if there was something to do.
-      if (shown && (shown.items.at(-1).work || Date.now() - shown.at < READ_AFTER)) waiting.add(...shown.items);
+      if (shown && (shown.items.at(-1).work || Date.now() - shown.at < READ_AFTER)) waiting.add(shown.items, true);
       shown = null;
     },
   };
@@ -236,7 +239,7 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
   let last = { text: "", until: 0 }; // What was said last, and how long more is added to it.
   let later = null; // What the player asked for outside the window while something else was being done.
   let due = null; // {id, text} of the haul whose party is to be chosen or asked about, once the window shows it.
-  let claimed = null; // {id, mark} of the haul that was claimed last, until there is newer news about parties.
+  let claimed = null; // {id, mark} of the haul that was claimed last, until there is newer news about parties. The mark is null at first.
   let stray = { server: null, parts: new Map() }; // Parts that aren't in the plan, by their claim, with {since, offered}.
   let adding = null; // The claim of the one that is being added.
   let shownOffers = "[]";
@@ -432,9 +435,18 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
   /** How it is with the party for this haul, if that is anything to the player. */
   function partyOf(haul) {
     if (!haul || !concerns(haul)) return null;
+    const about = haulParty(party.news(), haul.id);
     // Before the claim, nothing was said about a party there already is.
-    if (claimed && party.knows(claimed.mark)) claimed = null;
-    return claimed?.id === haul.id ? null : haulParty(party.news(), haul.id);
+    if (claimed && (claimed.id === haul.id && about && about.state !== "none" || claimed.mark !== null && party.knows(claimed.mark))) claimed = null;
+    return claimed?.id === haul.id ? null : about;
+  }
+
+  function waitForParty(id) {
+    const wait = claimed = { id, mark: null };
+    setTimeout(() => {
+      wait.mark = party.mark();
+      void party.look();
+    }, CLAIM_KNOWN);
   }
 
   function drawParty(haul) {
@@ -579,7 +591,7 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
       last = { text: (goesOn ? last.text + " " : "") + item.text, until: goesOn && last.until !== Infinity ? last.until : now + JUST_SAID };
       tell(last.text);
       item.said?.();
-    } else if (open) missed.add(item);
+    } else if (open) missed.add([item]);
     else plan.tell(item);
   }
 
@@ -798,8 +810,7 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
         if (error.code === "haul_closed") throw new Error("This haul has just been closed.");
         throw error;
       }
-      claimed = { id: haul.id, mark: party.mark() };
-      void party.look();
+      waitForParty(haul.id);
       const held = learn(answer).parts.find((it) => it.id === part.id);
       if (held?.holder?.id !== news.me || !held.claim) throw new Error("Somebody else has just claimed this part.");
       const whole = plan.read().missions.length;

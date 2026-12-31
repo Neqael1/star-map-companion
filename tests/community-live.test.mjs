@@ -444,6 +444,13 @@ test("members are told once that their party is for a haul, wherever they are", 
   go(false, false);
   await turnAround();
   assert.equal(page.said.length, 2);
+  go(true, false);
+  await page.see(flying(["h1", "h2"]));
+  go(true, true);
+  assert.equal(status(), "The party is for <b>Copper</b> now. Whoever has a part of it can join.");
+  go(false, false);
+  await turnAround();
+  assert.equal(page.said.length, 2);
 });
 
 test("news of a haul doesn't take away who joined at the same time", async (context) => {

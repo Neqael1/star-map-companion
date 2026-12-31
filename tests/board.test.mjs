@@ -74,7 +74,7 @@ async function board(first, { paired = false, storage = memory(), shown = true, 
       if (path === "/api/hulls") return Promise.resolve({ hulls });
       if (method === "PUT") {
         const { promise, resolve, reject } = Promise.withResolvers();
-        page.puts.push({ path, body, async answer() { resolve(null); await settled(); }, async fail(text) { reject(new Error(text)); await settled(); } });
+        page.puts.push({ path, body, async answer(board = null) { resolve(board); await settled(); }, async fail(text) { reject(new Error(text)); await settled(); } });
         signal?.addEventListener("abort", () => reject(new Error("aborted")));
         return promise;
       }
@@ -288,13 +288,71 @@ screen("a press tells the party at once, with the ship from the last time, and a
   assert.equal(page.puts.length, 0, "nothing is told that nobody pressed");
   await page.press("need-help");
   assert.deepEqual(page.pressed(), ["need-help"], "before the app has answered");
-  assert.deepEqual(page.puts.map(({ path, body }) => [path, body]), [["/api/board/card", { ship: { id: "cutter", name: "Drake Cutter" }, state: "need-help" }]]);
+  assert.deepEqual(page.puts.map(({ path, body }) => [path, body]), [["/api/board/card", { state: "need-help" }]]);
   await page.puts[0].answer();
+  assert.deepEqual(page.puts[1].body, { ship: { id: "cutter", name: "Drake Cutter" } });
+  await page.puts[1].answer();
   assert.equal(page.text("board-card-seen"), "Your party sees: Drake Cutter, Need help.");
   await page.press("need-help");
-  assert.deepEqual(page.puts[1].body, { ship: { id: "cutter", name: "Drake Cutter" }, state: null });
-  await page.puts[1].answer();
+  assert.deepEqual(page.puts[2].body, { state: null });
+  await page.puts[2].answer();
   assert.deepEqual(page.pressed(), []);
+  assert.equal(page.text("board-card-seen"), "Your party sees: Drake Cutter.");
+  assert.equal(page.puts.length, 3);
+});
+
+const pickHammerhead = async (page) => {
+  const field = page.$("board-picker").querySelector("input");
+  field.dispatchEvent(new Event("focus"));
+  field.value = "hammer";
+  field.dispatchEvent(new Event("input"));
+  page.$("board-picker").querySelectorAll(".location-option")[0].click();
+  await settled();
+};
+
+screen("a ship that another device just chose isn't replaced by the one from the last time", async () => {
+  const storage = memory(new Map([["star-map-companion-card-ship", '{"id":"cutter","name":"Drake Cutter"}']]));
+  const page = await board({ party: party() }, { storage });
+  await page.press("ready");
+  await page.puts[0].answer({ card: { ship: { id: "hammerhead", name: "Aegis Hammerhead" }, state: "ready", at: 1 } });
+  assert.equal(page.puts.length, 1);
+  assert.equal(page.text("board-card-seen"), "Your party sees: Aegis Hammerhead, Ready.");
+
+  // Nor by one that the player chose on this device meanwhile, or took off.
+  for (const [work, bodies] of [[pickHammerhead, [{ state: "ready" }, { ship: { id: "hammerhead", name: "Aegis Hammerhead" } }]], [async (page) => page.$("board-no-ship").click(), [{ state: "ready" }, { ship: null }]]]) {
+    const other = await board({ party: party() }, { storage: memory(new Map(storage.kept)) });
+    await other.press("ready");
+    await work(other);
+    await other.puts[0].answer();
+    await other.puts[1].answer();
+    assert.deepEqual(other.puts.map(({ body }) => body), bodies);
+  }
+});
+
+screen("only what the player changed is sent, and none of it is lost on the way", async () => {
+  const page = await board({ party: party() });
+  await pickHammerhead(page);
+  await page.press("ready");
+  assert.equal(page.puts.length, 1);
+  assert.equal(page.text("board-card-seen"), "Your party sees: Aegis Hammerhead, Ready.");
+  await page.puts[0].answer();
+  const ship = { id: "hammerhead", name: "Aegis Hammerhead" };
+  assert.deepEqual(page.puts.map(({ body }) => body), [{ ship }, { state: "ready" }]);
+  await page.puts[1].answer();
+
+  // What didn't get there goes along with what came after it.
+  const other = await board({ party: party() });
+  await pickHammerhead(other);
+  await other.press("ready");
+  await other.puts[0].fail("The community can't be reached.");
+  assert.deepEqual(other.puts[1].body, { ship, state: "ready" });
+  await other.press("damaged");
+  await other.press("ready");
+  await other.puts[1].answer();
+  assert.equal(other.puts.length, 2, "the party sees that already");
+  assert.deepEqual(other.pressed(), ["ready"]);
+  await other.press("damaged");
+  assert.deepEqual(other.puts[2].body, { state: "damaged" });
 });
 
 screen("the ship flown in the game is never put on the card", async () => {
@@ -302,7 +360,9 @@ screen("the ship flown in the game is never put on the card", async () => {
   assert.doesNotMatch(page.$("board-card").textContent, /Hammerhead/);
   assert.equal(page.$("board-picker").querySelector("input").value, "");
   await page.press("ready");
-  assert.deepEqual(page.puts[0].body, { ship: null, state: "ready" });
+  assert.deepEqual(page.puts[0].body, { state: "ready" });
+  await page.puts[0].answer();
+  assert.equal(page.puts.length, 1);
 });
 
 screen("what was pressed last counts, however quickly", async () => {
@@ -328,7 +388,7 @@ screen("the ship is found by typing, remembered, and can be taken off", async ()
   assert.deepEqual(options().map((node) => node.textContent), ["Aegis Hammerhead"]);
   options()[0].click();
   await settled();
-  assert.deepEqual(page.puts[0].body, { ship: { id: "hammerhead", name: "Aegis Hammerhead" }, state: null });
+  assert.deepEqual(page.puts[0].body, { ship: { id: "hammerhead", name: "Aegis Hammerhead" } });
   assert.equal(JSON.parse(page.storage.getItem("star-map-companion-card-ship")).id, "hammerhead");
   await page.puts[0].answer();
   await page.loaded();
@@ -341,7 +401,7 @@ screen("the ship is found by typing, remembered, and can be taken off", async ()
   assert.equal(field.value, "Aegis Hammerhead", "leaving it changes nothing");
   page.$("board-no-ship").click();
   await settled();
-  assert.deepEqual(page.puts[1].body, { ship: null, state: null });
+  assert.deepEqual(page.puts[1].body, { ship: null });
 });
 
 screen("the app is asked for what is newer, often only while the board is looked at, and not by a hidden page", async () => {

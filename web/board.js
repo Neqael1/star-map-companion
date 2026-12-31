@@ -460,7 +460,12 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
   /* What the player tells the party */
 
   /** What the party sees of the player, with what they have just chosen. */
-  const card = () => cardChoice.now(news?.card ?? null);
+  function card() {
+    const changes = cardChoice.now(null);
+    return changes ? { ship: null, state: null, ...news?.card, ...changes } : news?.card ?? null;
+  }
+  // The ship from the last time, while the party is told of the first state that is pressed. See below.
+  let offered = null;
 
   function makePicker() {
     if (picker) return;
@@ -470,7 +475,8 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
         const ship = choice && { id: choice.id, name: choice.name };
         if (!ship) return;
         lastShip.write(ship);
-        cardChoice.choose({ ship, state: card()?.state ?? null });
+        offered = null;
+        cardChoice.choose({ ship });
       },
     });
   }
@@ -483,27 +489,36 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
     button.setAttribute("aria-pressed", "false");
     button.addEventListener("click", () => {
       const now = card();
-      // The first press also shows the ship that is still chosen from the last time.
-      cardChoice.choose({ ship: now ? now.ship : lastShip.read(), state: now?.state === state.id ? null : state.id });
+      // The first press also shows the ship that is still chosen from the last time, unless another device just chose one.
+      if (!cardChoice.now(null)) offered = now ? null : lastShip.read();
+      cardChoice.choose({ state: now?.state === state.id ? null : state.id });
     });
     $("board-states").append(button);
   }
 
   /**
-   * Sends what the player chose last, however quickly they choose. `known(value)` follows once the app has it, and
-   * `urgent(value)` tells what doesn't even wait for the one before.
+   * Sends what the player chose last, however quickly they choose. `known(value, answer)` follows once the app has it,
+   * and `urgent(value)` tells what doesn't even wait for the one before. Of a choice with `fields`, only those are sent
+   * that the player changed and the app doesn't have yet, since another device may have changed the others.
    */
-  function choice(path, status, { body = (value) => value, known, urgent = () => false }) {
+  function choice(path, status, { body = (value) => value, known, urgent = () => false, fields = false }) {
     let wanted = null; // {value}, until the app has it.
     let running = null;
+    function left(sent) {
+      if (wanted === sent) return null;
+      if (!fields) return wanted;
+      const value = Object.fromEntries(Object.entries(wanted.value).filter(([name, it]) => !(name in sent.value) || sent.value[name] !== it));
+      return Object.keys(value).length ? { value } : null;
+    }
     async function go() {
       let problem = "";
-      for (let sent = null; wanted !== sent && !problem;) {
-        sent = wanted;
+      while (wanted && !problem) {
+        const sent = wanted;
         running = new AbortController();
         try {
-          await ask(path, { method: "PUT", body: body(sent.value), signal: running.signal });
-          known(sent.value);
+          const answer = await ask(path, { method: "PUT", body: body(sent.value), signal: running.signal });
+          wanted = left(sent);
+          known(sent.value, answer);
         } catch (error) {
           if (wanted === sent) problem = error.message;
         }
@@ -515,8 +530,8 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
     return {
       now: (known) => wanted ? wanted.value : known,
       choose(value) {
-        const waiting = Boolean(wanted);
-        wanted = { value };
+        const waiting = Boolean(running);
+        wanted = { value: fields ? { ...wanted?.value, ...value } : value };
         write($(status), "");
         draw();
         if (!waiting) void go();
@@ -525,7 +540,13 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
     };
   }
   const cardChoice = choice("/api/board/card", "board-card-status", {
-    known(value) { if (news) news = { ...news, card: value }; },
+    fields: true,
+    known(value, answer) {
+      if (news) news = { ...news, card: answer?.card !== undefined ? answer.card : { ship: null, state: null, ...news.card, ...value } };
+      const ship = offered;
+      offered = null;
+      if (ship && !news?.card?.ship) cardChoice.choose({ ship });
+    },
   });
   const shareChoice = choice("/api/board/sharing", "board-share-status", {
     body: (on) => ({ on }), urgent: (on) => !on,
@@ -549,7 +570,7 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
     if ($("board-card").hidden) return cardShip.clear();
     const now = card();
     const state = stateOf(now);
-    const ship = now ? now.ship : lastShip.read();
+    const ship = now ? now.ship ?? offered : lastShip.read();
     for (const button of $("board-states").children) {
       const pressed = String(button.dataset.state === state?.id);
       if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
@@ -630,7 +651,8 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, o
   });
   for (const event of ["pointermove", "pointerdown", "focusin"]) $("board-tiles").addEventListener(event, hold);
   $("board-no-ship").addEventListener("click", () => {
-    cardChoice.choose({ ship: null, state: card()?.state ?? null });
+    offered = null;
+    cardChoice.choose({ ship: null });
     picker?.focus();
   });
   $("board-connect").addEventListener("click", () => connectGame());

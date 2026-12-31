@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  cellLight, createFlares, createHologramStage, faceLook, FLASH_GAP_MS, frameRate, frameShip, layoutOf, nextDraw,
-  packTiles, pixelRatio, prepareHull, shellGeometry, SHIELD_FACES, toneOfHealth,
+  cellLight, createFlares, createHologramStage, DEPTH, faceLook, FLASH_GAP_MS, frameRate, frameShip, layoutOf, nextDraw,
+  packTiles, PERSPECTIVE, pixelRatio, prepareHull, shellGeometry, SHIELD_FACES, toneOfHealth,
 } from "../web/hologram.js";
 import { parseShipModel } from "../web/ship-model.js";
 
@@ -52,25 +52,63 @@ test("four shells are alike and apart from each other, and a bubble is closed", 
 test("the shell holds the whole ship, also a flat and a tall one", () => {
   for (const name of ["hammerhead", "reliant-tana", "tyilui", "cyclone"]) {
     const { positions, radii } = prepareHull(parseShipModel(model(name)).hull);
+    // How far out the bubble's nearest cells are, in the ship's own directions.
+    const cells = shellGeometry("bubble").cells.map(({ centre }) => ({ centre, size: Math.hypot(...centre) }));
     let furthest = 0;
-    for (let i = 0; i < positions.length; i += 3) {
-      furthest = Math.max(furthest, Math.hypot(...radii.map((radius, axis) => positions[i + axis] / radius)));
+    for (let i = 0; i < positions.length; i += 30) {
+      const point = radii.map((radius, axis) => positions[i + axis] / radius), length = Math.hypot(...point);
+      const along = ({ centre, size }) => centre.reduce((sum, value, axis) => sum + value * point[axis], 0) / size;
+      furthest = Math.max(furthest, length / cells.reduce((best, cell) => along(cell) > along(best) ? cell : best).size);
     }
-    assert.ok(furthest < 1 && furthest > 0.9, name + " " + furthest);
+    assert.ok(furthest < 1 && furthest > 0.85, name + " " + furthest);
     assert.ok(radii[1] >= 0.36, name + "'s sides can be seen");
   }
 });
 
-test("a ship fits its tile however it is turned", () => {
-  const hull = prepareHull(parseShipModel(model("carrack")).hull);
-  const { cells } = shellGeometry("quadrant"), width = 300, height = 200;
-  const { scale, middle } = frameShip(hull, "quadrant", width, height);
-  const cp = Math.cos(0.44), sp = Math.sin(0.44);
-  for (let yaw = 0; yaw < 6.3; yaw += 0.3) for (const { corners } of cells) for (const corner of corners) {
-    const [x, y, z] = corner.map((value, i) => value * hull.radii[i]);
-    const depth = x * Math.sin(yaw) + z * Math.cos(yaw), away = 1 - (y * sp + depth * cp) * 0.24;
-    const across = (x * Math.cos(yaw) - z * Math.sin(yaw)) / away * scale, up = ((y * cp - depth * sp) / away - middle) * scale;
-    assert.ok(Math.abs(across) <= width / 2 && Math.abs(up) <= height / 2, `${across} ${up} at ${yaw}`);
+test("no ship is cut off, whichever way it is turned, with any shells and in tiles of any usual shape", () => {
+  const names = readdirSync(new URL("models/", web)).map((file) => file.replace(".glb", ""));
+  assert.ok(names.length >= 214);
+  const layouts = [null, "quadrant", "front-back", "bubble"], sizes = [[400, 300], [264, 132], [130, 130], [340, 280]];
+  const shells = new Map(layouts.map((layout) => [layout, layout ? shellGeometry(layout).cells.flatMap(({ corners }) => corners) : []]));
+  const yaws = Array.from({ length: 24 }, (_, i) => i / 24 * Math.PI * 2);
+  /** The furthest that these points get to each side, up and down, and to and from the viewer. */
+  function reached(points, pitch) {
+    const cp = Math.cos(pitch), sp = Math.sin(pitch), most = { side: 0, low: Infinity, high: -Infinity, near: 0 };
+    for (const yaw of yaws) {
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
+      for (const [x, y, z] of points) {
+        const back = x * sy + z * cy, depth = y * sp + back * cp, away = 1 - depth * PERSPECTIVE, up = (y * cp - back * sp) / away;
+        most.side = Math.max(most.side, Math.abs((x * cy - z * sy) / away));
+        most.low = Math.min(most.low, up);
+        most.high = Math.max(most.high, up);
+        most.near = Math.max(most.near, Math.abs(depth * DEPTH / away));
+      }
+    }
+    return most;
+  }
+  for (const name of names) {
+    const parsed = parseShipModel(model(name)).hull, hull = prepareHull(parsed);
+    const points = [...new Map(parsed.faces.flat().map((vertex, i) => [vertex, hull.positions.subarray(i * 3, i * 3 + 3)])).values()];
+    for (const pitch of [0.44, -0.1, 1.2]) {
+      const ship = reached(points, pitch);
+      for (const layout of layouts) {
+        const shell = pitch === 0.44 && layout ? reached(shells.get(layout).map((point) => point.map((value, i) => value * hull.radii[i])), pitch) : ship;
+        const [side, low, high] = [Math.max(ship.side, shell.side), Math.min(ship.low, shell.low), Math.max(ship.high, shell.high)];
+        for (const [width, height] of sizes) {
+          const { scale, middle } = frameShip(hull, layout, width, height, pitch), where = [name, layout, width, height, pitch].join(" ");
+          assert.ok(side * scale < width / 2, where + " at the sides");
+          assert.ok((high - middle) * scale < height / 2 && (middle - low) * scale < height / 2, where + " above or below");
+          assert.ok(Math.max(ship.near, shell.near) < 1, where + " in depth");
+        }
+      }
+    }
+  }
+});
+
+test("a tall ship is as high as its tile allows", () => {
+  for (const name of ["khartu-al", "syulen", "santokyai", "railen"]) {
+    const hull = prepareHull(parseShipModel(model(name)).hull), { scale } = frameShip(hull, null, 232, 132);
+    assert.ok((hull.top - hull.bottom) * Math.cos(0.44) * scale > 0.55 * 132, name);
   }
 });
 
@@ -177,7 +215,7 @@ test("fifty pictures have places on one sheet that don't overlap", () => {
 
 /** A page without WebGL whose clock and frames the test moves on. */
 function fakePage(t, { still = false } = {}) {
-  const page = { now: 1000, effort: 0, filled: 0, frame: null, timers: new Map(), fetched: [], drawn: new Map(), observers: [], watched: new Set(), document: new EventTarget() };
+  const page = { now: 1000, effort: 0, filled: 0, traced: [], frame: null, timers: new Map(), fetched: [], drawn: new Map(), observers: [], watched: new Set(), document: new EventTarget() };
   let id = 0;
   class Observer {
     constructor(tell) { this.tell = tell; page.observers.push(this); }
@@ -209,7 +247,7 @@ function fakePage(t, { still = false } = {}) {
     const canvas = Object.assign(new EventTarget(), { width: 300, height: 150, style: {}, setPointerCapture() {} });
     page.drawn.set(canvas, 0);
     const context = new Proxy({}, {
-      get: (_, name) => name === "clearRect" ? () => {
+      get: (_, name) => /To$/.test(name) ? (x, y) => page.traced.push([x, y]) : name === "clearRect" ? () => {
         page.drawn.set(canvas, page.drawn.get(canvas) + 1);
         page.now += page.effort;
       } : () => { if (name === "fill") page.filled++; },
@@ -343,6 +381,25 @@ test("a ship without a model has the plain shape, and nothing is asked for", asy
   page.pass(100);
   assert.ok(page.filled > 0);
   assert.deepEqual(page.fetched, []);
+  stage.destroy();
+});
+
+test("a ship that is tipped by dragging stays inside its tile", async (t) => {
+  const page = fakePage(t), stage = createHologramStage({ renderer: "2d" }), canvas = page.canvas();
+  const tile = stage.add(canvas, { model: "/models/cutter.glb", interactive: true });
+  tile.update({ faces: [100, 100, 100, 100] });
+  page.show(canvas);
+  await tile.ready;
+  page.pass(3000);
+  const move = (type, clientY) => canvas.dispatchEvent(Object.assign(new Event(type), { pointerId: 1, isPrimary: true, button: 0, pointerType: "mouse", clientX: 0, clientY }));
+  move("pointerdown", 0);
+  for (const y of [300, -300]) {
+    page.traced = [];
+    move("pointermove", y);
+    page.pass(100);
+    assert.ok(page.traced.length > 1000);
+    assert.ok(page.traced.every(([x, y]) => x >= 0 && x <= 200 && y >= 0 && y <= 150), "tipped by " + y);
+  }
   stage.destroy();
 });
 

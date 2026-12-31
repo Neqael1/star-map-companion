@@ -1250,6 +1250,7 @@ async fn busy_hauls_are_told_every_two_seconds_at_most() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "shared-telemetry"), ignore = "sharing is off")]
 async fn hauls_hold_up_nothing_that_a_party_is_told() {
     let community = Community::new().await;
     let people = community.people(4).await;

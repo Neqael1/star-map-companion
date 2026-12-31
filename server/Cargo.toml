@@ -13,6 +13,10 @@ publish = false
 # TEST_DISCORD_URL and TEST_GITHUB_URL can then be http://127.0.0.1 addresses.
 # Never enable it in a release, because the server sends its secrets there.
 test-discord = []
+# Lets the members of a party see what the game says about each other. Off until
+# RSI has said that players may share that. To turn it on for good, add a line
+# default = ["shared-telemetry"] here.
+shared-telemetry = []
 
 [dependencies]
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }

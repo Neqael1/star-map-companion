@@ -283,20 +283,22 @@ members then see who else is online, and can form a party of up to 50 with a cod
 characters. A browser never counts as online. The leader of a party can divide it into up
 to 10 squads and choose who leads each. Everybody can change their own squad.
 
-The members of a party can also show each other which ship they control and where they are.
-This is **off until a player turns it on** in the app, which needs version 0.10.0 or newer.
-Nothing else from the game is sent with it: no missions, cargo, money or in-game name. Only
-[hauls](#hauls) have cargo, and only those that a player posts.
+Since version 0.10.0 of the server, **nothing that the game itself says about a player is
+shared with others**. Before, the members of a party could show each other which ship they
+control and where they are. That is switched off for now, because the terms for the game's
+telemetry don't say clearly whether players may share it with each other, even if all of them
+want to. It may come back in a later version once RSI has confirmed that. The server refuses
+it from every app, and shows nobody any of it. Apps from 0.10.0 to 0.13.0 in which a player has
+it turned on say "Your party doesn't see them yet. Trying…", and ask again every 15 minutes.
 
 The server knows who is connected, since when, who is in which party and squad, which
-hauls a party is for, whom its leader removed, and the latest ship and place of those who
-share them. It holds this in
+hauls a party is for and whom its leader removed. It holds this in
 memory only: it isn't in the database, the backups, the activity log or the server's log,
 so not even owners can look it up later. Restarting or updating the server ends all
 parties. The apps connect again by themselves, most within seconds and all within a few minutes.
 
-Ship and place, the squads and who is in a party are only told to the members of that
-party. Nobody else is, whatever their rank, and nothing shows them that something was shared.
+The squads and who is in a party are only told to the members of that
+party. Nobody else is, whatever their rank, and nothing shows them that something has changed.
 The one exception is the [party of a haul](#a-party-for-a-haul): that there is one, and how
 many are in it, is also told to whoever posted the haul and to those who have a part of it.
 
@@ -312,14 +314,8 @@ many are in it, is also told to whoever posted the haul and to those who have a 
 - Whoever is offline for 15 minutes is out of the party. If its leader leaves, the
   member who has been in it longest and is online leads it, and the squads stay. Removing
   somebody gives the party a new code.
-- New ships and places reach the party after about two seconds, so that several are sent
-  together. That somebody stops sharing is told at once, like everything else.
 - Everybody can change squads 120 times in a row, and then once every five seconds. That is
   plenty for sorting a full party.
-- The server forgets a player's ship and place as soon as they stop sharing them, leave the
-  party or are removed from it, sign out or get a new password. When the connection of the
-  PC that shared them ends, they go with it after the same 30 seconds, or about three
-  minutes if the PC has lost its network, even if the player is still online with another PC.
 - Signing out, being removed and deleting the account end all of it at once. After a new
   password the player has to sign in again, and keeps the place in the party meanwhile.
 
@@ -716,7 +712,7 @@ After a restore:
 All members see each other's name, rank and when they joined, who is an owner, and all
 [hauls](#hauls) with the names of who posted them and who has their parts. In the app they
 also see who is online, except for members who chose to appear offline. The
-members of one party see each other's squad, and the ship and place of those who share them.
+members of one party see each other's squad.
 Whoever posted a haul or has a part of it sees whether it has a party and how many are in it.
 
 The pages for browsers set three cookies, all only for signing in: one for the way to
@@ -738,8 +734,7 @@ So keep the backups as private as the database, and if a copy does get out, have
 with a private account change their password, also wherever else they use the same.
 
 Not stored: who is online or was, parties and squads, which haul a party is for, email addresses, passwords themselves,
-IP addresses, messages, or anything from the game except the [hauls](#hauls) that members post. The
-ship and place that a player shares with their party are only [held in memory](#who-is-online-and-parties), and only the latest. IP addresses are held in memory for the limits on requests and on
+IP addresses, messages, or anything from the game except the [hauls](#hauls) that members post. IP addresses are held in memory for the limits on requests and on
 wrong passwords, for an hour or two at most. Access to the player's Discord account is
 given back right after reading the ID and name. [Feedback reports](#9-feedback-reports) are held in
 memory only until they are passed on. What is in them is stored in your repository at GitHub, where

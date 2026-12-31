@@ -44,6 +44,10 @@ use crate::{
     web::{App, Id, body, body_if_any},
 };
 
+/// Whether members of a party may share what the game says about them. While this
+/// is off, nothing of that is taken from any app, so there is nothing to show.
+pub const SHARED_TELEMETRY: bool = cfg!(feature = "shared-telemetry");
+
 /// Streams at once, of everyone together. With the other connections this stays
 /// below the 1024 files that a program may often have open.
 const STREAMS: usize = if cfg!(test) { 40 } else { 400 };
@@ -467,6 +471,9 @@ async fn set_status(
         return Err(NOT_FOR_BROWSERS);
     };
     let NewStatus { status } = body(request).await?;
+    if status.is_some() && !SHARED_TELEMETRY {
+        return Err(Problem::SharingOff);
+    }
     let status = status.map(Status::checked).transpose()?;
     // If the session has ended meanwhile, the hub doesn't know it any more.
     let mut hub = app.store().live().hub();

@@ -7,6 +7,7 @@ use super::{
     live::{Connected, GRACE, Person, SECOND, Stream, sorted},
     *,
 };
+use crate::live::SHARED_TELEMETRY;
 
 /// The delay within which changes are told together, and some more.
 const SOON: Duration = Duration::from_millis(500);
@@ -24,8 +25,14 @@ impl Community {
             .await
     }
 
+    /// Share this, as far as that is allowed.
     pub async fn share(&self, person: &Person, status: Value) {
+        let is_refused = !SHARED_TELEMETRY && !status.is_null();
         let answer = self.send_status(person, status).await;
+        if is_refused {
+            answer.is_error(403, "sharing_off");
+            return;
+        }
         assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text);
         assert_eq!(answer.text, "");
     }
@@ -84,6 +91,7 @@ fn has(count: usize) -> impl Fn(&Value) -> bool {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "shared-telemetry"), ignore = "sharing is off")]
 async fn a_party_sees_ships_places_and_squads_as_agreed() {
     let community = Community::new().await;
     let people = community.people(2).await;
@@ -162,6 +170,7 @@ async fn a_party_sees_ships_places_and_squads_as_agreed() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "shared-telemetry"), ignore = "sharing is off")]
 async fn nobody_outside_the_party_notices_what_is_shared_in_it() {
     let community = Community::new().await;
     let people = community.people(5).await;
@@ -240,6 +249,7 @@ async fn nobody_outside_the_party_notices_what_is_shared_in_it() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "shared-telemetry"), ignore = "sharing is off")]
 async fn what_somebody_shares_ends_with_their_part_in_the_party() {
     let community = Community::new().await;
     let people = community.people(3).await;
@@ -280,6 +290,7 @@ async fn what_somebody_shares_ends_with_their_part_in_the_party() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "shared-telemetry"), ignore = "sharing is off")]
 async fn a_second_computer_neither_ends_nor_keeps_what_the_first_shares() {
     let community = Community::new().await;
     let people = community.people(2).await;
@@ -323,6 +334,7 @@ async fn a_second_computer_neither_ends_nor_keeps_what_the_first_shares() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "shared-telemetry"), ignore = "sharing is off")]
 async fn a_status_is_only_taken_from_the_app_of_a_member_of_a_party() {
     let community = Community::new().await;
     let people = community.people(1).await;
@@ -365,6 +377,37 @@ async fn a_status_is_only_taken_from_the_app_of_a_member_of_a_party() {
     let red = community.new_squad(ada, "Red").await;
     let party = community.put_in_squad(ada, ada, json!(red)).await.json();
     assert_eq!(party["members"][0]["status"], status);
+}
+
+#[tokio::test]
+#[cfg_attr(feature = "shared-telemetry", ignore = "sharing is on")]
+async fn while_sharing_is_off_nothing_is_taken_or_shown() {
+    let community = Community::new().await;
+    let people = community.people(2).await;
+    let [ada, bo] = &people[..] else { panic!() };
+    let (_connected, _) = community.all_in_a_party(&[ada, bo]).await;
+    let mut stream = community.watch(ada).await;
+    settled(&mut stream).await;
+    let refused = community.send_status(bo, in_a_ship(&["Lorville"])).await;
+    refused.is_error(403, "sharing_off");
+    // An app that doesn't know this must not ask on and on.
+    assert_eq!(refused.header("retry-after"), "3600");
+    // To take back what may have been shared before is always possible.
+    community.share(bo, Value::Null).await;
+    stream.is_quiet(SECOND * 5).await;
+    // Squads are chosen by the players, so they stay.
+    let red = community.new_squad(ada, "Red").await;
+    let party = community.put_in_squad(bo, bo, json!(red)).await.json();
+    for member in party["members"].as_array().unwrap() {
+        assert_eq!(member["status"], Value::Null);
+    }
+    assert_eq!(party["members"][1]["squad"], json!(red));
+    // Whoever may not share anyway is told why.
+    for token in ["", STATE] {
+        let body = Some(json!({ "status": in_a_ship(&[]) }));
+        let answer = community.api("PUT", "/v1/live/status", token, body).await;
+        answer.is_error(401, "signed_out");
+    }
 }
 
 #[tokio::test]
@@ -433,6 +476,7 @@ async fn what_is_shared_is_never_written_down() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "shared-telemetry"), ignore = "sharing is off")]
 async fn sharing_too_often_is_refused_and_uses_up_nothing_else() {
     let mut community = Community::new().await;
     community.nothing_comes_back();
@@ -479,6 +523,7 @@ async fn settled(stream: &mut Stream) {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "shared-telemetry"), ignore = "sharing is off")]
 async fn new_places_are_told_together_and_everything_else_soon() {
     let community = Community::new().await;
     let people = community.people(4).await;
@@ -538,6 +583,7 @@ async fn new_places_are_told_together_and_everything_else_soon() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "shared-telemetry"), ignore = "sharing is off")]
 async fn a_busy_party_is_told_every_two_seconds_at_most() {
     let community = Community::new().await;
     let people = community.people(5).await;

@@ -31,6 +31,8 @@ pub enum Problem {
     BadRequest(&'static str),
     /// Not a `BadRequest`, because the same request may well arrive next time.
     TooSlow,
+    /// Nobody can share what the game says about them for now.
+    SharingOff,
     /// Only feedback reports can't go anywhere. All else works.
     FeedbackUnavailable,
     Unavailable,
@@ -135,6 +137,14 @@ impl Problem {
                 "too_slow",
                 "The rest of this request didn't arrive in time. Try again.",
             ),
+            // Apps that know nothing of this say that their party doesn't see it
+            // yet, and try again.
+            Self::SharingOff => (
+                StatusCode::FORBIDDEN,
+                "sharing_off",
+                "Sharing what the game says about you is switched off for now, until RSI confirms \
+                 that players may share game telemetry with each other.",
+            ),
             Self::FeedbackUnavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "feedback_unavailable",
@@ -152,7 +162,13 @@ impl Problem {
     /// Finish an answer that has the right status and body.
     pub fn answer(self, body: impl IntoResponse) -> Response {
         let mut response = (self.describe().0, body).into_response();
-        if let Self::RateLimited(seconds) | Self::TooOften(_, seconds) = self {
+        let wait = match self {
+            Self::RateLimited(seconds) | Self::TooOften(_, seconds) => Some(seconds),
+            // It takes an update of the server to change that.
+            Self::SharingOff => Some(60 * 60),
+            _ => None,
+        };
+        if let Some(seconds) = wait {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, seconds.into());

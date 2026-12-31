@@ -323,6 +323,7 @@ async fn a_party_whose_only_member_is_gone_after_a_new_password_is_over() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "shared-telemetry"), ignore = "sharing is off")]
 async fn a_new_password_ends_at_once_what_the_app_has_shared() {
     let mut scene = scene().await;
     let Scene {

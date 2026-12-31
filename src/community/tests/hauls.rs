@@ -30,6 +30,11 @@ pub struct Script {
     /// Takes in progress once, but the answer never arrives, nor does any other
     /// until `wrong` is changed.
     loses_answers: bool,
+    /// It is from before a haul's version was sent with progress.
+    ignores_versions: bool,
+    /// What is marked in a browser just before the next progress arrives, one
+    /// after the other.
+    meddles: Vec<(usize, usize, &'static str, bool)>,
     /// The app's settings, and what they had when progress last arrived.
     settings: PathBuf,
     saved: Vec<settings::HaulProgress>,
@@ -115,6 +120,33 @@ impl Script {
         json!(claim)
     }
 
+    /// Somebody marks a stop in a browser.
+    fn mark(&mut self, haul: usize, part: usize, place: &str, done: bool) {
+        for key in STOPS {
+            let stops = &mut self.hauls[haul]["parts"][part][key];
+            for stop in stops.as_array_mut().unwrap() {
+                if stop["place"]["id"] == place {
+                    stop["done"] = json!(done);
+                }
+            }
+        }
+        self.close_if_done(haul);
+        self.raise(haul);
+    }
+
+    fn close_if_done(&mut self, haul: usize) {
+        let haul = &mut self.hauls[haul];
+        let parts = haul["parts"].as_array().unwrap();
+        if parts
+            .iter()
+            .flat_map(each_stop)
+            .all(|it| it["done"] == true)
+        {
+            haul["closed_at"] = json!(9_000);
+            haul["outcome"] = json!("delivered");
+        }
+    }
+
     pub fn answer(&mut self, line: &str, body: &Value, account: &Value) -> Option<Response> {
         let (method, path) = line.split_once(' ')?;
         let rest = path.strip_prefix("/v1/hauls")?;
@@ -169,6 +201,10 @@ impl Script {
         let Some(at) = self.hauls.iter().position(|haul| haul["id"] == id) else {
             return Some(refuse(404, "not_found"));
         };
+        if line.ends_with(PROGRESS) && !self.meddles.is_empty() {
+            let (haul, part, place, done) = self.meddles.remove(0);
+            self.mark(haul, part, place, done);
+        }
         let open = self.hauls[at]["closed_at"].is_null();
         let action = (method, path.next(), path.next(), path.next());
         let part = action.2.and_then(|id| {
@@ -200,9 +236,18 @@ impl Script {
             }
             ("PUT", Some("parts"), _, Some("progress")) => {
                 self.saved = settings::haul_progress(&self.settings);
+                let version = self.hauls[at]["version"].clone();
                 let part = &mut self.hauls[at]["parts"][part?];
                 if part["claim"] != body["claim"] || part["holder"]["id"] != me["id"] {
                     return Some(refuse(409, "part_taken"));
+                }
+                let is_news = STOPS.iter().any(|&key| {
+                    let stops = part[key].as_array().unwrap().iter();
+                    let done: Vec<_> = stops.map(|stop| stop["done"].clone()).collect();
+                    body[key] != json!(done)
+                });
+                if is_news && !self.ignores_versions && body["version"] != version {
+                    return Some(refuse(409, "haul_changed"));
                 }
                 for key in STOPS {
                     let stops = part[key].as_array_mut().unwrap();
@@ -212,15 +257,7 @@ impl Script {
                         stop["done"] = done.clone();
                     }
                 }
-                let parts = self.hauls[at]["parts"].as_array().unwrap();
-                if parts
-                    .iter()
-                    .flat_map(each_stop)
-                    .all(|it| it["done"] == true)
-                {
-                    self.hauls[at]["closed_at"] = json!(9_000);
-                    self.hauls[at]["outcome"] = json!("delivered");
-                }
+                self.close_if_done(at);
                 self.raise(at);
             }
             _ => unreachable!("{line}"),
@@ -298,6 +335,12 @@ impl Fake {
         let claim = self.script().hauls.claim(haul, part, holder);
         self.tell();
         claim
+    }
+
+    /// Somebody marks a stop of the first part in a browser.
+    fn mark(&self, place: &str, done: bool) {
+        self.script().hauls.mark(0, 0, place, done);
+        self.tell();
     }
 
     /// Go back to these hauls, as from a backup. Nobody is told until they
@@ -436,6 +479,28 @@ impl Pilot {
 
     async fn hauls(&self) -> Value {
         self.app.act("GET", HAULS, Value::Null).await
+    }
+
+    /// Until the page is told that this was marked elsewhere.
+    async fn is_told(&self, elsewhere: Value) {
+        let what = format!("told {elsewhere}");
+        let told = async || self.hauls().await.get("elsewhere") == Some(&elsewhere);
+        eventually(&what, told).await;
+    }
+
+    /// Until the settings say that exactly this was finished when it was settled.
+    async fn has_settled(&self, claim: &Claim, done: &[&str]) {
+        eventually(&format!("settled {done:?}"), async || {
+            let saved = settings::haul_progress(&self.app.file);
+            let kept = saved.iter().find(|it| it.claim == *claim);
+            let settled = kept.map(|it| it.done.pickups.iter().chain(&it.done.deliveries));
+            let mut settled: Vec<_> = settled.into_iter().flatten().collect();
+            let mut done = done.to_vec();
+            settled.sort();
+            done.sort_unstable();
+            settled == done
+        })
+        .await;
     }
 
     async fn unsent(&self) -> u64 {
@@ -1080,8 +1145,9 @@ async fn a_stop_ticked_anywhere_is_sent_once_with_nothing_else() {
         .plans_on(&phone, json!([mission(&claim, &["everus"])]))
         .await;
     fake.has(0, 0, [false, true, false, false]).await;
-    let first =
-        json!({"claim": claim.claim, "pickups": [false, true], "deliveries": [false, false]});
+    // Version 2 is what the haul was when the part was claimed.
+    let first = json!({"claim": claim.claim, "version": 2, "pickups": [false, true],
+        "deliveries": [false, false]});
     assert_eq!(fake.progress(), vec![first]);
     pilot.all_sent().await;
     // Other changes to the plan are none of the server's business.
@@ -2117,4 +2183,446 @@ async fn a_report_knows_whom_to_leave_out() {
         known.titles == ["Jo's big one"]
     };
     eventually("titled", titled).await;
+}
+
+// What somebody has marked elsewhere.
+
+/// How the page is told of it.
+fn marked(claim: &Claim, pickups: Value, deliveries: Value) -> Value {
+    json!([{"id": claim.id, "part": claim.part, "claim": claim.claim,
+        "pickups": pickups, "deliveries": deliveries}])
+}
+
+#[tokio::test]
+async fn a_stop_marked_in_a_browser_is_told_to_the_page_and_then_settled() {
+    let (fake, pilot, claim) = flying("elsewhere-told", &[]).await;
+    let shown = pilot.reads(8).await;
+    assert_eq!(shown.get("elsewhere"), None);
+    fake.mark("everus", true);
+    fake.mark("baijini", true);
+    let told = marked(&claim, json!({"everus": true}), json!({"baijini": true}));
+    pilot.is_told(told.clone()).await;
+    // For as long as the page hasn't written it, but never as unsent.
+    let shown = pilot.hauls().await;
+    assert_eq!((&shown["elsewhere"], &shown["unsent"]), (&told, &json!(0)));
+    let asked = fake.seen("/v1/hauls/h1");
+    pilot
+        .plans(json!([mission(&claim, &["everus", "baijini"])]))
+        .await;
+    let shown = pilot.hauls().await;
+    assert_eq!(shown.get("elsewhere"), None);
+    assert_eq!(shown["unsent"], 0);
+    pilot.has_settled(&claim, &["everus", "baijini"]).await;
+    sleep(A_WHILE).await;
+    assert_eq!(fake.seen("/v1/hauls/h1"), asked, "the server knows");
+    // Taken back there, and then here.
+    fake.mark("everus", false);
+    pilot
+        .is_told(marked(&claim, json!({"everus": false}), json!({})))
+        .await;
+    pilot.plans(json!([mission(&claim, &["baijini"])])).await;
+    pilot.has_settled(&claim, &["baijini"]).await;
+    assert_eq!(fake.progress().len(), 0);
+    pilot.plans(json!([mission(&claim, &[])])).await;
+    fake.has(0, 0, [false; 4]).await;
+    pilot.all_sent().await;
+    assert_eq!(pilot.hauls().await.get("elsewhere"), None);
+}
+
+#[tokio::test]
+async fn a_stop_unticked_right_after_it_was_taken_over_is_the_players_doing() {
+    let (fake, pilot, claim) = flying("elsewhere-at-once", &[]).await;
+    pilot.reads(8).await;
+    for removed in [false, true] {
+        fake.mark("everus", true);
+        pilot
+            .is_told(marked(&claim, json!({"everus": true}), json!({})))
+            .await;
+        // Faster than anything here can look.
+        pilot
+            .plan
+            .set(json!({"missions": [mission(&claim, &["everus"])]}));
+        pilot.plan.set(json!({"missions": [mission(&claim, &[])]}));
+        if removed {
+            pilot.plan.set(json!({"missions": []}));
+        }
+        fake.has(0, 0, [false; 4]).await;
+        pilot.all_sent().await;
+        assert_eq!(pilot.hauls().await.get("elsewhere"), None);
+    }
+}
+
+#[tokio::test]
+async fn a_stop_ticked_while_it_was_marked_elsewhere_is_settled() {
+    let (fake, pilot, claim) = flying("elsewhere-both", &[]).await;
+    pilot.reads(8).await;
+    fake.wrong(Some(("/v1/hauls/h1/", Fault::Status(503, "gone"))));
+    pilot.plans(json!([mission(&claim, &["everus"])])).await;
+    assert_eq!(pilot.unsent().await, 1);
+    fake.wrong(None);
+    fake.mark("everus", true);
+    pilot.all_sent().await;
+    pilot.has_settled(&claim, &["everus"]).await;
+    pilot.plans(json!([mission(&claim, &[])])).await;
+    fake.has(0, 0, [false; 4]).await;
+}
+
+#[tokio::test]
+async fn what_was_marked_while_the_app_was_off_or_offline_is_told_later() {
+    for restart in [false, true] {
+        let name = format!("elsewhere-later-{restart}");
+        let (fake, pilot, claim) = flying(&name, &["everus"]).await;
+        fake.has(0, 0, [false, true, false, false]).await;
+        pilot.has_settled(&claim, &["everus"]).await;
+        let pilot = if restart {
+            pilot.restart(|_| fake.mark("arc-l1", true)).await
+        } else {
+            fake.fault(Some(Fault::Status(502, "gone")));
+            fake.hang_up();
+            fake.mark("arc-l1", true);
+            // Something else is ticked meanwhile.
+            let more = json!([mission(&claim, &["everus", "lorville"])]);
+            pilot.plans(more).await;
+            pilot.becomes("unreachable").await;
+            fake.fault(None);
+            pilot
+        };
+        pilot
+            .is_told(marked(&claim, json!({"arc-l1": true}), json!({})))
+            .await;
+        fake.has(0, 0, [true, true, !restart, false]).await;
+        pilot.all_sent().await;
+        let all: &[&str] = if restart {
+            &["everus", "arc-l1"]
+        } else {
+            &["everus", "arc-l1", "lorville"]
+        };
+        pilot.plans(json!([mission(&claim, all)])).await;
+        pilot.has_settled(&claim, all).await;
+        assert_eq!(pilot.hauls().await.get("elsewhere"), None);
+    }
+}
+
+#[tokio::test]
+async fn a_mark_taken_back_before_the_page_has_written_it_is_not_sent() {
+    let (fake, pilot, claim) = flying("elsewhere-back", &[]).await;
+    pilot.reads(8).await;
+    fake.mark("everus", true);
+    pilot
+        .is_told(marked(&claim, json!({"everus": true}), json!({})))
+        .await;
+    fake.mark("everus", false);
+    // Known here, and to the page if it asks again.
+    pilot.reads(10).await;
+    assert_eq!(pilot.hauls().await.get("elsewhere"), None);
+    pilot.plans(json!([mission(&claim, &["everus"])])).await;
+    pilot
+        .is_told(marked(&claim, json!({"everus": false}), json!({})))
+        .await;
+    assert_eq!(pilot.unsent().await, 0);
+    pilot.plans(json!([mission(&claim, &[])])).await;
+    sleep(A_WHILE).await;
+    assert_eq!(fake.progress().len(), 0);
+    assert_eq!(pilot.hauls().await.get("elsewhere"), None);
+    // From now on it is the player's again.
+    pilot.plans(json!([mission(&claim, &["everus"])])).await;
+    fake.has(0, 0, [false, true, false, false]).await;
+}
+
+#[tokio::test]
+async fn a_part_in_several_trips_is_marked_in_all_of_them() {
+    let (fake, pilot, claim) = flying("elsewhere-trips", &[]).await;
+    let trips =
+        |first: &[&str], second: &[&str]| json!([mission(&claim, first), mission(&claim, second)]);
+    pilot.plans(trips(&["everus"], &[])).await;
+    fake.mark("everus", true);
+    let told = marked(&claim, json!({"everus": true}), json!({}));
+    pilot.is_told(told).await;
+    pilot.plans(trips(&["everus"], &["everus"])).await;
+    pilot.has_settled(&claim, &["everus"]).await;
+    assert_eq!(pilot.hauls().await.get("elsewhere"), None);
+    assert_eq!(fake.progress().len(), 0);
+    // One of them is enough for the whole part not to be done.
+    pilot.plans(trips(&["everus"], &[])).await;
+    fake.has(0, 0, [false; 4]).await;
+}
+
+#[tokio::test]
+async fn an_old_plan_learns_what_was_marked_and_undone_since() {
+    let (fake, pilot, claim) = flying("elsewhere-old", &["lorville", "baijini"]).await;
+    fake.has(0, 0, [false, false, true, true]).await;
+    pilot.all_sent().await;
+    let old = fs::read(&pilot.file).unwrap();
+    fake.mark("everus", true);
+    pilot
+        .is_told(marked(&claim, json!({"everus": true}), json!({})))
+        .await;
+    pilot
+        .plans(json!([mission(&claim, &["everus", "lorville", "baijini"])]))
+        .await;
+    // One is undone here, and one elsewhere.
+    pilot
+        .plans(json!([mission(&claim, &["everus", "baijini"])]))
+        .await;
+    fake.has(0, 0, [false, true, false, true]).await;
+    pilot.all_sent().await;
+    fake.mark("baijini", false);
+    pilot
+        .is_told(marked(&claim, json!({}), json!({"baijini": false})))
+        .await;
+    pilot.plans(json!([mission(&claim, &["everus"])])).await;
+    pilot.has_settled(&claim, &["everus"]).await;
+    let sent = fake.progress().len();
+    // The file comes from a backup.
+    let pilot = pilot.restart(|it| fs::write(&it.file, &old).unwrap()).await;
+    let undone = json!({"lorville": false, "baijini": false});
+    pilot
+        .is_told(marked(&claim, json!({"everus": true}), undone))
+        .await;
+    pilot.plans(json!([mission(&claim, &["everus"])])).await;
+    // An old copy that puts the mission back does the same.
+    pilot.plans(json!([])).await;
+    pilot.plans(json!([mission(&claim, &[])])).await;
+    pilot
+        .is_told(marked(&claim, json!({"everus": true}), json!({})))
+        .await;
+    sleep(A_WHILE).await;
+    assert_eq!(fake.progress().len(), sent);
+    assert_eq!(fake.done(0, 0), [false, true, false, false]);
+}
+
+#[tokio::test]
+async fn marks_belong_to_one_claim_of_one_account() {
+    let (fake, pilot, old) = flying("elsewhere-claims", &[]).await;
+    let mut foreign = old.clone();
+    foreign.server = "x".repeat(43);
+    pilot
+        .plans(json!([mission(&old, &[]), mission(&foreign, &[])]))
+        .await;
+    fake.mark("everus", true);
+    pilot
+        .is_told(marked(&old, json!({"everus": true}), json!({})))
+        .await;
+    // Freed, and claimed again by the same player.
+    fake.give(0, 0, None);
+    let new = pilot.claim("h1", "p1", &fake.give(0, 0, Some("a1")));
+    fake.mark("arc-l1", true);
+    let missions = json!([
+        mission(&old, &[]),
+        mission(&new, &[]),
+        mission(&foreign, &[])
+    ]);
+    pilot.plans(missions).await;
+    pilot
+        .is_told(marked(&new, json!({"arc-l1": true}), json!({})))
+        .await;
+    // Not for a part that was given back here either.
+    let path = format!("{HAULS}/h1/parts/p1/claim");
+    let body = json!({"claim": new.claim});
+    pilot.app.act("DELETE", &path, body).await;
+    assert_eq!(pilot.hauls().await.get("elsewhere"), None);
+    sleep(A_WHILE).await;
+    assert_eq!(fake.progress().len(), 0);
+}
+
+#[tokio::test]
+async fn the_last_stop_marked_elsewhere_is_told_although_that_closes_the_haul() {
+    let fake = Fake::hauls(vec![haul("h1", &["p1"])]).await;
+    let claim = fake.give(0, 0, Some("a1"));
+    let pilot = Pilot::new("elsewhere-last", &fake).await;
+    let claim = pilot.claim("h1", "p1", &claim);
+    let most = ["everus", "arc-l1"];
+    pilot.plans(json!([mission(&claim, &most)])).await;
+    fake.has(0, 0, [true, true, false, false]).await;
+    pilot.all_sent().await;
+    // The player ticks one of the last two just as somebody marks both.
+    fake.script().hauls.meddles = vec![(0, 0, "lorville", true)];
+    fake.script().hauls.mark(0, 0, "baijini", true);
+    let more = json!([mission(&claim, &["everus", "arc-l1", "lorville"])]);
+    pilot.plans(more).await;
+    fake.has(0, 0, [true; 4]).await;
+    fake.tell();
+    pilot
+        .is_told(marked(&claim, json!({}), json!({"baijini": true})))
+        .await;
+    let all = ["everus", "arc-l1", "lorville", "baijini"];
+    pilot.plans(json!([mission(&claim, &all)])).await;
+    pilot.all_sent().await;
+    assert_eq!(pilot.hauls().await.get("elsewhere"), None);
+}
+
+#[tokio::test]
+async fn nothing_is_told_of_a_part_that_was_given_up() {
+    let (fake, pilot, claim) = flying("elsewhere-over", &[]).await;
+    fake.mark("everus", true);
+    {
+        let mut script = fake.script();
+        script.hauls.hauls[0]["closed_at"] = json!(5);
+        script.hauls.hauls[0]["outcome"] = json!("cancelled");
+        script.hauls.raise(0);
+    }
+    fake.tell();
+    pilot
+        .is_told(marked(&claim, json!({"everus": true}), json!({})))
+        .await;
+    // Too late.
+    pilot.plans(json!([mission(&claim, &["lorville"])])).await;
+    pilot.all_sent().await;
+    assert_eq!(pilot.hauls().await.get("elsewhere"), None);
+}
+
+#[tokio::test]
+async fn a_restored_server_is_asked_before_the_page_is_told_anything() {
+    let (fake, pilot, claim) = flying("elsewhere-restored", &["everus"]).await;
+    fake.has(0, 0, [false, true, false, false]).await;
+    pilot.all_sent().await;
+    fake.mark("lorville", true);
+    pilot
+        .is_told(marked(&claim, json!({}), json!({"lorville": true})))
+        .await;
+    let backup = fake.script().hauls.hauls.clone();
+    // Since then, one is undone here.
+    pilot
+        .plans(json!([mission(&claim, &["arc-l1", "lorville"])]))
+        .await;
+    fake.has(0, 0, [true, false, true, false]).await;
+    pilot.has_settled(&claim, &["arc-l1", "lorville"]).await;
+    // And one is marked elsewhere that the plan never had.
+    let mut backup = backup;
+    backup[0]["parts"][0]["deliveries"][1]["done"] = json!(true);
+    fake.wrong(Some((PROGRESS, Fault::Status(503, "gone"))));
+    fake.restore(backup);
+    fake.hang_up();
+    eventually("new epoch", async || {
+        let saved = settings::haul_progress(&pilot.app.file);
+        saved.iter().any(|it| it.epoch == "e1")
+    })
+    .await;
+    let told = marked(&claim, json!({}), json!({"baijini": true}));
+    pilot.is_told(told.clone()).await;
+    assert_eq!(pilot.unsent().await, 1);
+    fake.wrong(None);
+    // What the player did is as it was, in both ways.
+    fake.has(0, 0, [true, false, true, true]).await;
+    pilot.all_sent().await;
+    assert_eq!(pilot.hauls().await["elsewhere"], told);
+}
+
+#[tokio::test]
+async fn an_untouched_part_is_settled_with_a_restored_server_too() {
+    let (fake, pilot, claim) = flying("elsewhere-untouched", &["everus"]).await;
+    fake.has(0, 0, [false, true, false, false]).await;
+    pilot.plans(json!([mission(&claim, &[])])).await;
+    fake.has(0, 0, [false; 4]).await;
+    pilot.all_sent().await;
+    let mut backup = fake.script().hauls.hauls.clone();
+    // From the time in between.
+    backup[0]["parts"][0]["pickups"][1]["done"] = json!(true);
+    fake.restore(backup);
+    fake.hang_up();
+    fake.has(0, 0, [false; 4]).await;
+    pilot.all_sent().await;
+    fake.mark("lorville", true);
+    pilot
+        .is_told(marked(&claim, json!({}), json!({"lorville": true})))
+        .await;
+}
+
+#[tokio::test]
+async fn what_is_being_sent_was_not_marked_elsewhere() {
+    let (fake, pilot, claim) = flying("elsewhere-sending", &[]).await;
+    pilot.reads(8).await;
+    fake.script().hauls.loses_answers = true;
+    pilot.plans(json!([mission(&claim, &["everus"])])).await;
+    fake.has(0, 0, [false, true, false, false]).await;
+    // Undone before the answer came, which never does. The live connection tells
+    // of the haul, but the list can't be had.
+    pilot.plans(json!([mission(&claim, &[])])).await;
+    fake.wrong(Some((PROGRESS, Fault::Status(503, "gone"))));
+    fake.tell();
+    let shown = pilot.reads(9).await;
+    assert_eq!(shown.get("elsewhere"), None);
+    assert_eq!(shown["unsent"], 1);
+    fake.wrong(None);
+    fake.has(0, 0, [false; 4]).await;
+}
+
+#[tokio::test]
+async fn progress_decided_by_an_older_version_is_decided_again() {
+    let (fake, pilot, claim) = flying("changed-again", &[]).await;
+    pilot.reads(8).await;
+    fake.script().hauls.meddles = vec![(0, 0, "arc-l1", true), (0, 0, "baijini", true)];
+    pilot.plans(json!([mission(&claim, &["everus"])])).await;
+    // Without it, the first mark would have been undone.
+    fake.has(0, 0, [true, true, false, true]).await;
+    let sent = fake.progress();
+    let versions: Vec<_> = sent.iter().map(|it| it["version"].as_u64()).collect();
+    assert_eq!(versions, [Some(2), Some(3), Some(4)]);
+    pilot.all_sent().await;
+    let marked = marked(&claim, json!({"arc-l1": true}), json!({"baijini": true}));
+    pilot.is_told(marked).await;
+}
+
+#[tokio::test]
+async fn a_haul_that_changes_all_the_time_gets_the_usual_waits() {
+    let (fake, pilot, claim) = flying("changed-always", &[]).await;
+    pilot.reads(8).await;
+    let changed = r#"{"error": "haul_changed", "message": "No."}"#;
+    fake.wrong(Some((PROGRESS, Fault::Status(409, changed))));
+    pilot.plans(json!([mission(&claim, &["everus"])])).await;
+    // It waits after every three tries. One that was seen halfway doesn't count.
+    let mut before = (0, 0);
+    eventually("three tries", async || {
+        let (failures, of_all) = pilot.app.community.failures();
+        assert_eq!(of_all, 0, "other hauls have nothing to do with it");
+        let now = (failures, fake.seen(PROGRESS));
+        let is_next = now.0 == before.0 + 1;
+        let tries = now.1 - before.1;
+        if now.0 != before.0 {
+            before = now;
+        }
+        is_next && now.0 > 1 && tries == 3
+    })
+    .await;
+    assert_eq!(pilot.unsent().await, 1);
+    fake.wrong(None);
+    fake.has(0, 0, [false, true, false, false]).await;
+}
+
+#[tokio::test]
+async fn an_older_server_takes_progress_with_a_version_as_well() {
+    let (fake, pilot, claim) = flying("changed-older", &[]).await;
+    fake.script().hauls.ignores_versions = true;
+    fake.script().hauls.meddles = vec![(0, 1, "arc-l1", true)];
+    pilot.plans(json!([mission(&claim, &["everus"])])).await;
+    fake.has(0, 0, [false, true, false, false]).await;
+    pilot.all_sent().await;
+    assert_eq!(fake.progress().len(), 1);
+}
+
+#[tokio::test]
+async fn what_0_12_has_settled_still_counts() {
+    let (fake, pilot, claim) = flying("elsewhere-0-12", &["everus"]).await;
+    fake.has(0, 0, [false, true, false, false]).await;
+    pilot.has_settled(&claim, &["everus"]).await;
+    let kept = settings::haul_progress(&pilot.app.file);
+    let pilot = pilot
+        .restart(|it| {
+            // Just as 0.12.0 writes it.
+            let text = fs::read_to_string(&it.app.file).unwrap();
+            let mut settings: Value = serde_json::from_str(&text).unwrap();
+            settings["haul_progress"] = json!([{"server": claim.server, "id": "h1", "part": "p1",
+                "claim": claim.claim, "revision": kept[0].revision, "epoch": "e0",
+                "pickups": ["everus"], "deliveries": [],
+                "sending": {"pickups": [], "deliveries": []}}]);
+            fs::write(&it.app.file, settings.to_string()).unwrap();
+            // Marked while that couldn't tell the page.
+            fake.mark("arc-l1", true);
+            fake.mark("everus", false);
+        })
+        .await;
+    let told = json!({"arc-l1": true, "everus": false});
+    pilot.is_told(marked(&claim, told, json!({}))).await;
+    assert_eq!(pilot.unsent().await, 0);
+    assert_eq!(fake.progress().len(), 1);
 }

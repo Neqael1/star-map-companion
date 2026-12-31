@@ -41,6 +41,14 @@ fn party(leader: &str) -> Value {
     ]})
 }
 
+/// The party on a server that knows parties for hauls.
+fn party_of(hauls: Value) -> Value {
+    let mut party = party("a1");
+    party["squads"] = json!([]);
+    party["hauls"] = hauls;
+    party
+}
+
 /// The party on a server that knows squads, with what it shows of the player.
 pub fn squads(status: Value) -> Value {
     json!({"code": "7KQ2MX", "leader": "a1",
@@ -108,6 +116,12 @@ impl Script {
             }
             "PUT /v1/live/visible" | "DELETE /v1/party" => StatusCode::NO_CONTENT.into_response(),
             "POST /v1/party" | "POST /v1/party/join" => json_answer(200, party("a1")),
+            "POST /v1/hauls/h1/party" => json_answer(200, party_of(json!(["h1", "h2"]))),
+            "POST /v1/hauls/h2/party" => json_answer(200, party_of(json!(["../me"]))),
+            "POST /v1/hauls/h3/party" => json_answer(
+                403,
+                json!({"error": "not_allowed", "message": "Not yours."}),
+            ),
             "PUT /v1/party/leader" => json_answer(200, party("a2")),
             "DELETE /v1/party/members/a2" => json_answer(200, json!({"code": "?"})),
             _ => return None,
@@ -662,4 +676,104 @@ async fn a_sleep_is_noticed_even_if_the_connection_breaks_as_it_ends() {
     // Only once.
     let look = timeout(LOOK_EVERY * 5, live.woken(&mut looked)).await;
     assert!(look.is_err());
+}
+
+#[tokio::test]
+async fn parties_for_hauls_reach_the_page_from_a_server_that_knows_them() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-hauls", &fake).await;
+    app.sees(&["a1"]).await;
+    assert_eq!(app.live().await.get("haul_parties"), None);
+    fake.say(&state_with(party("a1")));
+    eventually("party", async || app.live().await["party"].is_object()).await;
+    assert_eq!(app.live().await["party"].get("hauls"), None);
+
+    let knowing = |party: Value, haul_parties: Value| {
+        let state = json!({"type": "state", "online": ["a1"], "visible": true, "party": party,
+            "haul_parties": haul_parties});
+        format!("{state}\n")
+    };
+    fake.say(&knowing(Value::Null, json!([])));
+    let is_known = async || app.live().await.get("haul_parties") == Some(&json!([]));
+    eventually("known", is_known).await;
+    let others = json!([{"haul": "h1", "members": 3}, {"haul": "h2", "members": 1}]);
+    let mut told = others.clone();
+    told[0]["who"] = json!(["a2"]);
+    fake.say(&knowing(party_of(json!([])), told));
+    let shown = async || app.live().await["haul_parties"] == others;
+    eventually("told", shown).await;
+    assert_eq!(app.live().await["party"]["hauls"], json!([]));
+
+    // Joining is shown at once.
+    let path = |haul: &str| format!("/api/community/hauls/{haul}/party");
+    let joined = app.act("POST", &path("h1"), Value::Null).await;
+    assert_eq!(joined["party"]["hauls"], json!(["h1", "h2"]));
+    assert_eq!(app.live().await, joined);
+    let sent = fake.script().sent.last().cloned();
+    assert_eq!(sent, Some(("POST /v1/hauls/h1/party".into(), Value::Null)));
+    // Nonsense and refusals change nothing.
+    app.refused("POST", &path("h2"), Value::Null).await;
+    let refused = app.refused("POST", &path("h3"), Value::Null).await;
+    assert_eq!(refused, "Not yours.");
+    let before = fake.script().sent.len();
+    app.refused("POST", &path("..%2Fme"), Value::Null).await;
+    assert_eq!(fake.script().sent.len(), before);
+    assert_eq!(app.live().await, joined);
+
+    // Without a connection, nobody knows for long.
+    fake.fault(Some(Fault::Status(503, "")));
+    fake.hang_up();
+    eventually("lost", async || app.live().await["connected"] == false).await;
+    assert_eq!(app.live().await["haul_parties"], others);
+    app.community.0.live.last().as_mut().unwrap().lost = Instant::now().checked_sub(KEPT);
+    assert_eq!(app.live().await["haul_parties"], json!([]));
+}
+
+#[tokio::test]
+async fn nonsense_about_parties_for_hauls_never_reaches_the_page() {
+    let good = |party: Value, haul_parties: Value| {
+        json!({"type": "state", "online": ["a1"], "visible": true, "party": party,
+            "haul_parties": haul_parties})
+    };
+    let entries = |count: usize| -> Vec<Value> {
+        let ids = 0..count;
+        ids.map(|id| json!({"haul": format!("h{id}"), "members": 1}))
+            .collect()
+    };
+    let ids = |count: usize| (0..count).map(|id| format!("h{id}")).collect::<Vec<_>>();
+    let none = || Value::Null;
+    for (line, is_fine) in [
+        (good(none(), json!(entries(HAUL_LIMIT))), true),
+        (good(party_of(json!(ids(HAUL_LIMIT))), json!([])), true),
+        (
+            good(none(), json!([{"haul": "h1", "members": PARTY_LIMIT}])),
+            true,
+        ),
+        (good(none(), json!(entries(HAUL_LIMIT + 1))), false),
+        (good(party_of(json!(ids(HAUL_LIMIT + 1))), json!([])), false),
+        (good(party_of(json!(["a/b"])), json!([])), false),
+        (good(party_of(json!(["h1", "h1"])), json!([])), false),
+        (good(party_of(json!("h1")), json!([])), false),
+        (
+            good(none(), json!([{"haul": "../me", "members": 1}])),
+            false,
+        ),
+        (good(none(), json!([{"haul": "h1", "members": -1}])), false),
+        (
+            good(none(), json!([{"haul": "h1", "members": PARTY_LIMIT + 1}])),
+            false,
+        ),
+        (good(none(), json!([{"haul": "h1"}])), false),
+        (
+            good(
+                none(),
+                json!([{"haul": "h1", "members": 1}, {"haul": "h1", "members": 2}]),
+            ),
+            false,
+        ),
+    ] {
+        let mut short = line.to_string();
+        short.truncate(200);
+        assert_eq!(News::read(line).is_some(), is_fine, "{short}");
+    }
 }

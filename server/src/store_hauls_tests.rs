@@ -1,6 +1,8 @@
 //! Hauls in the database: updates, limits, deleted accounts and restores. All
 //! times are given, so nothing here depends on how fast the machine is.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use super::*;
@@ -838,4 +840,60 @@ fn hauls_are_for_those_who_are_still_members() {
         assert_eq!(result, Err(Problem::SignedOut), "{number}");
     }
     assert_eq!(revision(&database), before);
+}
+
+#[test]
+fn an_open_haul_concerns_its_poster_and_whoever_has_a_part() {
+    let folder = Folder::new();
+    let mut database = open(&folder);
+    let members: Vec<_> = (0..5).map(|n| join(&mut database, n).1.id).collect();
+    let [ada, bo, cy, di, ed] = &members[..] else {
+        panic!()
+    };
+    let haul = post(&mut database, ada, "k", 4, NOW);
+    let claim = fly(&mut database, bo, &haul, 0, [true, true]);
+    fly(&mut database, bo, &haul, 1, [false, false]);
+    fly(&mut database, cy, &haul, 2, [false, false]);
+    // One that others have says nothing about this one.
+    let other = post(&mut database, di, "k", 1, NOW);
+    fly(&mut database, ed, &other, 0, [false, false]);
+    let is = |database: &Database, expected: &[&String]| {
+        let expected: HashSet<_> = expected.iter().map(|id| id.to_string()).collect();
+        for by in &members {
+            let concerns = database.concerned_by_haul(&haul.id, by);
+            if expected.contains(by) {
+                assert_eq!(concerns.unwrap(), expected);
+            } else {
+                assert_eq!(concerns.unwrap_err().describe().1, "not_allowed");
+            }
+        }
+        let asked = database.concerned_by_open_haul(&haul.id).unwrap();
+        assert_eq!(asked, Some(expected));
+    };
+    is(&database, &[ada, bo, cy]);
+    let part = &haul.parts[2].id;
+    database
+        .free_part(ada, &haul.id, part, None, None, NOW)
+        .unwrap();
+    is(&database, &[ada, bo]);
+    fly(&mut database, di, &haul, 2, [false, false]);
+    is(&database, &[ada, bo, di]);
+    database.delete_own_account(di, NOW).unwrap();
+    is(&database, &[ada, bo]);
+
+    // It is over for them, but nobody else is told more than before.
+    let closed = database.close_haul(ada, &haul.id, Outcome::Cancelled, NOW);
+    assert!(closed.unwrap().closed_at.is_some());
+    for (by, code) in [
+        (ada, "haul_closed"),
+        (bo, "haul_closed"),
+        (cy, "not_allowed"),
+    ] {
+        let refused = database.concerned_by_haul(&haul.id, by).unwrap_err();
+        assert_eq!(refused.describe().1, code);
+    }
+    assert_eq!(database.concerned_by_open_haul(&haul.id), Ok(None));
+    let gone = database.concerned_by_haul(&claim, ada);
+    assert_eq!(gone, Err(Problem::NotFound));
+    assert_eq!(database.concerned_by_open_haul(&claim), Ok(None));
 }

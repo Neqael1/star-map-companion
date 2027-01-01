@@ -74,7 +74,7 @@ test("without a ship, the board says why, and what helps", () => {
   assert.match(shipMissing({ game: "off", me: null }, true).text, /on your computer/);
   assert.match(shipMissing({ game: "waiting", me: null }, false).title, /^Waiting for the game/);
   for (const seat of [null, "gunner", "crew"]) assert.match(shipMissing({ game: "live", me: { vehicle: null, player: { seat } } }, false).text, /The game only tells whoever flies the ship/);
-  assert.match(untold(ship({ kind: "ground", health: null, shields: null })), /ground vehicles/);
+  assert.equal(untold(ship({ kind: "ground", health: null, shields: null })), "At the moment, the game doesn't seem to say how ground vehicles are doing.");
   assert.equal(untold(ship({ shields: null })), "");
   assert.equal(untold(ship({ health: null })), "");
 });

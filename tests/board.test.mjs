@@ -294,6 +294,21 @@ screen("what was said is looked at again with all that is new, and names only wh
   assert.equal(news.now(), "B is downed.");
 });
 
+screen("what an open window says can be read to its end, also if another window of the app says it too", async () => {
+  const calls = party(member("a", "need-help"));
+  const page = await board({ party: calls }, { shown: false });
+  assert.equal(page.aside, "A needs help.");
+  page.said[0].said();
+  await page.see({ me: flying() });
+  assert.equal(page.aside, "A needs help.");
+  await page.see({ party: party(member("a", "ready")) });
+  assert.equal(page.aside, "", "but not if it isn't true any more");
+  await page.see({ party: calls });
+  await page.wait(12_000);
+  await page.see({ me: null });
+  assert.equal(page.aside, "", "and not for ever");
+});
+
 screen("what is said leads to its place only once the view is there", async () => {
   const page = await board({ party: party(member("a", "need-help")) }, { shown: false });
   await page.press("ready");
@@ -796,6 +811,23 @@ screen("live status is shared only by a choice of its own, and off doesn't wait"
   assert.equal(page.visible("board-share"), true, "whoever has it on can switch it off");
   await page.see({ sharing: false });
   assert.equal(page.visible("board-share"), false);
+});
+
+screen("a paired phone can only switch live status off", async () => {
+  const page = await board({ shared_telemetry: true, sharing: false, party: party() }, { paired: true });
+  assert.equal(page.visible("board-share"), false);
+  await page.see({ sharing: true });
+  assert.deepEqual([page.visible("board-share"), page.visible("board-share-computer"), page.$("board-share-on").checked], [true, true, true]);
+  page.$("board-share-on").checked = false;
+  page.$("board-share-on").dispatchEvent(new Event("change"));
+  await settled();
+  assert.deepEqual(page.puts.map(({ body }) => body), [{ on: false }]);
+  assert.equal(page.visible("board-share"), true, "until the computer has done it");
+  await page.puts[0].answer();
+  assert.equal(page.visible("board-share"), false);
+
+  const computer = await board({ shared_telemetry: true, sharing: false, party: party() });
+  assert.deepEqual([computer.visible("board-share"), computer.visible("board-share-computer")], [true, false]);
 });
 
 test("a view counts as shown once an animation has put it there, or was given up", async () => {

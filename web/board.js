@@ -241,6 +241,7 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, r
   let shared;
   let wasSharing = null;
   const telling = new Set();
+  const aloud = new Map(); // When each of them was first said in an open window.
   const tiles = new Map();
   const told = kept(storage, TOLD_KEY, []);
   const lastShip = kept(storage, SHIP_KEY, null);
@@ -334,7 +335,10 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, r
     trouble(members.filter(troubleKey).length);
     recheck();
     const before = new Set(told.read());
-    aside([failure && untoldText(failure.change, failure.reason), troubleText(members.filter((member) => !before.has(troubleKey(member))))].filter(Boolean).join(" "));
+    for (const key of members.map(troubleKey)) if (key && !before.has(key) && !aloud.has(key)) aloud.set(key, Date.now());
+    // It can be read to its end, also if another window of the app says it meanwhile.
+    const calls = members.filter((member) => Date.now() - aloud.get(troubleKey(member)) < ASIDE || troubleKey(member) && !before.has(troubleKey(member)));
+    aside([failure && untoldText(failure.change, failure.reason), troubleText(calls)].filter(Boolean).join(" "));
     const fresh = members.filter((member) => troubleKey(member) && !before.has(troubleKey(member)) && !telling.has(troubleKey(member)));
     if (!fresh.length) return;
     const keys = fresh.map(troubleKey);
@@ -704,10 +708,14 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, r
     shareChoice.choose(event.target.checked);
   });
 
-  /** How the player and their ship are doing is only shared where the app can do that, and by their own choice. */
+  /**
+   * How the player and their ship are doing is only shared where the app can do that, and by their own choice. Whoever
+   * holds a paired phone isn't always the one whose computer it is, so there it can only be switched off.
+   */
   function drawShare() {
     const on = shareChoice.now(Boolean(news.sharing));
-    $("board-share").hidden = !news.shared_telemetry || !news.party && !on;
+    $("board-share").hidden = !news.shared_telemetry || (paired ? !news.sharing : !news.party && !on);
+    $("board-share-computer").hidden = !paired;
     $("board-share-on").checked = on;
     // It is there to be read before it is switched on, and makes room afterwards.
     if (wasSharing !== on) $("board-share-about").open = !on;

@@ -158,7 +158,7 @@ export function shipMissing({ game, me }, paired) {
 /** What the game leaves out about a vehicle that it does tell of. */
 export function untold(vehicle) {
   if (!vehicle || known(vehicle.health) || facesOf(vehicle).length) return "";
-  return vehicle.kind === "ground" ? "The game doesn't tell how ground vehicles are doing." : "The game doesn't tell how this one is doing.";
+  return vehicle.kind === "ground" ? "At the moment, the game doesn't seem to say how ground vehicles are doing." : "The game doesn't tell how this one is doing.";
 }
 
 /** `at` is in Unix seconds, on the server's clock, which may differ a little from this one. */

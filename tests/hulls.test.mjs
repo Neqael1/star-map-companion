@@ -59,6 +59,16 @@ test("the picker finds the real ships by what players type", () => {
   for (const { id, name } of hulls) assert.equal(search(name)[0], id);
 });
 
+test("a click opens the list again in a field that has the focus already", () => {
+  globalThis.window = globalThis;
+  for (const browse of [true, false]) {
+    const { root } = createLocationPicker(pageWith("status-board").querySelector("#board-picker"), [{ id: "a", name: "Alpha" }], { label: "", placeholder: "", browse });
+    const [input, list] = root.children;
+    input.dispatchEvent(new Event("click"));
+    assert.equal(list.hidden, !browse);
+  }
+});
+
 test("a field for places still finds them by the letters in a row, and lists 16 at most", () => {
   globalThis.window = globalThis;
   const places = [...Array.from({ length: 20 }, (_, i) => ({ id: "outpost-" + i, name: "Outpost " + i, system: "Pyro" })), { id: "everus", name: "Everus Harbor", system: "Stanton" }];

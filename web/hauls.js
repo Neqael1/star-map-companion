@@ -901,11 +901,14 @@ const CREW_STATES = {
   again: "You're in the crew of this part again. Nobody sees what you do here until you go on with it.",
 };
 
+/** That cargo of a part is aboard. With a crew, it may be somebody else who marked it. */
+export const aboardText = (crewed) => crewed ? "Cargo of it is marked as picked up" : "You marked cargo of it as picked up";
+
 /** What the player has to know about a part in the plan, if anything. */
 export function partNote(mission) {
   const text = mission.haul && (mission.haul.crew ? CREW_STATES : STATES)[mission.haulState];
   if (!text || mission.haulState === "delivered" && allDone(mission)) return "";
-  const aboard = hasCargoAboard([mission]) ? " You marked cargo of it as picked up." : "";
+  const aboard = hasCargoAboard([mission]) ? " " + aboardText(mission.haul.crew) + "." : "";
   return text + aboard + (mission.haulState === "again" ? "" : " Keep it in your plan if you still fly it.");
 }
 
@@ -1239,6 +1242,6 @@ export function nearParts(free, route, { me, missions, knows }) {
     const { part, poster, title } = it;
     if (poster?.id === me || part.holder || ![...part.pickups, ...part.deliveries].every(({ place }) => knows(place.id))) return [];
     const found = wayTo(part, way);
-    return found && !isPlanned(missions, title, part) ? [{ ...it, ...found }] : [];
+    return found && !isIn(missions, it.haul, part.id) && !isPlanned(missions, title, part) ? [{ ...it, ...found }] : [];
   }).sort((a, b) => a.extra.length - b.extra.length);
 }

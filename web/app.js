@@ -21,7 +21,7 @@ import { changePage, createAside, createBoard } from "/board.js";
 import { describePlanner, rememberError, reportProblem, updateProblem } from "/feedback.js";
 import { updateNews } from "/update-news.js";
 import {
-  answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, loggedDefinition, partNote, partOf, payDelivered, payEnded, payFinished, payMarked, postKey, postReason, rewardText, stopsFromPart, tidyHauls, wholeQuestion,
+  aboardText, answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, loggedDefinition, partNote, partOf, payDelivered, payEnded, payFinished, payMarked, postKey, postReason, rewardText, stopsFromPart, tidyHauls, wholeQuestion,
 } from "/hauls.js";
 
 const $ = (id) => document.getElementById(id);
@@ -1330,8 +1330,9 @@ function giveBackChoice(mission, kind) {
       " If you remove it now, it may stay open there." + all, drop("Remove it anyway", "primary"), cancel);
   }
   const { crew } = mission.haul;
+  const crewed = crew ? 0 : hauls?.crewOf(mission.haul);
   const loaded = trips.some(({ pickups }) => pickups.some(({ completed }) => completed)) ?
-    " You marked cargo of it as picked up." + (crew ? "" : " Whoever claims it next starts from the beginning.") : "";
+    " " + aboardText(crew || crewed > 0) + "." + (crew ? "" : " Whoever claims it next starts from the beginning.") : "";
   if (!hauls?.isMine(mission.haul)) {
     if (crew) return rowQuestion("You're in the crew of this part in your community. If you remove it here, you keep your seat there until you leave the crew in the Community window on your computer." + loaded + all,
       drop("Remove it", "primary"), cancel);
@@ -1339,7 +1340,7 @@ function giveBackChoice(mission, kind) {
       drop("Remove it", "primary"), cancel);
   }
   return rowQuestion(crew ? "Leave the crew of this part as well? Your seat is open again then." + loaded + all :
-    "Give this part back, so that somebody else can claim it?" + crewWarning(hauls.crewOf(mission.haul)) + loaded + all,
+    "Give this part back, so that somebody else can claim it?" + crewWarning(crewed) + loaded + all,
     controlButton(crew ? "Leave the crew" : "Give it back", "giveback-yes", ({ currentTarget }) => {
       currentTarget.disabled = true;
       hauls.giveBack(mission.haul).then(() => {

@@ -1397,7 +1397,7 @@ screen("whoever leaves a crew with cargo aboard keeps the mission until they dec
   app.plan = structuredClone(app.plan);
   app.plan.missions[0].pickups[0].completed = true;
   await app.press("leave:q1");
-  assert.match(app.root.textContent, /You marked cargo of it as picked up, so it stays in your plan/);
+  assert.match(app.root.textContent, /Cargo of it is marked as picked up, so it stays in your plan/);
   await app.press("yes0:leave:q1");
   assert.deepEqual(app.plan.missions.map(({ haulState, pickups }) => [haulState, pickups[0].completed]), [["freed", true]]);
   await app.wait();

@@ -2,7 +2,7 @@
 import { cargoText, countParts, crewText, day, describeBoxes, hasCrew, isCrew, MAX_SEATS, openSeats, partProgress, partState, plural, ROLES, roleText, scuText, seatsText } from "./haul-text.js";
 import {
   dropPart, followMarks, followNews, hasCargoAboard, haulNews, haulRequest, haulsToClose, isAboard, isAsSent, isFlying, isTickDue, joinDraft, divideDraft, draftProblem, enterLoad,
-  loadAmount, loseCrew, lostCrews, missingParts, missionsOfPart, nearParts, partFits, postKey, postReason, postTitle, putParts, restoreWhole, sameContractHauls, strayCargo,
+  aboardText, loadAmount, loseCrew, lostCrews, missingParts, missionsOfPart, nearParts, partFits, postKey, postReason, postTitle, putParts, restoreWhole, sameContractHauls, strayCargo,
   strayParts, suggestParts, takePart, wrongTotals,
 } from "./hauls.js";
 
@@ -1146,7 +1146,7 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
       return "You left the crew of " + name + "." + (keep ? " It is still in your plan, where you can keep or remove it." : "");
     }, () => keyed("part:" + part.id));
     if (!flown.length) void go();
-    else ask("leave:" + part.id, "Leave the crew of " + name + "? " + (keep ? "You marked cargo of it as picked up, so it stays in your plan until you keep or remove it there." : "It leaves your plan."), ["Leave the crew", go]);
+    else ask("leave:" + part.id, "Leave the crew of " + name + "? " + (keep ? aboardText(true) + ", so it stays in your plan until you keep or remove it there." : "It leaves your plan."), ["Leave the crew", go]);
   }
 
   function askRemove(haul, part, { id, name: who }, name) {
@@ -1178,10 +1178,10 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
     }, () => root.contains(document.activeElement) ? document.activeElement : keyed("seats:" + part));
   }
 
-  const backWarning = (missions) => hasCargoAboard(missions) ? " You marked cargo of it as picked up. Whoever claims it next starts from the beginning." : "";
+  const backWarning = (missions, crewed) => hasCargoAboard(missions) ? " " + aboardText(crewed) + ". Whoever claims it next starts from the beginning." : "";
 
   function askBack(haul, part, name) {
-    ask("back:" + part.id, "Give back " + name + "? Others can claim it then, and it leaves your plan." + crewWarning(part.crew?.length) + backWarning(missionsOfPart(plan.read(), haul.id, part.id)), ["Give it back", () => act(async () => {
+    ask("back:" + part.id, "Give back " + name + "? Others can claim it then, and it leaves your plan." + crewWarning(part.crew?.length) + backWarning(missionsOfPart(plan.read(), haul.id, part.id), part.crew?.length > 0), ["Give it back", () => act(async () => {
       await release(haul.id, part.id, part.claim);
       return "You gave back " + name + ".";
     }, () => keyed("part:" + part.id))]);

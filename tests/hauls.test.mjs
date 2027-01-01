@@ -1000,7 +1000,7 @@ test("somebody out of the crew keeps the mission with a note, and decides about 
   assert.equal(followNews(bo.plan, late, bo.newId, late), bo.plan, "the list says that they are in it, so the rest is still to come");
   community.unseat("a1", haul.id, "q1", "b2");
   for (let again = 0; again < 2; again++) bo.hear();
-  const out = "You aren't in the crew of this part any more. You marked cargo of it as picked up. Keep it in your plan if you still fly it.";
+  const out = "You aren't in the crew of this part any more. Cargo of it is marked as picked up. Keep it in your plan if you still fly it.";
   assert.equal(partNote(bo.plan.missions[0]), out);
   assert.equal(bo.plan.missions[0].pickups[0].completed, true);
   const kept = dropPart(bo.plan, haul.id, "q1", { keep: true });
@@ -1023,7 +1023,7 @@ test("somebody out of the crew keeps the mission with a note, and decides about 
   community.seats("b2", haul.id, "q1", { claim, seats: 1 });
   const answer = join(community, "c3", haul, "q1", "b2");
   cy.hear();
-  assert.equal(partNote(cy.plan.missions[0]), "You're in the crew of this part again. Nobody sees what you do here until you go on with it. You marked cargo of it as picked up.");
+  assert.equal(partNote(cy.plan.missions[0]), "You're in the crew of this part again. Nobody sees what you do here until you go on with it. Cargo of it is marked as picked up.");
   add(cy, answer);
   assert.deepEqual([cy.plan.missions.length, cy.plan.missions[0].haul.claim, partNote(cy.plan.missions[0])], [1, claim, ""]);
   assert.equal(ada.plan.missions.length, 1);
@@ -1137,5 +1137,11 @@ test("free parts near the route come in order, each with the reason", () => {
   assert.deepEqual(near({ stops: ["everus", "levski"], end: "home" }, [{ id: "m", title: "Mine (trip 1 of 2)", pickups: [stop("everus")], deliveries: [stop("levski")] }]),
     [["none", [], false], ["end", [], false], ["one", ["area18"], false]], "and not what the plan has already");
   assert.deepEqual(near({}), [["far", [], true]], "where the player is, only without a plan");
+  const ids = (...missions) => near({ stops: ["everus", "area18"] }, missions).map(([id]) => id);
+  const rest = ids().filter((id) => id !== "one");
+  assert.equal(rest.length, ids().length - 1);
+  for (const key of ["haul", "kept"]) {
+    assert.deepEqual(ids({ id: "m", title: "Else", [key]: { id: "h", part: "one" }, pickups: [stop("everus")], deliveries: [stop("area18")] }), rest, "it is in the plan, as " + key);
+  }
   assert.deepEqual(near({ stops: ["baijini"] }), []);
 });

@@ -2188,6 +2188,14 @@ mod tests {
             if let Some(hold) = hold {
                 hold.notified().await;
             }
+            if line == "POST /v1/live/here" {
+                let takes = self.script().live.here_time();
+                match takes {
+                    Some(Duration::ZERO) => {}
+                    Some(takes) => sleep(takes).await,
+                    None => std::future::pending().await,
+                }
+            }
             match fault {
                 None => {}
                 Some(Fault::Status(status, body)) => {

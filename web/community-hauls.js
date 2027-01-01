@@ -2,7 +2,7 @@
 import { cargoText, countParts, crewText, day, describeBoxes, hasCrew, isCrew, MAX_SEATS, openSeats, partProgress, partState, plural, ROLES, roleText, scuText, seatsText } from "./haul-text.js";
 import {
   dropPart, followMarks, followNews, hasCargoAboard, haulNews, haulRequest, haulsToClose, isAboard, isAsSent, isFlying, isTickDue, joinDraft, divideDraft, draftProblem, enterLoad,
-  aboardText, loadAmount, loseCrew, lostCrews, missingParts, missionsOfPart, nearParts, partFits, postKey, postReason, postTitle, putParts, restoreWhole, sameContractHauls, strayCargo,
+  aboardText, loadAmount, loseCrew, lostCrews, missingParts, missionsOfPart, nearParts, ownDoing, partFits, postKey, postReason, postTitle, putParts, restoreWhole, sameContractHauls, strayCargo,
   strayParts, suggestParts, takePart, wrongTotals,
 } from "./hauls.js";
 
@@ -100,10 +100,11 @@ export const offerText = ({ title, number, parts, crew }) => (crew ? "You're in 
 /** What giving a part back or freeing it means for its crew, if it has any. `whose` is "your" or "their". */
 export const crewWarning = (count, whose = "your") => !count ? "" : count === 1 ? " One person in " + whose + " crew loses their seat." : " " + count + " people in " + whose + " crew lose their seats.";
 
-/** Why a free part suits the player: what nearParts found, and whether it `goes` along with the rest, if that is known. */
-export function suitedText({ here, extra, fits, goes }, placeName) {
+/** Why a free part suits the player: what nearParts found, and whether it `goes` along with the rest, if that is known. `alone` is without a rest. */
+export function suitedText({ here, alone, extra, fits, goes }, placeName) {
+  const stop = extra.length ? "one extra stop: " + placeName(extra[0]) + "." : "";
   return [
-    here ? "Starts where you are." : extra.length ? "One extra stop: " + placeName(extra[0]) + "." : "All stops are on your route.",
+    here ? alone ? "Starts where you are." : "Starts where you are, " + (stop ? "with " + stop : "and the rest is on your route.") : stop ? capital(stop) : "All stops are on your route.",
     fits === null ? "Not all of its cargo is known, so check yourself whether it fits your ship." : goes === true ? "It goes along with what you have planned." : goes === "again" ? "It goes along, but you'd have to come back to a place." :
       goes === false ? "It needs another run." :
       goes === null ? "Not all cargo in your plan is known, so check yourself whether this fits beside it." : "",
@@ -267,10 +268,10 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
   let open = false; // The window, whichever section it shows.
   let shown = false;
   let chosen = null; // The haul that is looked at.
-  let asking = null; // The one question that is open: {key, text, answers}.
-  let working = false;
+  let asking = null; // The one question that is open: {key, text, words, answers}.
+  let working = null; // What is being done: {aside} if that began by itself, see act.
   let latest = 0; // Only the newest answer is shown, so a slow one can't undo an action.
-  let quiet = false; // The next news has the player's own doing in it.
+  const doing = new Map(); // What the player does themselves, see ownDoing, with whether that is {over}. It is no news.
   let unread = null; // {id, text} of a haul that couldn't be read, and what was said about it.
   let lost = null; // A haul that isn't in the community any more.
   const missed = waitingNews(); // What happened while the open window showed something else.
@@ -279,7 +280,7 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
   let hurry = false; // Something is to be looked at again soon.
   let answers = 0; // How many times the community has told its hauls.
   let last = { text: "", until: 0 }; // What was said last, and how long more is added to it.
-  let later = null; // What the player asked for outside the window while something else was being done.
+  let later = null; // What the player asked for while something else was being done, if that has to wait.
   let due = null; // {id, text} of the haul whose party is to be chosen or asked about, once the window shows it.
   let claimed = null; // {id, mark} of the haul that was claimed last, until there is newer news about parties. The mark is null at first.
   let stray = { server: null, parts: new Map() }; // Parts that aren't in the plan, by their claim, with {since, offered}.
@@ -289,8 +290,7 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
   const toldParties = kept(storage, PARTIES_KEY, {}); // {server, hauls} that are known to have a party.
   const telling = new Set(); // Hauls whose party is about to be told.
   let crewWanted = false; // Whether only hauls that look for crew are listed.
-  let seats = null; // {haul, part, claim, count, name} that the player has just chosen and that isn't sent yet.
-  let seatTimer;
+  const seats = new Map(); // By part ID: {haul, claim, count, name, timer} that was just chosen and isn't sent yet.
   let free = null; // {server, revisions, parts, until} as the community said last. It counts for these revisions of the hauls.
   let freeTimer;
   let askedFree = -Infinity;
@@ -316,6 +316,9 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
     if (!(known.get(haul.id)?.version > haul.version)) known.set(haul.id, haul);
     return haul;
   }
+
+  /** A part as it is by now. */
+  const partNow = (haul, { id }) => wholeHaul(haul.id)?.parts.find((part) => part.id === id);
 
   const summaryOf = (id) => [...news?.open ?? [], ...news?.closed ?? []].find((haul) => haul.id === id);
 
@@ -357,10 +360,15 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
     return box;
   }
 
-  /** An answer is [label, work], and the first one is the likely one. A third `chosen` is for a choice between equals. */
-  function ask(key, text, ...answers) {
+  /**
+   * An answer is [label, work], and the first one is the likely one. A third `chosen` is for a choice between equals.
+   * `words` is the text, or returns it as it is by now, and null once there is nothing to ask any more.
+   */
+  function ask(key, words, ...answers) {
+    const text = typeof words === "string" ? words : words();
+    if (!text) return draw();
     // "Cancel" beside "Cancel the haul" would be easy to mix up.
-    asking = { key, text, answers, no: key === "close" ? "Keep it open" : "Cancel" };
+    asking = { key, text, words, answers, no: key === "close" ? "Keep it open" : "Cancel" };
     due = null;
     tell("");
     draw();
@@ -469,7 +477,7 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
     let since = Date.now();
     for (const it of nearParts(parts, route, { me: news.me, missions: plan.read().missions, knows: plan.placeName })) {
       const fits = fitsShip(route.ship, it.part);
-      if (fits !== false && found.push({ ...it, fits }) >= MAX_SUITED) break;
+      if (fits !== false && found.push({ ...it, fits, alone: !route.stops.length }) >= MAX_SUITED) break;
       if (Date.now() - since < SLICE) continue;
       await new Promise((resolve) => setTimeout(resolve));
       if (isOver()) return;
@@ -480,10 +488,10 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
     const withAnswers = () => found.map((it) => ({ ...it, goes: said.get(it.haul + " " + it.part.id) }));
     suited = withAnswers();
     draw();
-    for (const { haul, part, here, fits } of found) {
+    for (const { haul, part, alone, fits } of found) {
       const key = haul + " " + part.id;
       // Beside an empty plan it is enough that it fits by itself.
-      if (here || !fits || said.has(key)) continue;
+      if (alone || !fits || said.has(key)) continue;
       try {
         const goes = await plan.goesAlong(part);
         if (isOver()) return;
@@ -590,11 +598,11 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
     const delivered = partProgress(part) === "delivered";
     const freeing = part.holder && !delivered && (news.manage || haul.poster?.id === news.me) &&
       ["Free it", "free:" + part.id, () => askFree(haul, part, name), "Free " + name + ", claimed by " + part.holder.name];
-    if (mine || isCrew(part, news.me) && !delivered) {
+    if (mine || isCrew(part, news.me)) {
       const flown = missionsOfPart(plan.read(), haul.id, part.id);
       const linked = flown.some((mission) => mission.haul?.claim === part.claim);
       return [
-        !linked && [flown.length ? "Go on with it" : "Add to plan", "add:" + part.id, () => addToPlan(haul.id, part.id), (flown.length ? "Go on with " : "Add to plan: ") + name],
+        !linked && (mine || !delivered) && [flown.length ? "Go on with it" : "Add to plan", "add:" + part.id, () => addToPlan(haul.id, part.id), (flown.length ? "Go on with " : "Add to plan: ") + name],
         ...mine ? [["Give back", "back:" + part.id, () => askBack(haul, part, name), "Give back " + name]] : [
           ["Change role", "role:" + part.id, () => askRole(haul, part, name), "Change your role in the crew of " + name],
           ["Leave the crew", "leave:" + part.id, () => askLeave(haul, part, name), "Leave the crew of " + name],
@@ -612,31 +620,11 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
     const open = haul.closed_at ? 0 : openSeats(part);
     const { crew } = part;
     const words = open && !crew.length ? "Crew wanted: " + seatsText(open) : [crew.length && "Crew: " + crewText(part, news.me), open && seatsText(open)].filter(Boolean).join(". ");
-    if (part.holder.id !== news.me || haul.closed_at || partProgress(part) === "delivered" || news.state !== "ready") return words ? [element("p", words, "community-haul-crew")] : [];
+    const maySeat = partProgress(part) !== "delivered"; // It has no use for more.
+    if (part.holder.id !== news.me || haul.closed_at || news.state !== "ready" || !maySeat && !crew.length) return words ? [element("p", words, "community-haul-crew")] : [];
     const name = haul.parts.length > 1 ? "part " + (index + 1) : "this haul";
     const box = element("div", undefined, "community-haul-crew");
-    const line = element("div", undefined, "community-crew-seats");
-    const label = element("label", "Seats for crew");
-    const select = element("select");
-    select.id = label.htmlFor = "crew-seats-" + index;
-    select.dataset.key = "seats:" + part.id;
-    select.setAttribute("aria-label", "Seats for crew on " + name);
-    for (let count = 0; count <= MAX_SEATS; count++) {
-      const option = element("option", String(count));
-      option.value = String(count);
-      // Somebody has to be removed first.
-      option.disabled = count < crew.length;
-      select.append(option);
-    }
-    select.value = String(seats?.haul === haul.id && seats.claim === part.claim ? seats.count : part.seats);
-    select.addEventListener("change", () => {
-      seats = { haul: haul.id, part: part.id, claim: part.claim, count: Number(select.value), name };
-      clearTimeout(seatTimer);
-      seatTimer = setTimeout(sendSeats, SEATS_AFTER);
-    });
-    line.append(label, select);
-    if (open) line.append(element("span", seatsText(open), "note"));
-    box.append(line);
+    if (maySeat) box.append(seatsLine(haul, part, index, name, open));
     if (crew.length) {
       const list = element("ul", undefined, "community-crew");
       list.setAttribute("aria-label", "Your crew on " + name);
@@ -651,6 +639,32 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
       box.append(list);
     }
     return [box];
+  }
+
+  /** Where the holder of a part says how many may fly along. */
+  function seatsLine(haul, part, index, name, open) {
+    const { crew } = part;
+    const line = element("div", undefined, "community-crew-seats");
+    const label = element("label", "Seats for crew");
+    const select = element("select");
+    select.id = label.htmlFor = "crew-seats-" + index;
+    select.dataset.key = "seats:" + part.id;
+    select.setAttribute("aria-label", "Seats for crew on " + name);
+    for (let count = 0; count <= MAX_SEATS; count++) {
+      const option = element("option", String(count));
+      option.value = String(count);
+      // Somebody has to be removed first.
+      option.disabled = count < crew.length;
+      select.append(option);
+    }
+    select.value = String(seats.get(part.id)?.count ?? part.seats);
+    select.addEventListener("change", () => {
+      dropSeats(part.id);
+      seats.set(part.id, { haul: haul.id, claim: part.claim, count: Number(select.value), name, timer: setTimeout(sendSeats, SEATS_AFTER, part.id) });
+    });
+    line.append(label, select);
+    if (open) line.append(element("span", seatsText(open), "note"));
+    return line;
   }
 
   function partRow(haul, part, index) {
@@ -861,10 +875,14 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
     ].filter(Boolean) : [waiting].filter(Boolean);
     put("community-haul-facts", [lines, haul?.note], () => [...lines.map((line) => element("p", line, "note")), ...haul?.note ? [element("blockquote", haul.note)] : []]);
     if (asking && !haul) asking = null;
+    if (typeof asking?.words === "function") {
+      const text = asking.words();
+      asking = text && { ...asking, text };
+    }
     drawParty(haul);
     const flown = haul && plan.read().missions.map(({ haul: of, kept }) => of ?? kept).filter((of) => of?.id === haul.id);
     const question_ = asking && [asking.key, asking.text];
-    put("community-haul-parts", [waiting, haul?.parts, haul?.closed_at, haul?.poster, news.state, news.manage, news.me, flown, question_, seats, haul?.parts.map(plan.misfit)], () =>
+    put("community-haul-parts", [waiting, haul?.parts, haul?.closed_at, haul?.poster, news.state, news.manage, news.me, flown, question_, haul?.parts.map(({ id }) => seats.get(id)?.count), haul?.parts.map(plan.misfit)], () =>
       haul ? haul.parts.map((part, index) => partRow(haul, part, index)) : waiting ? [element("li", waiting, "note")] : []);
     put("community-haul-actions", [haul && mayClose(haul), haul && canPutBack(haul), question_], () => {
       if (!haul) return [];
@@ -898,15 +916,24 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
 
   /* Actions */
 
-  /** One at a time. `work` returns what to say with `speak`, or what to do next. `focus` finds the keyboard's next place. */
-  async function act(work, focus = () => null, speak = tell) {
-    if (working) return;
-    working = quiet = true;
-    due = null;
+  /**
+   * One at a time. `work` returns what to say with `speak`, or what to do next. `focus` finds the keyboard's next place.
+   * `aside` is the haul of something that is sent a while after the player chose it: they may be busy with something else
+   * by then, so an open question and the keyboard stay where they are, and what they do meanwhile is done after it.
+   */
+  async function act(work, focus = () => null, speak = tell, aside = null) {
+    if (working) {
+      if (working.aside) later = () => act(work, focus, speak);
+      return;
+    }
+    working = { aside };
     latest += 1;
     clearTimeout(timer);
     root.setAttribute("aria-busy", "true");
-    tell("");
+    if (!aside) {
+      due = null;
+      tell("");
+    }
     const whose = who;
     let said;
     let failed = false;
@@ -916,15 +943,25 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
       said = error.message;
       failed = true;
     }
-    working = false;
+    working = null;
     root.removeAttribute("aria-busy");
-    if (whose === who) {
+    if (whose === who && aside) {
+      const open = asking;
+      draw();
+      // A question that this has taken away is what the player has to know of then. One that they have just answered isn't.
+      if ((shown || failed) && !later && !(open && !asking)) {
+        say({ text: chosen === aside ? said : (titleOf(aside) ?? "Haul") + ": " + said });
+      }
+      if (failed && chosen === aside) void read(chosen);
+    } else if (whose === who) {
       asking = null;
       draw();
       if (typeof said === "function") said();
       else {
-        speak(said);
-        last = { text: speak === tell ? said : "", until: Infinity };
+        // News may have come meanwhile.
+        const heard = speak === tell && $("community-hauls-status").textContent;
+        speak(heard ? said + " " + heard : said);
+        last = { text: speak === tell ? $("community-hauls-status").textContent : "", until: Infinity };
         if (shown) (failed ? heading() : focus() ?? heading()).focus();
         if (failed && chosen) void read(chosen);
       }
@@ -1099,13 +1136,29 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
    * is just as well. With `keep`, it stays in the plan until they decide about it.
    */
   async function release(id, part, claimed, { crew = false, keep = false } = {}) {
+    dropSeats(part); // They go with the part.
     try {
-      learn(await call(crew ? path(id, "parts", part, "crew", news.me) : path(id, "parts", part, "claim"), "DELETE", claimed ? { claim: claimed } : {}));
+      learn(await byMe(crew ? ownDoing.unseat(id, part, news.me) : ownDoing.free(id, part), () => call(crew ? path(id, "parts", part, "crew", news.me) : path(id, "parts", part, "claim"), "DELETE", claimed ? { claim: claimed } : {})));
     } catch (error) {
       if (!["part_taken", "haul_closed", "not_found"].includes(error.code)) throw error;
     }
     leave(claimed);
     plan.write((keep ? loseCrew : dropPart)(plan.read(), id, part));
+  }
+
+  /** Do what would be news if somebody else did it, until an answer that was asked for afterwards has told it. */
+  async function byMe(key, work) {
+    const own = { over: false };
+    doing.set(key, own);
+    try {
+      return await work();
+    } catch (error) {
+      // Somebody else may have been faster, which is news.
+      if (doing.get(key) === own) doing.delete(key);
+      throw error;
+    } finally {
+      own.over = true;
+    }
   }
 
   /* Crews */
@@ -1129,9 +1182,11 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
         part_taken: part.holder.name + " doesn't have this part any more. Look at it again first.",
         no_seat: "Somebody else has just taken the last seat.",
       });
+      // Cargo that they kept in the plan since is as the community says again.
+      if (!own && missionsOfPart(plan.read(), haul.id, part.id).some((mission) => mission.haul?.crew && mission.haul.claim === partNow(haul, part)?.claim)) newPlan(wholeHaul(haul.id), { parts: [part.id] });
       if (own) return "Your role in the crew is " + roleText(role).toLowerCase() + " now.";
       waitForParty(haul.id);
-      offerAgain([wholeHaul(haul.id)?.parts.find(({ id }) => id === part.id)?.claim]);
+      offerAgain([partNow(haul, part)?.claim]);
       return "You're in the crew of " + name + " now (" + roleText(role).toLowerCase() + "). Add it to your plan if you want its stops there.";
     }, () => keyed("part:" + part.id));
     ask((own ? "role:" : "join:") + part.id, own ? "What do you do in the crew of " + name + "?" : "Join the crew of " + name + "? Choose what you'll do.",
@@ -1139,31 +1194,40 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
   }
 
   function askLeave(haul, part, name) {
-    const flown = missionsOfPart(plan.read(), haul.id, part.id);
-    const keep = hasCargoAboard(flown);
+    const flown = () => missionsOfPart(plan.read(), haul.id, part.id);
     const go = () => act(async () => {
+      const keep = hasCargoAboard(flown());
       await release(haul.id, part.id, part.claim, { crew: true, keep });
       return "You left the crew of " + name + "." + (keep ? " It is still in your plan, where you can keep or remove it." : "");
     }, () => keyed("part:" + part.id));
-    if (!flown.length) void go();
-    else ask("leave:" + part.id, "Leave the crew of " + name + "? " + (keep ? aboardText(true) + ", so it stays in your plan until you keep or remove it there." : "It leaves your plan."), ["Leave the crew", go]);
+    if (!flown().length) void go();
+    else ask("leave:" + part.id, () => "Leave the crew of " + name + "? " + (hasCargoAboard(flown()) ? aboardText(true) + ", so it stays in your plan until you keep or remove it there." : "It leaves your plan."), ["Leave the crew", go]);
   }
 
   function askRemove(haul, part, { id, name: who }, name) {
     ask("remove:" + part.id + ":" + id, "Remove " + who + " from your crew? They can't come back to " + name + " while you have it.", ["Remove " + who, () => act(async () => {
-      await changeCrew(() => call(seatPath(haul.id, part.id, id), "DELETE", { claim: part.claim }), { part_taken: "You don't have this part any more." });
+      await changeCrew(() => byMe(ownDoing.unseat(haul.id, part.id, id), () => call(seatPath(haul.id, part.id, id), "DELETE", { claim: part.claim })), { part_taken: "You don't have this part any more." });
       return who + " isn't in your crew any more.";
     }, () => keyed("part:" + part.id))]);
   }
 
-  function sendSeats() {
-    clearTimeout(seatTimer);
-    if (!seats) return;
+  /** Forget a choice of seats that isn't sent yet, or all of them. */
+  function dropSeats(part) {
+    for (const id of part === undefined ? [...seats.keys()] : [part]) {
+      clearTimeout(seats.get(id)?.timer);
+      seats.delete(id);
+    }
+  }
+
+  /** Send the number of seats that was chosen last for a part, once nothing else is being done. */
+  function sendSeats(part) {
+    const choice = seats.get(part);
+    if (!choice) return;
     if (working) {
-      seatTimer = setTimeout(sendSeats, LOOK_AGAIN);
+      choice.timer = setTimeout(sendSeats, LOOK_AGAIN, part);
       return;
     }
-    const { haul, part, claim, count, name } = seats;
+    const { haul, claim, count, name } = choice;
     void act(async () => {
       try {
         await changeCrew(() => call(path(haul, "parts", part, "seats"), "PUT", { claim, seats: count }), {
@@ -1171,26 +1235,32 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
         });
       } finally {
         // Another number may have been chosen meanwhile.
-        if (seats?.claim === claim && seats.count === count) seats = null;
+        if (seats.get(part) === choice) seats.delete(part);
       }
       return capital(name) + " has " + (count ? plural(count, "seat") : "no seats") + " for crew now.";
-      // The player may be somewhere else by now.
-    }, () => root.contains(document.activeElement) ? document.activeElement : keyed("seats:" + part));
+    }, undefined, tell, haul);
   }
 
   const backWarning = (missions, crewed) => hasCargoAboard(missions) ? " " + aboardText(crewed) + ". Whoever claims it next starts from the beginning." : "";
 
   function askBack(haul, part, name) {
-    ask("back:" + part.id, "Give back " + name + "? Others can claim it then, and it leaves your plan." + crewWarning(part.crew?.length) + backWarning(missionsOfPart(plan.read(), haul.id, part.id), part.crew?.length > 0), ["Give it back", () => act(async () => {
+    ask("back:" + part.id, () => {
+      const count = partNow(haul, part)?.crew?.length;
+      return "Give back " + name + "? Others can claim it then, and it leaves your plan." + crewWarning(count) + backWarning(missionsOfPart(plan.read(), haul.id, part.id), count > 0);
+    }, ["Give it back", () => act(async () => {
       await release(haul.id, part.id, part.claim);
       return "You gave back " + name + ".";
     }, () => keyed("part:" + part.id))]);
   }
 
   function askFree(haul, part, name) {
-    const loaded = part.pickups.some(({ done }) => done);
-    ask("free:" + part.id, "Free " + name + "? " + part.holder.name + " loses it, and others can claim it." + crewWarning(part.crew?.length, "their") + (loaded ? " They have cargo of it aboard." : ""), ["Free it", () => act(async () => {
-      learn(await call(path(haul.id, "parts", part.id, "claim"), "DELETE", {}));
+    ask("free:" + part.id, () => {
+      const { holder, crew, pickups } = partNow(haul, part) ?? {};
+      // It isn't about somebody else who has it by now.
+      if (holder?.id !== part.holder.id) return null;
+      return "Free " + name + "? " + holder.name + " loses it, and others can claim it." + crewWarning(crew?.length, "their") + (pickups.some(({ done }) => done) ? " They have cargo of it aboard." : "");
+    }, ["Free it", () => act(async () => {
+      learn(await byMe(ownDoing.free(haul.id, part.id), () => call(path(haul.id, "parts", part.id, "claim"), "DELETE", {})));
       return capital(name) + " is free again.";
     }, () => keyed("part:" + part.id))]);
   }
@@ -1198,7 +1268,7 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
   function askClose(haul) {
     const flying = haul.parts.filter((part) => part.holder && part.holder.id !== news.me && partProgress(part) !== "delivered").length;
     const close = (outcome, said) => () => act(async () => {
-      learn(await call(path(haul.id, "close"), "PUT", { outcome }));
+      learn(await byMe(ownDoing.close(haul.id), () => call(path(haul.id, "close"), "PUT", { outcome })));
       return said + (outcome === "cancelled" && plan.read().hauls[haul.id]?.original ? " You can put the mission back in your plan." : "");
     });
     ask("close", "Close this haul? Nobody can claim or change it afterwards." + (flying ? " Others still fly " + plural(flying, "part") + "." : ""),
@@ -1216,7 +1286,6 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
 
   /** Undo a posting, which only works while nobody else has a part of it. */
   async function undoPost(id) {
-    quiet = true;
     try {
       const now = learn(await call(path(id)));
       const others = now.parts.filter(({ holder }) => holder && holder.id !== news?.me).map(({ holder }) => holder.name);
@@ -1224,7 +1293,7 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
         plan.announce(list([...new Set(others)]) + " already claimed a part, so the haul stays. You can close it in the Community window.");
         return;
       }
-      const closed = now.closed_at ? now : learn(await call(path(id, "close"), "PUT", { outcome: "cancelled" }));
+      const closed = now.closed_at ? now : learn(await byMe(ownDoing.close(id), () => call(path(id, "close"), "PUT", { outcome: "cancelled" })));
       const { plan: next, reason } = restoreWhole(plan.read(), id, closed, plan.newId);
       if (!reason) plan.write(next);
       plan.announce(reason ?? "The haul is cancelled and the mission is back.");
@@ -1236,8 +1305,8 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
 
   /* News */
 
-  /** `asked` is what plan.saved() was when this was asked for. */
-  function take(next, asked) {
+  /** `asked` is what plan.saved() was when this was asked for, and `done` what the player had done themselves by then. */
+  function take(next, asked, done) {
     const could = canPost();
     const had = hasHauls(news);
     const previous = news;
@@ -1257,8 +1326,8 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
       });
       // The app may have to see what the game's log says once more, and soon.
       hurry ||= marks.length > 0 || !fits && next.elsewhere?.length > 0 || isTickDue(plan.read(), next.server);
-      void tellNews(marksText(marks, plan.placeName), ...quiet || working ? [next, next] : [before, next]);
-      quiet = working;
+      void tellNews(marksText(marks, plan.placeName), before, next, new Set(doing.keys()));
+      for (const [key, own] of done) if (doing.get(key) === own) doing.delete(key);
       before = next;
       void closeEnded();
       seekParts();
@@ -1279,11 +1348,11 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
   }
 
   /** Say what has happened between two answers, after the `marks`. */
-  async function tellNews(marks, was, now) {
-    const unclear = lostCrews(was, now);
+  async function tellNews(marks, was, now, own) {
+    const unclear = lostCrews(was, now, own);
     // Without an answer, it is told without the reason.
     if (unclear.length) await Promise.allSettled(unclear.map(async (id) => learn(await call(path(id)))));
-    const told = [...marks, ...now.server === news?.server ? haulNews(was, now, wholeHaul) : []];
+    const told = [...marks, ...now.server === news?.server ? haulNews(was, now, wholeHaul, own) : []];
     if (told.length) say({ text: told.slice(0, NEWS_AT_ONCE).join(" ") + (told.length > NEWS_AT_ONCE ? " And " + plural(told.length - NEWS_AT_ONCE, "more change") + "." : "") });
   }
 
@@ -1303,12 +1372,13 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
     if (document.hidden) return;
     const request = ++latest;
     const asked = plan.saved();
+    const done = [...doing].filter(([, { over }]) => over);
     let next = null;
     try {
       next = await call("/hauls");
     } catch { /* An older app has no hauls, and without the app the rest of the page says so. */ }
     if (request !== latest) return;
-    take(next, asked);
+    take(next, asked, done);
     schedule();
   }
 
@@ -1325,7 +1395,9 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
       // A haul can be opened from the missions before the window knows who is signed in.
       if (who !== null) chosen = null;
       who = next.identity;
-      asking = claimed = seats = free = null;
+      asking = claimed = free = null;
+      dropSeats();
+      doing.clear();
       suited = [];
       known.clear();
       drawn.clear();
@@ -1365,7 +1437,6 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
     dialog, plan, call,
     known: () => news,
     posted(haul, { original, again }) {
-      quiet = true;
       newPlan(haul, { original, log: original.log?.id });
       const own = missionsOwn(haul);
       plan.announce((again ? "This mission was already posted. It stays as it was then." : "Posted to the community.") +
@@ -1427,12 +1498,10 @@ export function createCommunityHauls({ root, dialog, offers, call, changed, sett
     },
     /** Or leave its crew. */
     async giveBack({ id, part, claim: claimed, crew }) {
-      quiet = true;
       await release(id, part, claimed, { crew });
       void poll();
     },
     async goOn({ id, part }) {
-      quiet = true;
       const haul = learn(await call(path(id)));
       if (!missingParts({ missions: [] }, haul, news.me).some((it) => it.id === part)) throw new Error("This part isn't yours any more.");
       newPlan(haul, { parts: [part] });

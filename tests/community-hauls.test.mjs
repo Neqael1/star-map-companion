@@ -1453,6 +1453,199 @@ screen("whoever has a part sets the seats and removes somebody, who is asked abo
   assert.match(app.root.textContent, /One person in your crew loses their seat\./);
 });
 
+/** Chooses a number of seats as with the keyboard. */
+const chooseSeats = (app, part, value) => {
+  const select = app.key("seats:" + part);
+  select.focus();
+  select.value = value;
+  select.dispatchEvent(new Event("change"));
+};
+/** A haul of Ada's who flies both of its parts, and looks at it. */
+async function holding(options) {
+  const server = haulServer();
+  const { id } = post(server, "a1", mission(), [0, 1]);
+  const app = await looking(member(server, "a1", [], options));
+  await app.press("haul:" + id);
+  return { server, app, id, parts: () => server.get("a1", id).parts };
+}
+
+screen("seats chosen for two parts soon after each other both count", async () => {
+  const { app, parts } = await holding();
+  chooseSeats(app, "q1", "2");
+  await app.wait(300);
+  chooseSeats(app, "q2", "3");
+  for (let again = 0; again < 4; again++) await app.wait(600);
+  assert.deepEqual(parts().map(({ seats }) => seats), [2, 3]);
+  assert.deepEqual(["q1", "q2"].map((part) => app.key("seats:" + part).value), ["2", "3"]);
+  assert.match(app.status(), /Part 1 has 2 seats.*Part 2 has 3 seats/, "both are said");
+});
+
+screen("seats that are sent leave an open question and the keyboard alone, and an answer meanwhile isn't lost", async () => {
+  const { app, parts } = await holding();
+  chooseSeats(app, "q1", "2");
+  await app.press("back:q2");
+  await app.wait(700);
+  assert.equal(parts()[0].seats, 2);
+  assert.match(app.root.textContent, /Give back part 2\?/);
+  assert.equal(document.activeElement, app.key("no:back:q2"));
+  // The connection is slow, and they answer before the seats are there.
+  let arrive;
+  app.slow = new Promise((resolve) => { arrive = resolve; });
+  chooseSeats(app, "q1", "4");
+  await app.wait(700);
+  await app.press("yes0:back:q2");
+  assert.ok(parts()[1].holder);
+  app.slow = null;
+  arrive();
+  for (let again = 0; again < 3; again++) await settled();
+  assert.deepEqual([parts()[0].seats, parts()[1].holder], [4, null]);
+  assert.equal(app.status(), "You gave back part 2.");
+  assert.equal(document.activeElement, app.key("part:q2"));
+});
+
+screen("seats that don't come about are told although the window is closed, and go with the part", async () => {
+  const { app, server, id, parts } = await holding();
+  chooseSeats(app, "q1", "2");
+  await app.press("back:q1");
+  await app.press("yes0:back:q1");
+  await app.wait(2000);
+  assert.deepEqual(sentTo(app, "/seats"), []);
+  chooseSeats(app, "q2", "1");
+  app.hauls.show({ identity: "one", open: false, shown: false });
+  server.free("a1", id, "q2");
+  await app.wait(600);
+  assert.equal(parts()[1].seats, 0);
+  assert.ok(app.said.includes("Junior | Small Haul: You don't have this part any more."), String(app.said));
+});
+
+screen("who joins while the holder does something is told, and the holder's own doing isn't", async () => {
+  const { app, server, id, parts } = await holding();
+  server.seats("a1", id, "q1", { claim: parts()[0].claim, seats: 3 });
+  await app.wait(2000);
+  server.join("b2", id, "q1", { role: "loading", holder: "a1" });
+  await app.press("back:q2");
+  await app.press("yes0:back:q2");
+  await settled();
+  assert.equal(app.status(), "You gave back part 2. Bo joined your crew for part 1 of Junior | Small Haul (loading).");
+  server.join("c3", id, "q1", { role: "escort", holder: "a1" });
+  await app.press("remove:q1:b2");
+  await app.press("yes0:remove:q1:b2");
+  await settled();
+  assert.equal(app.status(), "Bo isn't in your crew any more. Cy joined your crew for part 1 of Junior | Small Haul (escort).");
+  // Once that is told, the same by somebody else is news.
+  server.seats("a1", id, "q1", { claim: parts()[0].claim, seats: 3 });
+  server.unseat("c3", id, "q1", "c3");
+  await app.wait(2000);
+  assert.match(app.status(), /Cy isn't in your crew for part 1/);
+});
+
+screen("who left a crew by themselves and came back is told when the holder removes them", async () => {
+  const { app, server, id } = await crewed();
+  for (const key of ["join:q1", "yes0:join:q1", "leave:q1", "join:q1", "yes0:join:q1"]) await app.press(key);
+  await app.wait(2000);
+  server.unseat("b2", id, "q1", "a1");
+  await app.wait(2000);
+  assert.match(app.status(), /You aren't in the crew of part 1/);
+});
+
+screen("news that comes while something is being done stays to be read", async () => {
+  const { app, server, id, parts } = await holding();
+  server.seats("a1", id, "q1", { claim: parts()[0].claim, seats: 3 });
+  await app.wait(2000);
+  await app.press("back:q2");
+  let arrive;
+  app.slow = new Promise((resolve) => { arrive = resolve; });
+  await app.press("yes0:back:q2");
+  server.join("b2", id, "q1", { role: "loading", holder: "a1" });
+  await app.hauls.look();
+  app.slow = null;
+  arrive();
+  for (let again = 0; again < 3; again++) await settled();
+  assert.equal(app.status(), "You gave back part 2. Bo joined your crew for part 1 of Junior | Small Haul (loading).");
+});
+
+screen("leaving a crew or giving back from the missions isn't told as news, however long that takes", async () => {
+  for (const crew of [true, false]) {
+    const { app, server, id, claim } = await crewed({ me: crew ? "a1" : "b2" });
+    if (crew) {
+      await app.press("join:q1");
+      await app.press("yes0:join:q1");
+    }
+    app.hauls.show({ identity: "one", open: false, shown: false });
+    await app.wait();
+    let arrive;
+    app.slow = new Promise((resolve) => { arrive = resolve; });
+    const leaving = app.hauls.giveBack({ id, part: "q1", claim, crew });
+    // The community has it before its answer is here, and is asked for news meanwhile.
+    const { unseat, free } = server;
+    await app.wait();
+    if (crew) unseat("a1", id, "q1", "a1", claim);
+    else free("b2", id, "q1", claim);
+    for (let again = 0; again < 3; again++) await app.wait();
+    server.free = () => { throw Object.assign(new Error("Taken."), { code: "part_taken" }); };
+    app.slow = null;
+    arrive();
+    await leaving;
+    for (let again = 0; again < 3; again++) await app.wait();
+    assert.deepEqual(app.said, [], crew ? "left" : "given back");
+  }
+});
+
+screen("the question about giving a part back follows its crew", async () => {
+  const { app, server, id, claim } = await crewed({ me: "b2" });
+  await app.press("back:q1");
+  assert.doesNotMatch(app.root.textContent, /seat\./);
+  server.join("a1", id, "q1", { role: "escort", holder: "b2" });
+  await app.wait(2000);
+  assert.match(app.root.textContent, /Give back part 1\?.* One person in your crew loses their seat\./);
+  assert.equal(document.activeElement, app.key("no:back:q1"));
+  server.unseat("a1", id, "q1", "a1", claim);
+  await app.wait(2000);
+  assert.doesNotMatch(app.root.textContent, /loses their seat/);
+});
+
+screen("the crew of a delivered part can still be changed while the haul is open", async () => {
+  const deliver = async ({ app, server, id, claim }) => {
+    server.join("c3", id, "q1", { role: "escort", holder: "b2" });
+    const { pickups, deliveries } = server.get("b2", id).parts[0];
+    server.progress("b2", id, "q1", { claim, pickups: pickups.map(() => true), deliveries: deliveries.map(() => true) });
+    await app.wait(2000);
+  };
+  const his = await crewed({ me: "b2" });
+  await deliver(his);
+  assert.equal(his.app.key("seats:q1"), null, "nobody else can come along");
+  await his.app.press("remove:q1:c3");
+  await his.app.press("yes0:remove:q1:c3");
+  assert.deepEqual(his.part().crew, []);
+
+  const hers = await crewed({ me: "c3" });
+  await deliver(hers);
+  const keys = () => ["add:q1", "join:q1", "role:q1", "leave:q1"].map((key) => Boolean(hers.app.key(key)));
+  assert.deepEqual(keys(), [false, false, true, true]);
+  await hers.app.press("role:q1");
+  await hers.app.press("yes1:role:q1");
+  assert.equal(hers.part().crew[0].role, "loading");
+  await hers.app.press("leave:q1");
+  assert.deepEqual(hers.part().crew, []);
+});
+
+screen("who goes on in the crew of another holder doesn't tell them what was done before", async () => {
+  const { app, server, id } = await crewed();
+  await app.press("join:q1");
+  await app.press("yes0:join:q1");
+  await app.press("add:q1");
+  app.plan = structuredClone(app.plan);
+  app.plan.missions[0].pickups[0].completed = true;
+  server.free("b2", id, "q1");
+  const { claim } = server.claim("c3", id, "q1").parts[0];
+  server.seats("c3", id, "q1", { claim, seats: 1 });
+  await app.wait(2000);
+  await app.press("join:q1");
+  await app.press("yes0:join:q1");
+  await app.press("add:q1");
+  assert.deepEqual(app.plan.missions.map(({ haul, pickups }) => [haul.claim, pickups[0].completed]), [[claim, false]]);
+});
+
 screen("a part has one action that stands out, whoever looks", async () => {
   const { app, server, id } = await crewed();
   app.extra = { manage: true };
@@ -1559,6 +1752,8 @@ screen("free parts on the way are suggested with the reason, and nothing is clai
   for (const [who, whole] of [["b2", mission({ title: "Theirs" })], ["b2", big], ["a1", mission({ title: "Own" })]]) post(server, who, whole);
   const app = member(server, "a1", [going("north", "depot")], { ship: HULL });
   app.goes = (part) => part.id === "q1";
+  assert.equal(suitedText({ here: true, extra: [], fits: true }, String), "Starts where you are, and the rest is on your route.");
+  assert.equal(suitedText({ here: true, extra: ["Levski"], fits: true, goes: true }, String), "Starts where you are, with one extra stop: Levski. It goes along with what you have planned.");
   assert.match(suitedText({ here: false, extra: [], fits: true, goes: "again" }, String), /^All stops are on your route\. It goes along, but you'd have to come back to a place\.$/);
   await looking(app);
   const north = "All stops are on your route. It goes along with what you have planned.";

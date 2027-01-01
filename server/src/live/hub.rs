@@ -30,6 +30,7 @@ use self::{
     cards::ShownCard,
     hauls::{ForHaul, HaulParty},
     squads::Squad,
+    vitals::Latest,
 };
 use crate::{
     live::SHARED_TELEMETRY,
@@ -113,7 +114,8 @@ struct Device {
     online_until: Option<Instant>,
     /// What it shares with the party.
     status: Option<Arc<Status>>,
-    vitals: Option<Arc<Vitals>>,
+    /// How its player is doing, for the party too.
+    vitals: Option<Latest>,
 }
 
 impl Device {
@@ -360,6 +362,12 @@ impl Hub {
                 // Another device may keep the member online, but not this.
                 if device.gone_at().is_some_and(|at| at <= now) {
                     device.status = None;
+                }
+                if device
+                    .vitals
+                    .as_ref()
+                    .is_some_and(|it| it.stale_at() <= now)
+                {
                     device.vitals = None;
                 }
             }
@@ -398,10 +406,12 @@ impl Hub {
         let devices = || self.members.values().flat_map(|member| &member.devices);
         let heard = devices().flat_map(|device| device.streams.iter().filter_map(|it| it.heard));
         let silent = heard.map(|at| at + SILENCE);
-        let shares = |device: &Device| device.status.is_some() || device.vitals.is_some();
-        let sharing = devices().filter(|device| shares(device));
+        let sharing = devices().filter(|device| device.status.is_some());
         let gone = sharing.filter_map(Device::gone_at);
-        silent.chain(gone).chain(self.next_to_leave()).min()
+        let vitals = devices().filter_map(|device| device.vitals.as_ref());
+        let stale = vitals.map(Latest::stale_at);
+        let soonest = silent.chain(gone).chain(stale).min();
+        soonest.into_iter().chain(self.next_to_leave()).min()
     }
 
     /// When the next one goes offline or leaves their party without a stream.

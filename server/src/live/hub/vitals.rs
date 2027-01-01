@@ -1,10 +1,12 @@
 //! What the game says about a member and what they fly, for their party. Like a
 //! status it belongs to the device that sent it, and goes with it. It changes so
-//! often that it is told apart from everything else.
+//! often that it is told apart from everything else, and is only shown for as long
+//! as word of it keeps coming.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,11 @@ use super::{Hub, Id, Member, State};
 use crate::{problem::Problem, secrets::Hash, text::clean};
 
 const TEXT_LIMIT: usize = 80;
+/// Without a word for this long it isn't known any more how somebody is doing.
+/// An app says so every five seconds even if nothing has changed. If one of its
+/// requests is lost, it can take 13 seconds until the next. Shorter than `GRACE`,
+/// so nothing is left when a device is gone.
+pub const STALE: Duration = Duration::from_secs(20);
 
 /// A whole number up to `MOST`.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -196,6 +203,20 @@ pub struct Vitals {
     player: Option<Player>,
 }
 
+/// What a device sent last.
+pub(super) struct Latest {
+    vitals: Arc<Vitals>,
+    /// When it last said so, also if that was nothing new.
+    heard: Instant,
+}
+
+impl Latest {
+    /// When it is too old to go on looking live.
+    pub(super) fn stale_at(&self) -> Instant {
+        self.heard + STALE
+    }
+}
+
 /// A line of a stream that tells only this.
 #[derive(Serialize)]
 pub struct News {
@@ -250,9 +271,8 @@ impl ToldVitals {
 
 impl Member {
     fn vitals(&self) -> Option<&Arc<Vitals>> {
-        self.devices
-            .iter()
-            .find_map(|device| device.vitals.as_ref())
+        let mut latest = self.devices.iter().filter_map(|it| it.vitals.as_ref());
+        latest.next().map(|latest| &latest.vitals)
     }
 
     pub(super) fn forget_vitals(&mut self) {
@@ -281,13 +301,16 @@ impl Hub {
     }
 
     /// Show the party what the app with this session sent, or nothing from it
-    /// any more, which is never refused. Otherwise the same as with a status.
+    /// any more, which is never refused. Nor is the same as before, which only
+    /// says that it is still so. Otherwise the same as with a status.
+    ///
+    /// Returns whether `next` may be sooner now.
     pub fn share_vitals(
         &mut self,
         session: &Hash,
         vitals: Option<Vitals>,
         now: Instant,
-    ) -> Result<(), Problem> {
+    ) -> Result<bool, Problem> {
         let Some(vitals) = vitals else {
             for member in self.members.values_mut() {
                 let mut devices = member.devices.iter_mut();
@@ -299,12 +322,20 @@ impl Hub {
                 }
                 break;
             }
-            return Ok(());
+            return Ok(false);
         };
         let account = self.connected(session).ok_or(Problem::BadRequest(
             "Your app has no live connection, so it can't share anything with your party.",
         ))?;
         let number = self.own(&account).map_err(|_| Problem::NoParty)?;
+        let member = self.members.get_mut(&account).ok_or(Problem::NotFound)?;
+        let mut latest = member.devices.iter_mut();
+        let latest = latest.find(|device| device.session == Some(*session));
+        let latest = latest.and_then(|device| device.vitals.as_mut());
+        if let Some(latest) = latest.filter(|latest| *latest.vitals == vitals) {
+            latest.heard = now;
+            return Ok(false);
+        }
         if let Some(wait) = self.vitals.wait(&account, now) {
             return Err(Problem::RateLimited(wait));
         }
@@ -313,11 +344,14 @@ impl Hub {
         member.forget_vitals();
         let mut devices = member.devices.iter_mut();
         if let Some(sender) = devices.find(|device| device.session == Some(*session)) {
-            sender.vitals = Some(Arc::new(vitals));
+            sender.vitals = Some(Latest {
+                vitals: Arc::new(vitals),
+                heard: now,
+            });
         }
         // The streams see for themselves whether it is anything new.
         self.tell_vitals(number);
-        Ok(())
+        Ok(true)
     }
 
     /// Wake what tells the members of this party of it, and nothing else.

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { answerWhole, coveredContracts, dropPart, followLog, followNews, haulRequest, partOf, postKey, postReason, putParts, restoreWhole, suggestParts, takePart, wholeQuestion } from "../web/hauls.js";
+import { answerWhole, coveredContracts, dropPart, followLog, followNews, hasCargoAboard, haulRequest, loseCrew, partOf, postKey, postReason, putParts, restoreWhole, suggestParts, takePart, wholeQuestion } from "../web/hauls.js";
 import { createMissionSync } from "../web/mission-sync.js";
 import { mergePlans } from "../web/plan-sync.js";
 import { followContract } from "../web/runs.js";
@@ -239,7 +239,25 @@ function simulate(seed) {
       const haul = random.pick(open());
       const part = haul && random.pick(haul.parts);
       if (!part) return;
-      attempt(() => part.holder?.id === "a1" ? club.free("b2", haul.id, part.id) : club.claim("b2", haul.id, part.id));
+      attempt(() => {
+        if (part.holder?.id === "a1") return club.free("b2", haul.id, part.id);
+        // Their parts have room for a crew, and now and then somebody is removed from one.
+        const { claim } = club.claim("b2", haul.id, part.id).parts.find(({ id }) => id === part.id);
+        return random.chance(0.2) ? club.unseat("b2", haul.id, part.id, me, claim) : club.seats("b2", haul.id, part.id, { claim, seats: 2 });
+      });
+    },
+    crew(device) {
+      const [haul, part] = random.pick(open().flatMap((haul) => haul.parts.filter(({ seats }) => seats).map((part) => [haul, part]))) ?? [];
+      if (!part || !isComputer(device)) return;
+      const answer = attempt(() => club.join(me, haul.id, part.id, { role: "loading", holder: part.holder.id }));
+      if (answer && random.chance(0.7)) change(device, putParts(read(device.plan), answer, { me, server: club.server, newId, parts: [part.id] }).plan);
+    },
+    leave(device) {
+      const mission = random.pick(device.plan.missions.filter(({ haul }) => haul?.crew));
+      if (!mission || !isComputer(device)) return;
+      const { id, part } = mission.haul;
+      attempt(() => club.unseat(me, id, part, me));
+      change(device, hasCargoAboard([mission]) ? loseCrew(read(device.plan), id, part) : dropPart(read(device.plan), id, part));
     },
     close() {
       const haul = random.pick(open());
@@ -295,19 +313,24 @@ function simulate(seed) {
     const used = missions.some((mission) => partOf(mission)?.id === id);
     assert.ok(used || hauls[id].posted, "a record without use");
   }
-  return seen.length;
+  const along = missions.filter((mission) => partOf(mission)?.crew);
+  assert.ok(along.every(({ reward }) => reward == null));
+  return [seen.length, along.length];
 }
 
 test("devices agree on hauls and never have cargo twice, whatever happens and in whatever order", () => {
   const first = Number(process.env.HAUL_SEED ?? 1);
   const count = Number(process.env.HAUL_RUNS ?? 300);
-  let flown = 0;
+  let [flown, crewed] = [0, 0];
   for (let seed = first; seed < first + count; seed++) {
     try {
-      flown += simulate(seed);
+      const [parts, along] = simulate(seed);
+      flown += parts;
+      crewed += along;
     } catch (error) {
       throw new Error("HAUL_SEED=" + seed + " fails: " + error.message, { cause: error });
     }
   }
   assert.ok(flown > count / 4, "only " + flown + " parts were flown");
+  assert.ok(crewed > count / 10, "only " + crewed + " of them in a crew");
 });

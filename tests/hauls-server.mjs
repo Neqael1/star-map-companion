@@ -1,5 +1,8 @@
-/** A community server's hauls in memory, as far as the page needs them: who holds what, claims, progress and versions. */
-export function haulServer({ server = "club/a" } = {}) {
+/**
+ * A community server's hauls in memory, as far as the page needs them: who holds what, claims, crews, progress and
+ * versions. One without `crews` is from before 0.11.0.
+ */
+export function haulServer({ server = "club/a", crews = true } = {}) {
   let number = 0;
   let revision = 0;
   const hauls = new Map();
@@ -10,16 +13,22 @@ export function haulServer({ server = "club/a" } = {}) {
   const find = (id) => hauls.get(id) ?? refuse("not_found");
   const partOf = (haul, id) => haul.parts.find((part) => part.id === id) ?? refuse("not_found");
   const change = (haul) => { haul.version++; revision++; };
+  const isCrew = (part, me) => part.crew.some(({ id }) => id === me);
   const view = (haul, me) => {
     const copy = structuredClone(haul);
     for (const part of copy.parts) {
-      if (part.holder?.id !== me) part.claim = null;
+      if (part.holder?.id !== me && !isCrew(part, me)) part.claim = null;
+      delete part.removed;
+      if (!crews) {
+        delete part.seats;
+        delete part.crew;
+      }
     }
     return copy;
   };
   const stops = (part) => [...part.pickups, ...part.deliveries];
   const undo = (part) => {
-    part.holder = part.claim = null;
+    Object.assign(part, { holder: null, claim: null, seats: 0, crew: [], removed: [] });
     for (const stop of stops(part)) stop.done = false;
   };
   const settle = (haul) => {
@@ -29,6 +38,8 @@ export function haulServer({ server = "club/a" } = {}) {
     const haul = find(id);
     return haul.closed_at ? refuse("haul_closed") : haul;
   };
+  const isDelivered = (part) => stops(part).every(({ done }) => done);
+  const openSeats = (part) => part.holder && !isDelivered(part) ? part.seats - part.crew.length : 0;
   const summary = (haul, me) => {
     const done = (list) => list.every((stop) => stop.done);
     const delivered = haul.parts.filter((part) => done(stops(part))).length;
@@ -41,6 +52,10 @@ export function haulServer({ server = "club/a" } = {}) {
       free: haul.parts.filter((part) => !part.holder && !done(stops(part))).length, delivered,
       picked_up: haul.parts.filter((part) => part.pickups.length && done(part.pickups) && !done(part.deliveries)).length,
       mine: haul.parts.filter((part) => part.holder?.id === me).length,
+      ...crews && {
+        seats: haul.closed_at ? 0 : haul.parts.reduce((total, part) => total + openSeats(part), 0),
+        crewed: haul.parts.filter((part) => isCrew(part, me)).length,
+      },
     };
   };
   return {
@@ -54,7 +69,7 @@ export function haulServer({ server = "club/a" } = {}) {
       const haul = {
         id, version: 0, title, note, contract, poster: person(me), posted_at: number, closed_at: null, outcome: null,
         parts: parts.map(({ pickups, deliveries, mine }, index) => {
-          const part = structuredClone({ id: "q" + (index + 1), holder: mine ? person(me) : null, claim: mine ? "claim" + ++number : null, pickups, deliveries });
+          const part = structuredClone({ id: "q" + (index + 1), holder: mine ? person(me) : null, claim: mine ? "claim" + ++number : null, pickups, deliveries, seats: 0, crew: [], removed: [] });
           if (!mine) for (const stop of stops(part)) stop.done = false;
           return part;
         }),
@@ -85,6 +100,49 @@ export function haulServer({ server = "club/a" } = {}) {
       change(haul);
       return view(haul, me);
     },
+    seats(me, id, partId, { claim, seats }) {
+      const haul = open(id);
+      const part = partOf(haul, partId);
+      if (part.holder?.id !== me || claim !== part.claim) refuse("part_taken");
+      if (seats < part.crew.length) refuse("seats_taken");
+      if (seats !== part.seats) {
+        part.seats = seats;
+        change(haul);
+      }
+      return view(haul, me);
+    },
+    join(me, id, partId, { role, holder }) {
+      const haul = open(id);
+      const part = partOf(haul, partId);
+      if (!part.holder || part.holder.id !== holder) refuse("part_taken");
+      if (holder === me) refuse("own_part");
+      if (part.removed.includes(me)) refuse("not_allowed");
+      const own = part.crew.find((member) => member.id === me);
+      if (!own && openSeats(part) < 1) refuse("no_seat");
+      if (own?.role === role) return view(haul, me);
+      if (own) own.role = role;
+      else part.crew.push({ ...person(me), role });
+      change(haul);
+      return view(haul, me);
+    },
+    /** By `me`, who leaves or has the part. */
+    unseat(me, id, partId, account, claim) {
+      const haul = open(id);
+      const part = partOf(haul, partId);
+      if (claim && claim !== part.claim) refuse("part_taken");
+      if (account !== me && part.holder?.id !== me) refuse("not_allowed");
+      if (!isCrew(part, account)) return view(haul, me);
+      part.crew = part.crew.filter((member) => member.id !== account);
+      if (account !== me) part.removed.push(account);
+      change(haul);
+      return view(haul, me);
+    },
+    freeParts() {
+      if (!crews) return { state: "unsupported" };
+      const parts = [...hauls.values()].reverse().filter((haul) => !haul.closed_at).flatMap((haul) => view(haul, null).parts.flatMap((part, index) =>
+        part.holder || isDelivered(part) ? [] : [{ haul: haul.id, title: haul.title, poster: haul.poster, number: index + 1, of: haul.parts.length, part }]));
+      return structuredClone({ state: "ready", epoch: "e", revision, parts });
+    },
     progress(me, id, partId, { claim, pickups, deliveries, version }) {
       const isSame = (part) => part.claim === claim && JSON.stringify(stops(part).map(({ done }) => done)) === JSON.stringify([...pickups, ...deliveries]);
       if (isSame(partOf(find(id), partId))) return view(find(id), me);
@@ -111,9 +169,9 @@ export function haulServer({ server = "club/a" } = {}) {
     news(me, planned = []) {
       const all = [...hauls.values()].reverse();
       const mine = all.filter((haul) => haul.closed_at ? planned.includes(haul.id) :
-        haul.poster?.id === me || haul.parts.some((part) => part.holder?.id === me));
+        haul.poster?.id === me || haul.parts.some((part) => part.holder?.id === me || isCrew(part, me)));
       return {
-        state: "ready", me, manage: false, server, revision, unsent: 0, mine: mine.map((haul) => view(haul, me)),
+        state: "ready", me, manage: false, server, revision, crews, unsent: 0, mine: mine.map((haul) => view(haul, me)),
         open: all.filter((haul) => !haul.closed_at).map((haul) => summary(haul, me)),
         closed: all.filter((haul) => haul.closed_at).map((haul) => summary(haul, me)),
       };

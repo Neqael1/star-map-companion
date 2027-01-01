@@ -16,12 +16,12 @@ import { createLocationPicker } from "/location-picker.js";
 import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
 import { browserStorage, createPlanSync } from "/plan-sync.js";
 import { bindCommunity } from "/community.js";
-import { createNewsQueue, ignoreHeldKeys } from "/community-hauls.js";
+import { createNewsQueue, crewWarning, ignoreHeldKeys } from "/community-hauls.js";
 import { changePage, createAside, createBoard } from "/board.js";
 import { describePlanner, rememberError, reportProblem, updateProblem } from "/feedback.js";
 import { updateNews } from "/update-news.js";
 import {
-  answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, loggedDefinition, partNote, partOf, payDelivered, payEnded, payFinished, payMarked, postKey, postReason, rewardText, tidyHauls, wholeQuestion,
+  aboardText, answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, loggedDefinition, partNote, partOf, payDelivered, payEnded, payFinished, payMarked, postKey, postReason, rewardText, stopsFromPart, tidyHauls, wholeQuestion,
 } from "/hauls.js";
 
 const $ = (id) => document.getElementById(id);
@@ -518,6 +518,7 @@ const isFault = (message) => Boolean(message) && !/^at most /i.test(message);
 
 async function replan() {
   persist();
+  hauls?.routeChanged();
   const request = ++requestNumber;
   state.plan = null;
   // Keep the last route on screen unless the new one takes long enough to notice.
@@ -1321,25 +1322,30 @@ function giveBackChoice(mission, kind) {
   const all = trips.length > 1 ? " All " + trips.length + " trips of this part leave your plan together." : "";
   const drop = (text, style) => controlButton(text, "giveback-drop", () => {
     givingBack = null;
-    removePart(mission, mission.title + " removed" + (kind === "back" ? ". It is still yours in the community" : ""));
+    removePart(mission, mission.title + " removed" + (kind !== "back" ? "" : mission.haul.crew ? ". You're still in its crew" : ". It is still yours in the community"));
   }, style);
   const cancel = controlButton("Cancel", "giveback-no", close);
   if (kind === "sent") {
     return rowQuestion((hauls ? "The community doesn't know yet that you finished this part." : "This part is finished, but this device can't see whether the community knows that yet.") +
       " If you remove it now, it may stay open there." + all, drop("Remove it anyway", "primary"), cancel);
   }
+  const { crew } = mission.haul;
+  const crewed = crew ? 0 : hauls?.crewOf(mission.haul);
   const loaded = trips.some(({ pickups }) => pickups.some(({ completed }) => completed)) ?
-    " You marked cargo of it as picked up. Whoever claims it next starts from the beginning." : "";
+    " " + aboardText(crew || crewed > 0) + "." + (crew ? "" : " Whoever claims it next starts from the beginning.") : "";
   if (!hauls?.isMine(mission.haul)) {
+    if (crew) return rowQuestion("You're in the crew of this part in your community. If you remove it here, you keep your seat there until you leave the crew in the Community window on your computer." + loaded + all,
+      drop("Remove it", "primary"), cancel);
     return rowQuestion("You claimed this part in your community. If you remove it here, it stays yours there, and nobody else can claim it until you give it back in the Community window on your computer." + all,
       drop("Remove it", "primary"), cancel);
   }
-  return rowQuestion("Give this part back, so that somebody else can claim it?" + loaded + all,
-    controlButton("Give it back", "giveback-yes", ({ currentTarget }) => {
+  return rowQuestion(crew ? "Leave the crew of this part as well? Your seat is open again then." + loaded + all :
+    "Give this part back, so that somebody else can claim it?" + crewWarning(crewed) + loaded + all,
+    controlButton(crew ? "Leave the crew" : "Give it back", "giveback-yes", ({ currentTarget }) => {
       currentTarget.disabled = true;
       hauls.giveBack(mission.haul).then(() => {
         close();
-        toast("You gave back " + mission.title);
+        toast((crew ? "You left the crew of " : "You gave back ") + mission.title);
       }, (error) => {
         close();
         toast(error.message);
@@ -1719,6 +1725,7 @@ function resetMissionForm() {
   editingMission = null;
   discardWarned = false;
   $("mission-form").reset();
+  $("mission-reward-field").hidden = false;
   for (const role of CARGO_ROLES) setCargoField($(role).locationPicker);
   for (const role of CARGO_ROLES) $("additional-" + cargoKey(role)).replaceChildren();
   $("mission-dialog-title").textContent = "Add mission";
@@ -1791,6 +1798,8 @@ function openMissionDialog() {
 
 function editMission(mission) {
   editingMission = mission;
+  // What the contract pays isn't the crew's.
+  $("mission-reward-field").hidden = Boolean(partOf(mission)?.crew);
   $("mission-title").value = mission.title;
   $("mission-reward").value = formatAmount(mission.reward ?? null);
   for (const role of CARGO_ROLES) {
@@ -2018,10 +2027,38 @@ async function checkRun(missions, indices, ship) {
   const sent = indices.toSorted((a, b) => a - b);
   const plan = await post("/api/plan", routeRequest(chosen));
   const stops = plan.stops.map((stop) => ({ ...stop, mission: sent[stop.mission] }));
-  const loading = buildLoadingPlan(ship, cargoLots(chosen).lots, groupVisits(stops, plan.end));
+  const visits = groupVisits(stops, plan.end);
+  const loading = buildLoadingPlan(ship, cargoLots(chosen).lots, visits);
   return {
+    visits: visits.length,
     fits: plan.cargo?.fits !== false && !loading.unassigned.length,
     failed: [...new Set(loading.unassigned.map(({ lot }) => lot.mission))],
+  };
+}
+
+/**
+ * Whether a free part of a haul can be flown together with what is on the route now: true, false, or "again" if only by
+ * coming back to a place. Null if not all cargo there is known. Only the planner on this computer is asked.
+ */
+async function goesAlong(part) {
+  const ship = ships.get(state.ship);
+  const missions = [...onRoute(), { id: "free-part", title: "", ...stopsFromPart(part) }];
+  if (!ship || cargoLots(missions).unresolved.length) return null;
+  const known = new Set([...routeNow().stops, state.end]);
+  const flown = (list) => checkRun(list, list.flatMap((mission, index) => mission ? [index] : []), ship);
+  const before = state.plan?.visits.length ?? (await flown(onRoute())).visits;
+  const { fits, visits } = await flown(missions);
+  const added = new Set([...part.pickups, ...part.deliveries].map(({ place }) => place.id).filter((id) => !known.has(id)));
+  return fits && visits > before + added.size ? "again" : fits;
+}
+
+/** What is to be flown now, for the parts of hauls that are suggested. */
+function routeNow() {
+  const missions = onRoute().filter(Boolean);
+  return {
+    ship: ships.get(state.ship) ?? null, start: state.start, end: state.end || null,
+    stops: missions.flatMap((mission) => [...mission.pickups, ...mission.deliveries]).filter(({ completed }) => !completed).map(({ location }) => location),
+    key: JSON.stringify([state.ship, state.start, state.end, missions]),
   };
 }
 
@@ -2519,6 +2556,8 @@ function bind() {
       definition: definitionOf,
       placeName: name,
       misfit: (part) => ships.has(state.ship) ? fitProblem(ships.get(state.ship), part) : null,
+      route: routeNow,
+      goesAlong,
       saved: () => planSync?.saved() ?? null,
       announce: toast,
       tell: communityNews.add,

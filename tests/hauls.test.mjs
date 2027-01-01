@@ -4,11 +4,12 @@ import test from "node:test";
 import { earningId, recordCompleted } from "../web/earnings.js";
 import {
   answerWhole, coveredContracts, coversTracked, divideDraft, draftProblem, dropPart, enterLoad, fitProblem, followLog, followNews, hasCargoAboard, haulNews, haulRequest, haulsToClose,
-  isAsSent, isPaidByGame, joinDraft, loadAmount, loggedDefinition, missingParts, partFits, partNote, partOf, partProgress, payDelivered, payEnded, payFinished, postKey, postReason, putParts, restoreWhole, rewardText, sameContractHauls,
-  stopsFromPart, strayCargo, suggestParts, takePart, tidyHauls, wholeQuestion, wrongTotals,
+  isAsSent, isPaidByGame, joinDraft, loadAmount, loggedDefinition, loseCrew, lostCrews, missingParts, nearParts, partFits, partNote, partOf, partProgress, payDelivered, payEnded, payFinished, postKey, postReason, putParts, restoreWhole, rewardText, sameContractHauls,
+  stopsFromPart, strayCargo, strayParts, suggestParts, takePart, tidyHauls, wholeQuestion, wrongTotals,
 } from "../web/hauls.js";
 import { cargoLots } from "../web/mission-cargo.js";
 import { createMissionSync } from "../web/mission-sync.js";
+import { mergePlans } from "../web/plan-sync.js";
 import { followContract, joinParts, splitMission } from "../web/runs.js";
 import { haulServer, reportProgress } from "./hauls-server.mjs";
 
@@ -899,4 +900,248 @@ test("a plan without hauls is left exactly as it is", () => {
   assert.equal(followLog(plan, { hauls: [loggedHaul()], ended: [] }).changed, false);
   assert.equal(coveredContracts(plan).size, 0);
   assert.equal(wholeQuestion(plan, plan.missions[0]), null);
+});
+
+/* Crews */
+
+/** Ada posts a contract that the game shares with everybody in her party, and flies its first part with two seats. */
+function crewed(seats = 2) {
+  const community = haulServer();
+  const ada = player(community, "a1", emptyPlan([imported()]));
+  const haul = ada.post("whole", mineFirst);
+  community.seats("a1", haul.id, "q1", { claim: haul.parts[0].claim, seats });
+  return { community, ada, haul };
+}
+const join = (community, me, haul, part = "q1", holder = "a1") => community.join(me, haul.id, part, { role: "loading", holder });
+const add = (it, answer, part = "q1") => {
+  it.plan = putParts(freeze(it.plan), answer, { me: it.me, server: "club/a", newId: it.newId, parts: [part] }).plan;
+};
+const permutations = (items) => items.length < 2 ? [items] : items.flatMap((item, index) => permutations(items.toSpliced(index, 1)).map((rest) => [item, ...rest]));
+
+test("a crew member's plan has the cargo once, whatever comes first: the log, the crew, a stop, a phone, or taking it out and back", () => {
+  const log = { hauls: [loggedHaul()], ended: [] };
+  const shape = ({ dismissed, ...plan }) => ({ ...plan, dismissedHauls: dismissed });
+  const orders = permutations(["log", "add", "tick", "remove", "undo", "phone"]).filter((order) =>
+    order.indexOf("add") < order.indexOf("remove") && order.indexOf("remove") < order.indexOf("undo"));
+  assert.equal(orders.length, 120);
+  for (const order of orders) {
+    const { community, haul } = crewed();
+    const bo = player(community, "b2");
+    let taken;
+    let ticked = false;
+    const first = () => bo.plan.missions.flatMap(({ pickups }) => pickups).filter(({ location }) => location === "everus");
+    const steps = {
+      log: () => bo.read(log),
+      add: () => add(bo, join(community, "b2", haul)),
+      tick() {
+        bo.plan = structuredClone(bo.plan);
+        for (const it of first()) ticked = it.completed = true;
+      },
+      remove() {
+        taken = bo.plan;
+        bo.plan = dropPart(bo.plan, haul.id, "q1");
+      },
+      undo() {
+        const part = taken.missions.filter((mission) => partOf(mission));
+        bo.plan = tidyHauls({ ...bo.plan, missions: [...bo.plan.missions, ...part], hauls: { ...bo.plan.hauls, [haul.id]: taken.hauls[haul.id] } });
+      },
+      // It has read the log by itself, and only now hears of the rest.
+      phone() {
+        const { dismissedHauls, ...plan } = mergePlans(shape(emptyPlan()), shape(bo.plan), shape(emptyPlan([imported(loggedHaul(), "phone")])));
+        bo.plan = { splits: {}, hauls: {}, ...plan, dismissed: dismissedHauls };
+      },
+    };
+    for (const step of order) {
+      steps[step]();
+      assert.ok(first().length < 2, "twice after " + step + " in " + order);
+    }
+    bo.read(log);
+    assert.deepEqual(pickupsOf(bo.plan), [["everus"]], String(order));
+    assert.equal(first()[0].completed, ticked, "what was picked up is kept in " + order);
+    assert.deepEqual(bo.plan.missions[0].haul, { id: haul.id, part: "q1", claim: haul.parts[0].claim, server: "club/a", crew: true });
+  }
+});
+
+test("the holder's plan has the cargo once as well while the crew flies along with the same contract", () => {
+  const { community, ada, haul } = crewed();
+  const log = { hauls: [loggedHaul()], ended: [] };
+  const bo = player(community, "b2");
+  bo.read(log);
+  add(bo, join(community, "b2", haul));
+  for (let again = 0; again < 2; again++) for (const it of [ada, bo]) {
+    it.plan = structuredClone(it.plan);
+    it.read(log);
+    it.hear();
+    assert.deepEqual(pickupsOf(it.plan), [["everus"]], it.me);
+  }
+});
+
+test("cargo of the whole contract that isn't in the crew's part isn't dropped without asking", () => {
+  const { community, haul } = crewed();
+  const bo = player(community, "b2");
+  bo.read({ hauls: [loggedHaul()], ended: [] });
+  bo.plan = structuredClone(bo.plan);
+  bo.plan.missions[0].pickups[1].completed = true;
+  const answer = join(community, "b2", haul);
+  assert.deepEqual(strayCargo(bo.plan, answer, ["q1"]), ["baijini"]);
+  add(bo, answer);
+  const whole = bo.plan.missions.find((mission) => !partOf(mission));
+  assert.deepEqual(wholeQuestion(bo.plan, whole), { haul: haul.id, title: haul.title, stray: ["baijini"] });
+});
+
+test("somebody out of the crew keeps the mission with a note, and decides about it", () => {
+  const { community, ada, haul } = crewed();
+  const bo = player(community, "b2");
+  add(bo, join(community, "b2", haul));
+  bo.done(0);
+  for (let again = 0; again < 2; again++) bo.hear();
+  assert.equal(partNote(bo.plan.missions[0]), "");
+  const late = { ...community.news("b2"), mine: [] };
+  assert.equal(followNews(bo.plan, late, bo.newId, late), bo.plan, "the list says that they are in it, so the rest is still to come");
+  community.unseat("a1", haul.id, "q1", "b2");
+  for (let again = 0; again < 2; again++) bo.hear();
+  const out = "You aren't in the crew of this part any more. Cargo of it is marked as picked up. Keep it in your plan if you still fly it.";
+  assert.equal(partNote(bo.plan.missions[0]), out);
+  assert.equal(bo.plan.missions[0].pickups[0].completed, true);
+  const kept = dropPart(bo.plan, haul.id, "q1", { keep: true });
+  assert.deepEqual(kept.missions[0].kept, { id: haul.id, part: "q1", server: "club/a", crew: true });
+  assert.ok(coveredContracts(kept).has("contract-1"), "so the log doesn't bring the whole beside it");
+  assert.deepEqual(dropPart(bo.plan, haul.id, "q1").missions, []);
+
+  // Who leaves with cargo aboard sees the same at once.
+  const cy = player(community, "c3");
+  add(cy, join(community, "c3", haul));
+  cy.done(0);
+  community.unseat("c3", haul.id, "q1", "c3");
+  cy.plan = loseCrew(freeze(cy.plan), haul.id, "q1");
+  assert.equal(partNote(cy.plan.missions[0]), out);
+  // Back in the crew it goes on as it was, and with another holder the player has to say so.
+  add(cy, join(community, "c3", haul));
+  assert.equal(partNote(cy.plan.missions[0]), "");
+  community.free("a1", haul.id, "q1");
+  const { claim } = community.claim("b2", haul.id, "q1").parts[0];
+  community.seats("b2", haul.id, "q1", { claim, seats: 1 });
+  const answer = join(community, "c3", haul, "q1", "b2");
+  cy.hear();
+  assert.equal(partNote(cy.plan.missions[0]), "You're in the crew of this part again. Nobody sees what you do here until you go on with it. Cargo of it is marked as picked up.");
+  add(cy, answer);
+  assert.deepEqual([cy.plan.missions.length, cy.plan.missions[0].haul.claim, partNote(cy.plan.missions[0])], [1, claim, ""]);
+  assert.equal(ada.plan.missions.length, 1);
+});
+
+test("trips of a crew's part stay the crew's, also once they are joined", () => {
+  const { community, haul } = crewed();
+  const bo = player(community, "b2");
+  add(bo, join(community, "b2", haul));
+  bo.plan = structuredClone(bo.plan);
+  const [mission] = bo.plan.missions;
+  mission.pickups[0].cargo = mission.deliveries[0].cargo = [scu("Copper", 100)];
+  const { parts } = splitMission(mission, null, 40, bo.newId);
+  assert.deepEqual([...new Set(parts.map(({ haul }) => haul.crew))], [true]);
+  assert.equal(joinParts(parts, { [mission.id]: mission }, mission.id).missions[0].haul.crew, true);
+});
+
+test("nothing is earned for flying along, unless the game pays it", () => {
+  const { community, haul } = crewed();
+  const bo = player(community, "b2", emptyPlan([{ ...imported(), reward: 900_000 }]));
+  add(bo, join(community, "b2", haul));
+  assert.equal(rewardText(bo.plan.missions[0]), "", "the whole contract's reward isn't theirs");
+  const his = wallet(bo);
+  his.fly(5);
+  assert.deepEqual(his.list(), []);
+  const ended = (earned) => ({ hauls: [], ended: [{ id: "contract-1", outcome: "Complete", at: 7, earned }] });
+  for (const earned of [null, 0]) his.read(ended(earned));
+  assert.deepEqual(his.list(), [], "the game paid somebody else");
+  bo.plan = structuredClone(bo.plan);
+  bo.plan.missions[0].reward = 900_000;
+  for (const earned of [220_000, 220_000]) his.read(ended(earned));
+  assert.deepEqual(his.list(), [["contract-1", loggedHaul().title, 7, 220_000, "game"]], "what the game paid, once");
+
+  // A part that they have themselves counts as always, and doesn't wait for the one they fly along on.
+  const second = crewed();
+  const cy = player(second.community, "c3");
+  add(cy, join(second.community, "c3", second.haul));
+  cy.claim(second.haul.id, "q2");
+  const theirs = wallet(cy);
+  theirs.fly(8, ({ haul: { crew } }) => !crew);
+  assert.deepEqual(theirs.list(), [["contract-1", loggedHaul().title, 8, null, null]]);
+});
+
+test("a poster in the crew of a part of their own haul is paid for the whole, once", () => {
+  const community = haulServer();
+  const ada = player(community, "a1", emptyPlan([twoLegs()]));
+  const hers = wallet(ada);
+  const haul = ada.post(handId);
+  for (const part of ["q1", "q2"]) {
+    const { claim } = community.claim("b2", haul.id, part).parts.find(({ id }) => id === part);
+    community.seats("b2", haul.id, part, { claim, seats: 1 });
+  }
+  add(ada, join(community, "a1", haul, "q1", "b2"));
+  hers.fly(5);
+  assert.deepEqual(hers.list(), []);
+  const bo = player(community, "b2");
+  add(bo, community.get("b2", haul.id), "q2");
+  const his = wallet(bo);
+  his.fly(6);
+  for (let again = 0; again < 2; again++) hers.hear();
+  assert.deepEqual(hers.list(), [[handId, "By hand", 2, 100_000, "entered"]]);
+});
+
+test("parts of the crew's are offered like held ones, and called what they are", () => {
+  const { community, haul } = crewed();
+  const answer = join(community, "b2", haul);
+  const offers = strayParts(emptyPlan(), community.news("b2"), (id) => community.get("b2", id));
+  assert.deepEqual(offers, [{ claim: haul.parts[0].claim, haul: haul.id, part: "q1", title: haul.title, number: 1, parts: 4, crew: true }]);
+  assert.deepEqual(missingParts(emptyPlan(), answer, "b2").map(({ id }) => id), ["q1"]);
+  assert.deepEqual(missingParts(emptyPlan(), community.get("c3", haul.id), "c3"), []);
+});
+
+test("who joins or leaves a crew is told to whoever has the part, and who is out of it to them, each once", () => {
+  const { community, haul } = crewed(3);
+  const { title } = haul;
+  const told = (me, act, newest) => {
+    const before = community.news(me);
+    act();
+    const after = community.news(me);
+    assert.deepEqual(haulNews(after, after), []);
+    return haulNews(before, after, newest);
+  };
+  const look = (me) => (id) => community.get(me, id);
+  assert.deepEqual(told("a1", () => join(community, "b2", haul)), ["Bo joined your crew for part 1 of " + title + " (loading)."]);
+  assert.deepEqual(told("b2", () => join(community, "c3", haul)), [], "others in the crew don't hear of it");
+  assert.deepEqual(told("a1", () => community.join("c3", haul.id, "q1", { role: "escort", holder: "a1" })), [], "nor is a new role news");
+  assert.deepEqual(told("a1", () => community.unseat("c3", haul.id, "q1", "c3")), ["Cy isn't in your crew for part 1 of " + title + " any more."]);
+  // Claimed anew on another device, the part has a crew of its own.
+  const held = community.news("a1");
+  const anew = structuredClone(held);
+  Object.assign(anew.mine[0].parts[0], { claim: "another", crew: [] });
+  assert.deepEqual(haulNews(held, anew), []);
+  const before = community.news("b2");
+  assert.deepEqual(told("b2", () => community.unseat("a1", haul.id, "q1", "b2"), look("b2")), ["You aren't in the crew of part 1 of " + title + " any more."]);
+  assert.deepEqual(lostCrews(before, community.news("b2")), [haul.id]);
+  join(community, "c3", haul);
+  assert.deepEqual(told("c3", () => community.free("a1", haul.id, "q1"), look("c3")), ["Part 1 of " + title + " was given back or freed, so you aren't in its crew any more."]);
+  assert.deepEqual(lostCrews(null, community.news("c3")), []);
+});
+
+test("free parts near the route come in order, each with the reason", () => {
+  const stops = (...ids) => ids.map((id) => ({ place: place(id), cargo: [], boxes: [], done: false }));
+  const part = (id, from, to, rest) => ({ haul: "h", title: "Other " + id, poster: { id: "b2", name: "Bo" }, number: 1, of: 1, part: { id, holder: null, pickups: stops(...from), deliveries: stops(...to) }, ...rest });
+  const free = [
+    part("one", ["everus"], ["area18"]), part("far", ["orison"], ["area18"]), part("none", ["everus"], ["levski"]), part("end", ["everus"], ["home"]),
+    part("own", ["everus"], ["levski"], { poster: { id: "a1", name: "Ada" } }), part("unknown", ["everus"], ["nowhere"]),
+    part("same", ["everus"], ["levski"], { title: "Mine" }),
+  ];
+  const near = (route, missions = []) => nearParts(free, { start: "orison", end: null, stops: [], ...route }, { me: "a1", missions, knows: (id) => id !== "nowhere" })
+    .map(({ part, extra, here }) => [part.id, extra, here]);
+  assert.deepEqual(near({ stops: ["everus", "levski"], end: "home" }, [{ id: "m", title: "Mine (trip 1 of 2)", pickups: [stop("everus")], deliveries: [stop("levski")] }]),
+    [["none", [], false], ["end", [], false], ["one", ["area18"], false]], "and not what the plan has already");
+  assert.deepEqual(near({}), [["far", [], true]], "where the player is, only without a plan");
+  const ids = (...missions) => near({ stops: ["everus", "area18"] }, missions).map(([id]) => id);
+  const rest = ids().filter((id) => id !== "one");
+  assert.equal(rest.length, ids().length - 1);
+  for (const key of ["haul", "kept"]) {
+    assert.deepEqual(ids({ id: "m", title: "Else", [key]: { id: "h", part: "one" }, pickups: [stop("everus")], deliveries: [stop("area18")] }), rest, "it is in the plan, as " + key);
+  }
+  assert.deepEqual(near({ stops: ["baijini"] }), []);
 });

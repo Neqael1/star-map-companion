@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { mock } from "node:test";
-import { cargoText, countParts, createCommunityHauls, createNewsQueue, hasHauls, haulDelay, haulParty, marksText, partState, partyQuestion, scuText, withHauls } from "../web/community-hauls.js";
+import { cargoText, countParts, createCommunityHauls, createNewsQueue, hasHauls, haulDelay, haulParty, marksText, partState, partyQuestion, scuText, suitedText, withHauls } from "../web/community-hauls.js";
 import { fitProblem, postKey, putParts, tidyHauls } from "../web/hauls.js";
 import { haulServer } from "./hauls-server.mjs";
 import { pageWith } from "./small-dom.mjs";
@@ -34,6 +34,7 @@ function member(community, me = "a1", missions = [], { fail = null, ship = null,
   const app = {
     root, dialog, plan: { missions, splits: {}, hauls: {}, dismissed: [] }, said: [], undo: null, calls: [], fail, extra: {}, changes: 0,
     offers, title, live, storage, claims: [], entered: [], windows: 0, slow: null, saved: 1, asked: 0, next: null, silent: false,
+    ship, start: "depot", planned: [], goes: () => true,
     $: (id) => root.querySelector("#" + id) ?? dialog.querySelector("#" + id),
     key: (key) => [root, dialog, offers].map((box) => box.querySelector('[data-key="' + key + '"]')).find(Boolean) ?? null,
     status: () => app.$("community-hauls-status").textContent,
@@ -67,10 +68,13 @@ function member(community, me = "a1", missions = [], { fail = null, ship = null,
     },
   };
   const answer = (path, method = "GET", body) => {
-    const [, id, , part] = path.split("/").slice(1).map(decodeURIComponent);
+    const [, id, , part, what, account] = path.split("/").slice(1).map(decodeURIComponent);
+    if (id === "free-parts") return community.freeParts();
     if (!id) return method === "POST" ? community.post(me, body) : { ...community.news(me, app.plan.missions.flatMap(({ haul, kept }) => haul?.id ?? kept?.id ?? [])), ...app.extra };
     if (method === "GET") return community.get(me, id);
     if (path.endsWith("/close")) return community.close(me, id, body.outcome);
+    if (what === "seats") return community.seats(me, id, part, body);
+    if (what === "crew") return method === "PUT" ? community.join(me, id, part, body) : community.unseat(me, id, part, account, body.claim);
     return method === "POST" ? community.claim(me, id, part) : community.free(me, id, part, body.claim);
   };
   app.hauls = createCommunityHauls({
@@ -124,7 +128,15 @@ function member(community, me = "a1", missions = [], { fail = null, ship = null,
         if (fresh || !postKey(found)) found.postKey = hex(++number);
         return postKey(found);
       },
-      misfit: (part) => ship ? fitProblem(ship, part) : null,
+      misfit: (part) => app.ship ? fitProblem(app.ship, part) : null,
+      route() {
+        const open = app.plan.missions.flatMap(({ pickups, deliveries }) => [...pickups, ...deliveries]).filter(({ completed }) => !completed);
+        return { ship: app.ship, start: app.start, end: null, stops: open.map(({ location }) => location), key: JSON.stringify([app.ship?.name, app.start, app.plan.missions]) };
+      },
+      async goesAlong(part) {
+        app.planned.push(part.id);
+        return app.goes(part);
+      },
       saved: () => app.saved,
       announce(text, undo, label) {
         app.said.push(text);
@@ -1328,4 +1340,358 @@ screen("news that was read doesn't come back, and it never piles up", async () =
   for (let number = 1; number <= 5; number++) page.news.add({ text: number + "." });
   page.hide();
   assert.equal(page.now.text, "4. 5. And 3 more changes. Party.");
+});
+
+/* Crews */
+
+/** A haul of Bo's whose first part Bo flies with some seats, and a member who looks at it. */
+async function crewed({ me = "a1", seats = 2, server = haulServer(), ...options } = {}) {
+  const { id, parts: [{ claim }] } = post(server, "b2", mission(), [0]);
+  if (seats) server.seats("b2", id, "q1", { claim, seats });
+  const app = await looking(member(server, me, [], options));
+  await app.press("haul:" + id);
+  const part = () => server.get(me, id).parts[0];
+  return { server, app, id, claim, part };
+}
+const sentTo = (app, last) => app.calls.filter(([method, path]) => method !== "GET" && path.endsWith(last)).map(([method, path, body]) => [method, path, body]);
+
+screen("a seat in a crew is taken with a role, changed and given up, one press each", async () => {
+  const { app, id, claim, part } = await crewed();
+  assert.match(app.$("community-haul-parts").textContent, /Claimed by BoJoin the crewCrew wanted: 2 open seats/);
+  await app.press("join:q1");
+  assert.equal(document.activeElement, app.key("no:join:q1"), "nothing is chosen for the player");
+  await app.press("yes1:join:q1");
+  assert.deepEqual(part().crew, [{ id: "a1", name: "Ada", role: "loading" }]);
+  assert.equal(app.status(), "You're in the crew of part 1 now (loading). Add it to your plan if you want its stops there.");
+  assert.equal(document.activeElement, app.key("part:q1"));
+  assert.match(app.$("community-haul-parts").textContent, /Crew: You \(loading\)\. 1 open seat/);
+  assert.deepEqual(app.plan.missions, [], "the plan is the player's business");
+
+  await app.press("role:q1");
+  assert.equal(app.key("yes1:role:q1").getAttribute("aria-pressed"), "true");
+  await app.press("yes2:role:q1");
+  assert.equal(part().crew[0].role, "escort");
+  await app.press("add:q1");
+  assert.deepEqual(app.plan.missions.map(({ haul }) => haul), [{ id, part: "q1", claim, server: "club/a", crew: true }]);
+  assert.equal(app.key("add:q1"), null);
+  await app.press("leave:q1");
+  assert.match(app.root.textContent, /Leave the crew of part 1\? It leaves your plan\./);
+  await app.press("yes0:leave:q1");
+  assert.deepEqual([part().crew, app.plan.missions], [[], []]);
+  assert.ok(app.key("join:q1"), "and they may come back");
+  await app.wait();
+  assert.deepEqual(app.said, [], "one's own doing is no news");
+  // All that the community ever gets to know of it.
+  assert.deepEqual(app.calls.filter(([method]) => method !== "GET"), [
+    ["PUT", "/hauls/" + id + "/parts/q1/crew", { role: "loading", holder: "b2" }],
+    ["PUT", "/hauls/" + id + "/parts/q1/crew", { role: "escort", holder: "b2" }],
+    ["DELETE", "/hauls/" + id + "/parts/q1/crew/a1", { claim }],
+  ]);
+});
+
+screen("whoever leaves a crew with cargo aboard keeps the mission until they decide", async () => {
+  const { app } = await crewed();
+  await app.press("join:q1");
+  await app.press("yes0:join:q1");
+  await app.press("add:q1");
+  app.plan = structuredClone(app.plan);
+  app.plan.missions[0].pickups[0].completed = true;
+  await app.press("leave:q1");
+  assert.match(app.root.textContent, /Cargo of it is marked as picked up, so it stays in your plan/);
+  await app.press("yes0:leave:q1");
+  assert.deepEqual(app.plan.missions.map(({ haulState, pickups }) => [haulState, pickups[0].completed]), [["freed", true]]);
+  await app.wait();
+  assert.equal(app.plan.missions[0].haulState, "freed");
+});
+
+screen("a seat that is gone by then, or a part that changed hands, is told in plain words", async () => {
+  const { app, server, id, claim, part } = await crewed({ seats: 1 });
+  await app.press("join:q1");
+  const last = app.key("yes0:join:q1");
+  server.join("c3", id, "q1", { role: "flying", holder: "b2" });
+  last.click();
+  await settled();
+  assert.equal(app.status(), "Somebody else has just taken the last seat.");
+  assert.equal(app.key("join:q1"), null);
+  server.seats("b2", id, "q1", { claim, seats: 3 });
+  await app.wait(2000);
+  await app.press("join:q1");
+  const late = app.key("yes0:join:q1");
+  server.free("b2", id, "q1");
+  server.claim("c3", id, "q1");
+  late.click();
+  await settled();
+  assert.equal(app.status(), "Bo doesn't have this part any more. Look at it again first.");
+  assert.deepEqual(part().crew, []);
+});
+
+screen("whoever has a part sets the seats and removes somebody, who is asked about first", async () => {
+  const { app, server, id, claim, part } = await crewed({ me: "b2", seats: 0 });
+  const choose = (value) => {
+    const select = app.key("seats:q1");
+    select.focus();
+    select.value = value;
+    select.dispatchEvent(new Event("change"));
+  };
+  // With the arrow keys, each number on the way is chosen for a moment.
+  for (const value of ["1", "2", "3"]) choose(value);
+  await app.wait(700);
+  assert.deepEqual(sentTo(app, "/seats"), [["PUT", "/hauls/" + id + "/parts/q1/seats", { claim, seats: 3 }]]);
+  assert.equal(app.status(), "Part 1 has 3 seats for crew now.");
+  assert.equal(document.activeElement, app.key("seats:q1"));
+  for (const who of ["a1", "c3"]) server.join(who, id, "q1", { role: "escort", holder: "b2" });
+  await app.wait(2000);
+  assert.match(app.status(), /Ada joined your crew for part 1 of Junior \| Small Haul \(escort\)\. Cy joined/);
+  assert.deepEqual(app.key("seats:q1").children.map(({ disabled }) => disabled).slice(0, 3), [true, true, false], "nobody is removed by a number");
+  await app.press("remove:q1:a1");
+  assert.match(app.root.textContent, /Remove Ada from your crew\? They can't come back to part 1 while you have it\./);
+  assert.equal(document.activeElement, app.key("no:remove:q1:a1"));
+  await app.press("yes0:remove:q1:a1");
+  assert.deepEqual(part().crew.map(({ id }) => id), ["c3"]);
+  assert.throws(() => server.join("a1", id, "q1", { role: "escort", holder: "b2" }));
+  await app.press("back:q1");
+  assert.match(app.root.textContent, /One person in your crew loses their seat\./);
+});
+
+screen("a part has one action that stands out, whoever looks", async () => {
+  const { app, server, id } = await crewed();
+  app.extra = { manage: true };
+  await app.wait(2000);
+  const row = () => app.key("part:q1").closest("li").querySelectorAll("button").filter(({ dataset }) => /:q1$/.test(dataset.key)).map(({ textContent, className }) => [textContent, className]);
+  assert.deepEqual(row(), [["Join the crew", "button"], ["Free it", "button quiet"]]);
+  server.join("a1", id, "q1", { role: "escort", holder: "b2" });
+  await app.wait(2000);
+  assert.deepEqual(row(), [["Add to plan", "button"], ["Change role", "button quiet"], ["Leave the crew", "button quiet"], ["Free it", "button quiet"]]);
+});
+
+screen("who is out of a crew hears of it once and why, also outside the window", async () => {
+  for (const [act, text] of [
+    [(server, id) => server.unseat("b2", id, "q1", "a1"), "You aren't in the crew of part 1 of Junior | Small Haul any more."],
+    [(server, id) => server.free("b2", id, "q1"), "Part 1 of Junior | Small Haul was given back or freed, so you aren't in its crew any more."],
+  ]) {
+    const { app, server, id } = await crewed();
+    await app.press("join:q1");
+    await app.press("yes0:join:q1");
+    app.hauls.show({ identity: "one", open: false, shown: false });
+    await app.wait();
+    act(server, id);
+    app.extra = { state: "unreachable" };
+    await app.wait();
+    app.extra = {};
+    for (let again = 0; again < 3; again++) await app.wait();
+    assert.deepEqual(app.said, [text]);
+  }
+});
+
+screen("the crew's parts are offered beside the missions, and a part of the same contract is asked about", async () => {
+  const contract = { id: "c-1", definition: null };
+  const server = haulServer();
+  const { app, id } = await crewed({ server });
+  server.hauls.get(id).contract = contract;
+  await app.press("join:q1");
+  await app.press("yes0:join:q1");
+  app.plan = putParts(app.plan, { id: "other", title: "The same", contract, parts: [{ id: "q9", holder: { id: "a1" }, claim: "k", pickups: [], deliveries: [{ place: { id: "depot" }, cargo: [], boxes: [], done: false }] }] },
+    { me: "a1", server: "club/a", newId: () => "x" }).plan;
+  app.hauls.show({ identity: "one", open: false, shown: false });
+  for (let again = 0; again < 2; again++) await app.wait();
+  assert.deepEqual(app.offered(), ["You're in the crew of part 1 of Junior | Small Haul, which isn't in your plan."]);
+  await app.press("offer:" + server.get("a1", id).parts[0].claim);
+  assert.equal(app.plan.missions.length, 1);
+  assert.match(app.root.textContent, /a part of the same contract from another haul, The same\. It may be the same cargo\. Add it to your plan anyway\?/);
+  await app.press("yes0:add:q1");
+  assert.equal(app.plan.missions.length, 2);
+});
+
+test("marks in a part with a crew may be theirs", () => {
+  const mark = { claim: "k", title: "Quartz", role: "pickup", location: "north", done: true, logged: false };
+  assert.deepEqual(marksText([{ ...mark, crew: true }], (id) => PLACES[id]), ["Marked by your crew or on another device: picked up at North Outpost for Quartz."]);
+});
+
+screen("hauls that look for crew are easy to find", async () => {
+  const server = haulServer();
+  const { app, id } = await crewed({ server });
+  post(server, "c3", mission({ title: "No crew" }));
+  await app.press("community-haul-back");
+  await app.wait(2000);
+  const titles = () => app.$("community-hauls-open").children.map((row) => row.querySelector("button").textContent);
+  assert.match(app.$("community-hauls-open").textContent, /Crew wanted: 2 open seats/);
+  assert.deepEqual(titles(), ["No crew", "Junior | Small Haul"]);
+  assert.equal(app.$("community-hauls-crew").textContent, "Crew wanted (1)");
+  await app.press("community-hauls-crew");
+  assert.deepEqual([titles(), app.$("community-hauls-crew").getAttribute("aria-pressed")], [["Junior | Small Haul"], "true"]);
+  server.close("b2", id, "cancelled");
+  await app.wait(2000);
+  assert.deepEqual([titles(), app.$("community-hauls-crew").hidden], [["No crew"], true], "the list isn't empty once nobody does");
+  assert.equal(document.activeElement.id, "community-hauls-title");
+});
+
+const HULL = { id: "hull", name: "Hull", capacity: 64, bays: [{ id: "bay", name: "Bay", capacity: 64, max_container_scu: 32, grids: [] }] };
+
+screen("with an older server there is no trace of crews or suggestions", async () => {
+  const server = haulServer({ crews: false });
+  post(server, "b2", mission(), [0]);
+  post(server, "a1", mission({ title: "Own" }), [0]);
+  const app = await looking(member(server, "a1", [mission()], { ship: HULL }));
+  await app.wait();
+  const seen = (node) => node.hidden ? "" : node.children.map((child) => typeof child === "string" ? child : seen(child)).join("");
+  assert.doesNotMatch(seen(app.root), /crew|seat|suited/i);
+  for (const haul of server.hauls.keys()) {
+    await app.press("haul:" + haul);
+    assert.match(seen(app.root), /Part 1/);
+    assert.doesNotMatch(seen(app.root), /crew|seat|suited/i);
+    await app.press("community-haul-back");
+  }
+  assert.equal(app.calls.some(([, path]) => path.includes("free-parts")), false);
+  assert.deepEqual(app.planned, []);
+});
+
+/* Suited to you */
+
+/** What is suggested: each with its title and why. */
+const suited = (app) => app.$("community-hauls-suited-part").hidden ? [] :
+  app.$("community-hauls-suited").children.map((row) => [row.querySelector("button").textContent, row.firstChild.children[2].textContent]);
+const asked = (app) => app.calls.filter(([, path]) => path === "/hauls/free-parts").length;
+const going = (...ids) => mission({ title: "Planned", pickups: [stop(ids[0], { cargo: [scu("Tin", 5)] })], deliveries: [stop(ids[1], { cargo: [scu("Tin", 5)] })] });
+
+screen("free parts on the way are suggested with the reason, and nothing is claimed or sent without a press", async () => {
+  const server = haulServer();
+  const big = mission({ title: "Too big", pickups: [stop("north", { cargo: [scu("Copper", 90)] })] });
+  for (const [who, whole] of [["b2", mission({ title: "Theirs" })], ["b2", big], ["a1", mission({ title: "Own" })]]) post(server, who, whole);
+  const app = member(server, "a1", [going("north", "depot")], { ship: HULL });
+  app.goes = (part) => part.id === "q1";
+  assert.match(suitedText({ here: false, extra: [], fits: true, goes: "again" }, String), /^All stops are on your route\. It goes along, but you'd have to come back to a place\.$/);
+  await looking(app);
+  const north = "All stops are on your route. It goes along with what you have planned.";
+  assert.deepEqual(suited(app), [["Theirs", north], ["Theirs", "One extra stop: South Outpost. It needs another run."]]);
+  assert.deepEqual(app.calls.filter(([method, , body]) => method !== "GET" || body), [], "what is suggested is nobody else's business");
+  assert.ok(app.calls.every(([, path]) => ["/hauls", "/hauls/free-parts"].includes(path)), "nor is it in an address");
+
+  const [id] = server.hauls.keys();
+  await app.press("take:" + id + ":q1");
+  await settled();
+  assert.equal(app.status(), "You claimed part 1 of Theirs. It is in your plan.");
+  assert.equal(document.activeElement.id, "community-hauls-title");
+  assert.deepEqual(app.calls.filter(([method]) => method !== "GET"), [["POST", "/hauls/" + id + "/parts/q1/claim", {}]]);
+  assert.deepEqual(app.plan.missions.map(({ title }) => title), ["Planned", "Theirs (part 1 of 2)"]);
+  assert.equal(app.key("take:" + id + ":q1"), null, "it isn't free any more");
+});
+
+screen("without anything planned, what is picked up where the player is suits them", async () => {
+  const server = haulServer();
+  post(server, "b2");
+  const app = await looking(member(server, "a1", [], { ship: HULL }));
+  assert.deepEqual(suited(app), []);
+  app.start = "south";
+  app.hauls.routeChanged();
+  await app.wait(300);
+  assert.deepEqual(suited(app), [["Junior | Small Haul", "Starts where you are."]]);
+  assert.deepEqual(app.planned, [], "there is nothing that it has to go along with");
+  app.ship = null;
+  app.hauls.routeChanged();
+  await app.wait(300);
+  assert.deepEqual(suited(app), [], "without a ship nobody knows what fits");
+});
+
+screen("what isn't known about the cargo is said", async () => {
+  const server = haulServer();
+  const { id } = post(server, "b2");
+  for (const { pickups, deliveries } of server.hauls.get(id).parts) for (const it of [...pickups, ...deliveries]) it.cargo[0].amount = null;
+  const app = await looking(member(server, "a1", [going("north", "depot")], { ship: HULL }));
+  assert.match(suited(app)[0][1], /^All stops are on your route\. Not all of its cargo is known/);
+  assert.deepEqual(app.planned, []);
+});
+
+screen("the free parts are only asked for while the list is in sight and hauls have changed, and not too often", async () => {
+  const server = haulServer();
+  for (let count = 0; count < 9; count++) post(server, "b2", mission({ title: "Haul " + count }));
+  const app = member(server, "a1", [going("north", "depot")], { ship: HULL });
+  for (let again = 0; again < 3; again++) await app.wait();
+  assert.equal(asked(app), 0, "the window is closed");
+  await looking(app);
+  for (let again = 0; again < 20; again++) await app.wait(2000);
+  assert.equal(asked(app), 1, "nothing has changed");
+  assert.equal(suited(app).length, 5);
+  assert.equal(app.planned.length, 5, "the planner is asked only about what is shown, and once");
+  // Every two seconds somebody does something, for a minute.
+  for (let again = 0; again < 30; again++) {
+    post(server, "c3", mission({ title: "More " + again, pickups: [stop("nowhere", { cargo: [scu("Tin", 1)] })] }));
+    await app.wait(2000);
+  }
+  assert.ok(asked(app) >= 5 && asked(app) <= 8, "asked " + asked(app) + " times");
+  assert.equal(app.planned.length, 5, "what the planner said still counts");
+  const before = asked(app);
+  await app.press("haul:" + [...server.hauls.keys()].at(-1));
+  post(server, "c3");
+  for (let again = 0; again < 10; again++) await app.wait(2000);
+  assert.equal(asked(app), before, "one haul is looked at");
+  await app.press("community-haul-back");
+  assert.equal(asked(app), before + 1);
+});
+
+screen("a failure isn't asked about over and over", async () => {
+  for (const failing of [() => { throw new Error("The app is gone."); }, () => ({ state: "unreachable", revision: null, parts: [] })]) {
+    const server = haulServer();
+    post(server, "b2");
+    const { freeParts } = server;
+    server.freeParts = failing;
+    const app = await looking(member(server, "a1", [going("north", "depot")], { ship: HULL }));
+    for (let again = 0; again < 20; again++) await app.wait(2000);
+    assert.deepEqual([asked(app), suited(app), app.status()], [1, [], ""]);
+    server.freeParts = freeParts;
+    for (let again = 0; again < 12; again++) await app.wait(2000);
+    assert.deepEqual([asked(app), suited(app).length], [2, 2]);
+    // What was there stays while the community can't be reached.
+    server.freeParts = failing;
+    post(server, "c3", mission({ title: "Far away", pickups: [stop("nowhere", { cargo: [scu("Tin", 1)] })] }));
+    for (let again = 0; again < 8; again++) await app.wait(2000);
+    assert.deepEqual([asked(app), suited(app).length], [3, 2]);
+  }
+});
+
+screen("suggestions follow the ship and the plan, and an answer for the old ones doesn't count", async () => {
+  const server = haulServer();
+  post(server, "b2");
+  const app = member(server, "a1", [going("north", "depot")], { ship: HULL });
+  const waiting = [];
+  app.goes = () => new Promise((resolve) => waiting.push(resolve));
+  await looking(app);
+  assert.equal(suited(app)[0][1], "All stops are on your route.", "what is known already doesn't wait for the planner");
+  app.key("take:h1:q1").focus();
+  app.plan = { ...app.plan, missions: [going("south", "depot")] };
+  app.goes = () => false;
+  app.hauls.routeChanged();
+  app.hauls.routeChanged();
+  await app.wait(300);
+  const now = [["Junior | Small Haul", "All stops are on your route. It needs another run."], ["Junior | Small Haul", "One extra stop: North Outpost. It needs another run."]];
+  assert.deepEqual(suited(app), now);
+  assert.equal(document.activeElement, app.key("take:h1:q1"), "although it is in another place now");
+  for (const answer of waiting) answer(true);
+  await settled();
+  assert.deepEqual(suited(app), now);
+  assert.equal(app.planned.length, 3);
+  app.ship = { ...HULL, name: "Small Hull", capacity: 50, bays: [{ ...HULL.bays[0], capacity: 50 }] };
+  app.hauls.routeChanged();
+  await app.wait(300);
+  assert.equal(suited(app).length, 1, "60 SCU don't fit");
+});
+
+screen("a suggestion that raises a question opens the haul and asks there", async () => {
+  const server = haulServer();
+  const { id } = post(server, "b2", mission({ title: "Bo's words for it" }));
+  server.hauls.get(id).contract = { id: "c-1", definition: null };
+  const mine = mission({ title: "Mine", log: { id: "c-1" } });
+  mine.pickups[1].completed = true;
+  const app = await looking(member(server, "a1", [mine], { ship: HULL }));
+  await app.press("take:" + id + ":q1");
+  assert.equal(document.activeElement, app.key("no:claim:q1"));
+  assert.match(app.root.textContent, /cargo from South Outpost aboard/);
+  assert.equal(server.get("a1", id).parts[0].holder, null);
+  // Somebody else was faster.
+  await app.press("community-haul-back");
+  const late = app.key("take:" + id + ":q1");
+  server.claim("c3", id, "q1");
+  late.click();
+  await settled();
+  assert.equal(app.status(), "Somebody else has just claimed this part.");
+  assert.equal(app.key("take:" + id + ":q1"), null);
 });

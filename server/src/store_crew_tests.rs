@@ -310,15 +310,93 @@ fn only_what_changes_a_crew_counts_towards_the_allowance() {
     }
 }
 
+#[test]
+fn whom_the_holder_removes_cannot_come_back_even_if_they_have_just_left() {
+    let folder = Folder::new();
+    let mut database = open(&folder);
+    let [owner, left, never, gone] = [0, 1, 2, 3].map(|number| join(&mut database, number).1.id);
+    let haul = post(&mut database, &owner, "k", 1, NOW);
+    let claim = hold(&mut database, &owner, &haul, 0, 3);
+    let part = &haul.parts[0].id;
+    let remove = |database: &mut Database, account: &str, claim: Option<&str>| {
+        code(database.leave_crew(&owner, &haul.id, part, account, claim, NOW))
+    };
+    assert_eq!(take(&mut database, &left, &haul, 0, &owner), "ok");
+    let leaving = database.leave_crew(&left, &haul.id, part, &left, Some(&claim), NOW);
+    leaving.unwrap();
+    // Without the claim it says nothing about what the holder was asked.
+    assert_eq!(remove(&mut database, &left, None), "ok");
+    assert_eq!(rows(&database), 0);
+    let before = (revision(&database), seen(&mut database, &owner, &haul.id));
+    for account in [&left, &never, &owner] {
+        assert_eq!(remove(&mut database, account, Some(&claim)), "ok");
+    }
+    assert_eq!(remove(&mut database, "nobody", Some(&claim)), "ok");
+    // Nothing that anybody can see.
+    let after = (revision(&database), seen(&mut database, &owner, &haul.id));
+    assert_eq!(after, before);
+    assert_eq!(rows(&database), 2);
+    for account in [&left, &never] {
+        assert_eq!(
+            take(&mut database, account, &haul, 0, &owner),
+            "not_allowed"
+        );
+    }
+    // Leaving bars nobody, also when done twice.
+    let twice = database.leave_crew(&gone, &haul.id, part, &gone, Some(&claim), NOW);
+    twice.unwrap();
+    assert_eq!(take(&mut database, &gone, &haul, 0, &owner), "ok");
+    // It ends with the claim like the rest.
+    let given = database.free_part(&owner, &haul.id, part, None, None, NOW);
+    given.unwrap();
+    assert_eq!(rows(&database), 0);
+}
+
+#[test]
+fn one_poster_does_not_crowd_the_others_out_of_the_free_parts() {
+    let folder = Folder::new();
+    let mut database = open(&folder);
+    let [small, large] = [0, 1].map(|number| join(&mut database, number).1.id);
+    let first = post(&mut database, &small, "first", 3, NOW);
+    for number in 0..10 {
+        post(
+            &mut database,
+            &large,
+            &format!("k{number}"),
+            30,
+            NOW + MINUTE,
+        );
+    }
+    let found = free(&mut database, &small);
+    let theirs = found
+        .iter()
+        .filter(|it| it["poster"]["id"] == large.as_str());
+    assert_eq!((theirs.count(), found.len()), (100, 103));
+    assert_eq!(found[100]["haul"], first.id.as_str());
+}
+
 /// As many open hauls as there can be, each with 50 parts, all of them taken.
-fn fill_board(database: &Database, owner: &str) {
+/// Ten accounts have posted them in turn.
+fn fill_board(database: &mut Database) -> String {
+    let posters: Vec<_> = (0..10).map(|number| join(database, number).1.id).collect();
+    for (number, poster) in posters.iter().enumerate() {
+        database
+            .connection
+            .execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS posters (number INTEGER PRIMARY KEY, id TEXT);
+                 INSERT INTO posters VALUES ({number}, '{poster}');"
+            ))
+            .unwrap();
+    }
+    let owner = posters[0].clone();
     let stops = kept_stops();
     database
         .connection
         .execute_batch(&format!(
             "WITH RECURSIVE n (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n LIMIT 200)
-             INSERT INTO hauls (number, id, posted_at, title, origins, destinations)
-             SELECT n, 'h' || n, {NOW} + n, 'Haul ' || n, '[]', '[]' FROM n;
+             INSERT INTO hauls (number, id, poster, posted_at, title, origins, destinations)
+             SELECT n, 'h' || n, (SELECT id FROM posters WHERE posters.number = n % 10), {NOW} + n,
+                 'Haul ' || n, '[]', '[]' FROM n;
              WITH RECURSIVE p (p) AS (SELECT 0 UNION ALL SELECT p + 1 FROM p LIMIT 50)
              INSERT INTO haul_parts (id, haul, position, holder, claim, pickups_done,
                  deliveries_done, stops)
@@ -326,6 +404,7 @@ fn fill_board(database: &Database, owner: &str) {
              FROM hauls, p;"
         ))
         .unwrap();
+    owner
 }
 
 fn free(database: &mut Database, by: &str) -> Vec<Value> {
@@ -345,8 +424,7 @@ fn cost(database: &mut Database) -> i32 {
 fn free_parts_cost_no_more_however_many_parts_are_taken() {
     let folder = Folder::new();
     let mut database = open(&folder);
-    let owner = join(&mut database, 0).1.id;
-    fill_board(&database, &owner);
+    let owner = fill_board(&mut database);
     let parts: Vec<u32> = column(&database, "SELECT count(*) FROM haul_parts");
     assert_eq!(parts, [10_000]);
 
@@ -414,8 +492,7 @@ fn free_parts_cost_no_more_however_many_parts_are_taken() {
 fn free_parts_are_at_most_two_mebibytes() {
     let folder = Folder::new();
     let mut database = open(&folder);
-    let owner = join(&mut database, 0).1.id;
-    fill_board(&database, &owner);
+    let owner = fill_board(&mut database);
     database
         .connection
         .execute(

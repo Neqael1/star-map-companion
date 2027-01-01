@@ -13,6 +13,8 @@ CREATE TABLE haul_crew (
     PRIMARY KEY (part, account)
 ) STRICT;
 CREATE INDEX haul_crew_by_account ON haul_crew (account);
+-- Only who is in a crew, which is all that a list of hauls counts.
+CREATE INDEX haul_crew_present ON haul_crew (part) WHERE NOT removed;
 
 -- A list of hauls says how many seats are open. Without `seats` here it would
 -- be read from behind the stops, which is what the index is there to avoid.

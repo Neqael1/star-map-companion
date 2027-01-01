@@ -47,6 +47,8 @@ const CLOSED_KEPT_ORPHANED: u32 = 100;
 const MAX_SEATS: u32 = 7;
 /// Of the free parts listed at once, and of their text.
 const FREE_SHOWN: usize = 500;
+/// Of those, of one poster, so that nobody crowds out the others.
+const FREE_SHOWN_EACH: usize = 100;
 const FREE_BYTES: usize = 2 * 1024 * 1024;
 
 const POSTS: Rate = Rate {
@@ -635,16 +637,22 @@ fn summaries(
              sum(NOT delivered AND NOT picked_up AND holder IS NULL),
              sum(NOT delivered AND picked_up), sum(delivered), sum(holder IS ?2),
              sum(CASE WHEN delivered OR holder IS NULL OR seats = 0 THEN 0 ELSE
-                 max(seats - (SELECT count(*) FROM haul_crew
-                     WHERE part = counted.id AND NOT removed), 0) END),
-             sum(EXISTS (SELECT 1 FROM haul_crew
-                 WHERE part = counted.id AND account = ?2 AND NOT removed))
+                 seats - (SELECT count(*) FROM haul_crew INDEXED BY haul_crew_present
+                     WHERE part = counted.id AND NOT removed) END)
          FROM (SELECT id, holder, seats,
                  instr(pickups_done || deliveries_done, '0') = 0 AS delivered,
                  instr(pickups_done, '0') = 0
                      AND (pickups_done <> '' OR holder IS NOT NULL) AS picked_up
              FROM haul_parts WHERE haul = ?1) AS counted",
     )?;
+    // Once for all of them, from the few seats that the reader has.
+    let mut theirs = connection.prepare(
+        "SELECT haul, count(*) FROM haul_crew JOIN haul_parts ON haul_parts.id = part
+         WHERE account = ?1 AND NOT removed GROUP BY haul",
+    )?;
+    let crewed: HashMap<i64, u32> = theirs
+        .query_map([&by.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
     let mut query = connection.prepare(&format!(
         "SELECT number, id, version, title, poster, posted_at, closed_at, outcome, scu, origins,
              destinations
@@ -662,7 +670,7 @@ fn summaries(
                 mine: row.get(4)?,
                 // Nobody can take a seat any more.
                 seats: if closed_at.is_some() { 0 } else { row.get(5)? },
-                crewed: row.get(6)?,
+                crewed: crewed.get(&number).copied().unwrap_or_default(),
             })
         })?;
         Ok(Summary {
@@ -686,7 +694,8 @@ fn summaries(
 ///
 /// What keeps this cheap: there are at most 200 open hauls, found by
 /// `hauls_by_end`, and the parts of each come from `haul_parts_free`, which has
-/// only those that nobody has. The others are never read, however many they are.
+/// only those that nobody has. The others are never read, however many they are,
+/// nor is a haul of a poster who has their share of the list already.
 /// `steps` gets what SQLite had to do.
 fn free_parts(
     connection: &Connection,
@@ -707,9 +716,14 @@ fn free_parts(
     let mut counting =
         connection.prepare("SELECT max(position) + 1 FROM haul_parts WHERE haul = ?1")?;
     let (mut free, mut bytes) = (Vec::new(), 0);
+    let mut shown: HashMap<Option<String>, usize> = HashMap::new();
     let mut rows = hauls.query([])?;
     'hauls: while let Some(haul) = rows.next()? {
         let number: i64 = haul.get(0)?;
+        let theirs = shown.entry(haul.get(3)?).or_default();
+        if *theirs == FREE_SHOWN_EACH {
+            continue;
+        }
         let mut found = parts.query([number])?;
         let mut of = None;
         while let Some(row) = found.next()? {
@@ -740,8 +754,12 @@ fn free_parts(
                 break 'hauls;
             }
             free.push(part);
+            *theirs += 1;
             if free.len() == FREE_SHOWN {
                 break 'hauls;
+            }
+            if *theirs == FREE_SHOWN_EACH {
+                break;
             }
         }
     }
@@ -1123,7 +1141,21 @@ impl Database {
             ));
         }
         if part.in_crew(account).is_none() {
-            return show(&change, id, &by);
+            // Whoever left a moment ago must not come back against what the holder
+            // was asked. Nobody can see this, so no version goes up.
+            if !leaves && claim.is_some() && !part.was_removed(account) {
+                let barred = change.execute(
+                    "INSERT INTO haul_crew (part, account, role, joined_at, removed)
+                     SELECT ?1, id, '', ?3, 1 FROM accounts WHERE id = ?2",
+                    params![part.id, account, now],
+                )?;
+                if barred > 0 {
+                    self.allowances.change(&by, now)?;
+                }
+            }
+            let shown = show(&change, id, &by)?;
+            change.commit()?;
+            return Ok(shown);
         }
         self.allowances.change(&by, now)?;
         // Who was removed is remembered for as long as the claim lasts.

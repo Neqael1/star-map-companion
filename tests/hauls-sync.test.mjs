@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { answerWhole, coveredContracts, dropPart, followLog, followNews, hasCargoAboard, haulRequest, loseCrew, partOf, postKey, postReason, putParts, restoreWhole, suggestParts, takePart, wholeQuestion } from "../web/hauls.js";
+import { answerWhole, coveredContracts, dropPart, followLog, followNews, hasCargoAboard, haulRequest, linkState, loseCrew, partOf, postKey, postReason, putParts, restoreWhole, suggestParts, takePart, wholeQuestion } from "../web/hauls.js";
 import { createMissionSync } from "../web/mission-sync.js";
 import { mergePlans } from "../web/plan-sync.js";
-import { followContract } from "../web/runs.js";
+import { followContract, splitMission } from "../web/runs.js";
 import { haulServer } from "./hauls-server.mjs";
 
 const copy = (value) => JSON.parse(JSON.stringify(value));
@@ -137,6 +137,43 @@ test("a haul that is freed on one device and ticked on another keeps both", () =
   assert.deepEqual(merge(merged, removed, merged), { ...removed, splits: {}, hauls: {} });
 });
 
+test("what was done on a part that one device only kept isn't brought to the claim under which another goes on", () => {
+  const { server, sent } = community();
+  const haul = server.post("a1", sent(whole(), ["p1"]));
+  const [{ id: part, claim }] = haul.parts;
+  server.seats("a1", haul.id, part, { claim, seats: 1 });
+  const crewed = (holder) => server.join("b2", haul.id, part, { role: "loading", holder });
+  const phone = into(plan(), crewed("a1"), "b2", "x");
+  phone.missions[0].pickups[0].completed = true;
+  const keeps = write(phone, dropPart(read(phone), haul.id, part, { keep: true }));
+  server.free("a1", haul.id, part);
+  const next = server.claim("c3", haul.id, part).parts[0].claim;
+  server.seats("c3", haul.id, part, { claim: next, seats: 1 });
+  const computer = into(plan(), crewed("c3"), "b2", "y");
+  for (const other of [phone, keeps]) for (const merged of [merge(plan(), computer, other), merge(plan(), other, computer)]) {
+    const [mission, ...rest] = merged.missions;
+    assert.equal(rest.length, 0);
+    if (other === keeps || mission.haul.claim === next) assert.deepEqual([mission.haul.claim, mission.kept, mission.pickups[0].completed], [next, undefined, false]);
+    else assert.equal(mission.pickups[0].completed, true, "the claim and its marks stay together");
+  }
+  // The same if the other device has made trips of it.
+  const trips = structuredClone(computer);
+  const [mission] = trips.missions;
+  mission.pickups[0].cargo = mission.deliveries[0].cargo = [{ commodity: "Quartz", amount: 64, unit: "SCU" }];
+  let ids = 0;
+  const { parts } = splitMission(mission, null, 32, () => "trip" + ++ids);
+  Object.assign(trips, { missions: parts, splits: { [mission.id]: mission } });
+  for (const inGame of [false, true]) {
+    if (inGame) phone.missions[0].pickups[0].loggedComplete = true;
+    for (const merged of [merge(plan(), trips, phone), merge(plan(), phone, trips)]) {
+      assert.deepEqual(merged.missions.map(({ haul, pickups }) => [haul.claim, Boolean(pickups[0].completed)]), parts.map(() => [next, inGame]));
+    }
+  }
+  // The game's word counts under any claim.
+  keeps.missions[0].pickups[0].loggedComplete = true;
+  assert.equal(merge(plan(), computer, keeps).missions[0].pickups[0].completed, true);
+});
+
 /** Numbers that look random and are the same for a seed on every computer. */
 function randomSource(seed) {
   let state = seed * 2654435761 >>> 0 || 1;
@@ -158,11 +195,21 @@ function simulate(seed) {
   const club = haulServer();
   const me = "a1";
   let ids = 0;
+  let gone = 0;
   const newId = () => "id" + random.below(1000) + "-" + ++ids;
   const importer = createMissionSync({ cargoLocations: LOCATIONS, newId });
   const logged = [];
   const ended = [];
   const removed = new Set();
+  // Which stops may be done on a part that the player flies along on: those that the community once had as done for the
+  // same claim, and those that they ticked themselves, on it or on the whole contract.
+  const may = new Set();
+  const mark = (...what) => may.add(JSON.stringify(what));
+  const told = () => {
+    for (const { parts } of club.hauls.values()) for (const part of parts) {
+      for (const key of ["pickups", "deliveries"]) for (const { done, place: { id } } of part[key]) if (done) mark(part.claim, key, id);
+    }
+  };
   let shared = plan([], { hauls: undefined });
   const devices = ["computer", "tab", "phone", ...(older ? ["older"] : [])].map((name) => ({ name, base: copy(shared), plan: copy(shared), heard: null, merge: name === "older" ? older : mergePlans }));
   const send = (device) => {
@@ -209,8 +256,11 @@ function simulate(seed) {
       if (!mission) return;
       device.plan = copy(device.plan);
       const target = device.plan.missions.find(({ id }) => id === mission.id);
-      const next = target.pickups.find(({ completed }) => !completed) ?? target.deliveries.find(({ completed }) => !completed);
-      if (next) next.completed = true;
+      const key = target.pickups.some(({ completed }) => !completed) ? "pickups" : "deliveries";
+      const next = target[key].find(({ completed }) => !completed);
+      if (!next) return;
+      next.completed = true;
+      mark(target.contract ?? target.log?.id, key, next.location);
     },
     post(device) {
       const mission = random.pick(device.plan.missions.filter((it) => postReason(it) === "" && !wholeQuestion(read(device.plan), it)));
@@ -235,22 +285,33 @@ function simulate(seed) {
       removed.delete(haul.id + part.id);
       change(device, putParts(read(device.plan), answer, { me, server: club.server, newId, parts: [part.id] }).plan);
     },
-    others() {
-      const haul = random.pick(open());
-      const part = haul && random.pick(haul.parts);
+    others(device) {
+      // Mostly what the player has to do with, or nothing would come of it.
+      const flown = device.plan.missions.flatMap((it) => partOf(it) ? [partOf(it)] : []);
+      const all = open().flatMap((haul) => haul.parts.map((part) => [haul, part]));
+      const near = all.filter(([{ id }, part]) => flown.some((it) => it.id === id && it.part === part.id));
+      const [haul, part] = random.pick(near.length && random.chance(0.7) ? near : all) ?? [];
       if (!part) return;
       attempt(() => {
-        if (part.holder?.id === "a1") return club.free("b2", haul.id, part.id);
+        // Whoever has it next has another claim.
+        if (part.holder?.id === "a1" || part.holder && random.chance(0.4)) return club.free("b2", haul.id, part.id);
         // Their parts have room for a crew, and now and then somebody is removed from one.
-        const { claim } = club.claim("b2", haul.id, part.id).parts.find(({ id }) => id === part.id);
+        const { claim, pickups, deliveries } = club.claim("b2", haul.id, part.id).parts.find(({ id }) => id === part.id);
+        if (random.chance(0.4)) club.progress("b2", haul.id, part.id, { claim, pickups: pickups.map(() => random.chance(0.6)), deliveries: deliveries.map(() => false) });
         return random.chance(0.2) ? club.unseat("b2", haul.id, part.id, me, claim) : club.seats("b2", haul.id, part.id, { claim, seats: 2 });
       });
     },
     crew(device) {
-      const [haul, part] = random.pick(open().flatMap((haul) => haul.parts.filter(({ seats }) => seats).map((part) => [haul, part]))) ?? [];
+      const all = open().flatMap((haul) => haul.parts.filter(({ seats }) => seats).map((part) => [haul, part]));
+      const before = all.filter(([{ id }, part]) => device.plan.missions.some((it) => partOf(it)?.id === id && partOf(it).part === part.id));
+      const [haul, part] = random.pick(before.length ? before : all) ?? [];
       if (!part || !isComputer(device)) return;
       const answer = attempt(() => club.join(me, haul.id, part.id, { role: "loading", holder: part.holder.id }));
-      if (answer && random.chance(0.7)) change(device, putParts(read(device.plan), answer, { me, server: club.server, newId, parts: [part.id] }).plan);
+      if (!answer || random.chance(0.3)) return;
+      const { claim } = answer.parts.find(({ id }) => id === part.id);
+      // They may still have it from before, under another claim.
+      if (device.plan.missions.some((it) => partOf(it)?.id === haul.id && partOf(it).part === part.id && partOf(it).claim !== claim)) gone++;
+      change(device, putParts(read(device.plan), answer, { me, server: club.server, newId, parts: [part.id] }).plan);
     },
     leave(device) {
       const mission = random.pick(device.plan.missions.filter(({ haul }) => haul?.crew));
@@ -258,6 +319,13 @@ function simulate(seed) {
       const { id, part } = mission.haul;
       attempt(() => club.unseat(me, id, part, me));
       change(device, hasCargoAboard([mission]) ? loseCrew(read(device.plan), id, part) : dropPart(read(device.plan), id, part));
+    },
+    goOn(device) {
+      const mission = random.pick(device.plan.missions.filter((it) => ["again", "joined"].includes(linkState(it))));
+      const haul = mission && isComputer(device) && club.get(me, mission.haul.id);
+      if (!haul || haul.closed_at) return;
+      change(device, putParts(read(device.plan), haul, { me, server: club.server, newId, parts: [mission.haul.part] }).plan);
+      gone++;
     },
     close() {
       const haul = random.pick(open());
@@ -267,7 +335,7 @@ function simulate(seed) {
       const mission = random.pick(device.plan.missions.filter((it) => partOf(it)));
       if (!mission || device.name === "older") return;
       const { id, part } = partOf(mission);
-      const keep = Boolean(mission.haulState) && random.chance(0.6);
+      const keep = Boolean(linkState(mission)) && random.chance(0.6);
       if (!keep) removed.add(id + part);
       change(device, dropPart(read(device.plan), id, part, { keep }));
     },
@@ -281,8 +349,9 @@ function simulate(seed) {
     send,
   };
   for (let step = 0; step < 120; step++) {
-    const name = random.pick([...Object.keys(actions), "send", "send", "follow", "look", "tick"]);
+    const name = random.pick([...Object.keys(actions), "send", "send", "follow", "follow", "follow", "look", "tick", "crew", "crew", "crew", "leave", "others", "others", "others", "goOn", "goOn"]);
     actions[name](random.pick(devices));
+    told();
   }
 
   for (let round = 0; round < 8; round++) {
@@ -315,16 +384,23 @@ function simulate(seed) {
   }
   const along = missions.filter((mission) => partOf(mission)?.crew);
   assert.ok(along.every(({ reward }) => reward == null));
-  return [seen.length, along.length];
+  // The game's log also says it of a contract that ended.
+  for (const mission of along.filter((it) => it.haul && !linkState(it) && !ended.some(({ id }) => id === it.contract))) {
+    for (const key of ["pickups", "deliveries"]) for (const { completed, loggedComplete, location } of mission[key]) {
+      assert.ok(!completed || loggedComplete || [mission.haul.claim, mission.contract].some((it) => may.has(JSON.stringify([it, key, location]))), "nobody did " + key + " at " + location);
+    }
+  }
+  return [seen.length, along.length, gone];
 }
 
 test("devices agree on hauls and never have cargo twice, whatever happens and in whatever order", () => {
   const first = Number(process.env.HAUL_SEED ?? 1);
   const count = Number(process.env.HAUL_RUNS ?? 300);
-  let [flown, crewed] = [0, 0];
+  let [flown, crewed, goneOn] = [0, 0, 0];
   for (let seed = first; seed < first + count; seed++) {
     try {
-      const [parts, along] = simulate(seed);
+      const [parts, along, gone] = simulate(seed);
+      goneOn += gone;
       flown += parts;
       crewed += along;
     } catch (error) {
@@ -332,5 +408,6 @@ test("devices agree on hauls and never have cargo twice, whatever happens and in
     }
   }
   assert.ok(flown > count / 4, "only " + flown + " parts were flown");
+  assert.ok(goneOn > count / 10, "only " + goneOn + " were gone on with");
   assert.ok(crewed > count / 10, "only " + crewed + " of them in a crew");
 });

@@ -1399,9 +1399,9 @@ screen("whoever leaves a crew with cargo aboard keeps the mission until they dec
   await app.press("leave:q1");
   assert.match(app.root.textContent, /Cargo of it is marked as picked up, so it stays in your plan/);
   await app.press("yes0:leave:q1");
-  assert.deepEqual(app.plan.missions.map(({ haulState, pickups }) => [haulState, pickups[0].completed]), [["freed", true]]);
+  assert.deepEqual(app.plan.missions.map(({ crewState, pickups }) => [crewState, pickups[0].completed]), [["freed", true]]);
   await app.wait();
-  assert.equal(app.plan.missions[0].haulState, "freed");
+  assert.equal(app.plan.missions[0].crewState, "freed");
 });
 
 screen("a seat that is gone by then, or a part that changed hands, is told in plain words", async () => {

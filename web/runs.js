@@ -248,7 +248,7 @@ export function joinParts(missions, splits, id) {
 
   // What became of a part of a haul since then is known on the trips.
   if (parts[0].haul || parts[0].kept) {
-    for (const key of ["haul", "kept", "haulState"]) {
+    for (const key of ["haul", "kept", "haulState", "crewState"]) {
       if (parts[0][key]) joined[key] = parts[0][key];
       else delete joined[key];
     }

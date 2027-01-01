@@ -429,7 +429,11 @@ export function postReason(mission, sharesTelemetry = false) {
  * if the player is only in the crew of whoever holds the part. Its `contract` is the
  * game's ID, or one of its own, so that everything of one contract is found and paid once. The plan's `hauls` has a
  * record for each haul: {title, contract, server, pickups, deliveries, posted, original, log, tracked, ended, closed,
- * delivered, paid}. `delivered` is when the community closed it as that, and `paid` that it is among the earnings. */
+ * delivered, paid, reward}. `delivered` is when the community closed it as that, and `paid` that it is among the
+ * earnings. `reward` is what the player typed for a part that they are only in the crew of now.
+ *
+ * What became of a part since is `haulState`, see followNews. If the player is in its crew, it is `crewState` instead:
+ * a page from before there were crews takes such a part for lost, and the two would change the same field for ever. */
 
 /** Which part of which haul a mission flies, or null. */
 export const partOf = (mission) => mission.haul ?? mission.kept ?? null;
@@ -441,6 +445,12 @@ export function partKey(mission) {
 
 /** Whether a player has to do with a part: they hold it, or are in its crew. */
 export const isFlying = (part, me) => part.holder?.id === me || isCrew(part, me);
+
+/** What became of a part in the plan, if anything. */
+export const linkState = ({ haul, haulState, crewState }) => haul && (crewState ?? (haul.crew ? null : haulState)) || null;
+
+/** Whether the player only flies along on a mission, also if they had the part themselves before. */
+export const isAlong = (mission) => Boolean(partOf(mission)?.crew) || linkState(mission) === "joined";
 
 const flying = (missions, id) => missions.filter((mission) => partOf(mission)?.id === id);
 const isIn = (missions, id, part) => missions.some((mission) => partOf(mission)?.id === id && partOf(mission).part === part);
@@ -648,6 +658,18 @@ export function tidyHauls(plan) {
 }
 
 /**
+ * A part's mission with what is done as the community has it. Others may have marked what it says, or for another holder
+ * of the part, and that isn't the player's to tell. What their own game says is.
+ */
+function asTold(mission, part) {
+  const told = stopsFromPart(part);
+  return { ...mission, ...Object.fromEntries(ROLES.map(([, key]) => [key, (mission[key] ?? []).map(({ tickAgain, ...stop }) => {
+    const theirs = told[key].find(({ location }) => location === stop.location);
+    return { ...stop, completed: Boolean(theirs?.completed || stop.completed && isDoneInGame(mission, stop)) };
+  })])) };
+}
+
+/**
  * Put the parts that the player holds, or is in the crew of, into the plan, and take out the whole contract. `plan` is {missions, splits,
  * hauls, dismissed}, `parts` limits it to some of them, and `original` is the mission they were made from.
  * `force` also takes out a whole mission with cargo aboard that isn't in the parts, once the player said so. One that
@@ -671,18 +693,34 @@ export function putParts(plan, haul, { me, server, newId, parts = null, original
   const added = [];
   let missions = next.missions;
   let splits = next.splits;
-  const link = ({ kept, haulState, reward, ...mission }, { id, claim, holder }) => holder?.id === me ?
-    { ...mission, ...(reward != null && { reward }), haul: { id: haul.id, part: id, claim, server } } :
-    // The reward is for whoever the game pays, and not for the crew.
-    { ...mission, haul: { id: haul.id, part: id, claim, server, crew: true } };
+  const link = ({ kept, haulState, crewState, reward, ...mission }, { id, claim, holder }) => {
+    if (holder?.id !== me) {
+      // The reward is for whoever the game pays, and not for the crew. They may still get the part themselves.
+      if (reward != null) record.reward = reward;
+      return { ...mission, haul: { id: haul.id, part: id, claim, server, crew: true } };
+    }
+    return { ...mission, ...(reward != null && { reward }), haul: { id: haul.id, part: id, claim, server } };
+  };
   for (const { part, index } of held) {
     if (isIn(missions, haul.id, part.id)) {
-      const relink = (mission) => partOf(mission)?.id === haul.id && partOf(mission).part === part.id ? link(mission, part) : mission;
+      const isOfPart = (mission) => partOf(mission)?.id === haul.id && partOf(mission).part === part.id;
+      const holds = part.holder?.id === me;
+      // Marks belong to a claim. Only who has the part again after having had it goes on with their own. What became of a
+      // part is only known on its trips, and not on the whole of it.
+      const goesOn = missions.filter(isOfPart).every((mission) => {
+        const was = partOf(mission);
+        return holds ? !was.crew : was.claim === part.claim && !linkState(mission);
+      });
+      const relink = (mission) => {
+        if (!isOfPart(mission)) return mission;
+        const linked = link(holds && partOf(mission).crew ? { ...mission, reward: mission.reward ?? record.reward } : mission, part);
+        return goesOn ? linked : asTold(linked, part);
+      };
       missions = missions.map(relink);
       splits = Object.fromEntries(Object.entries(splits ?? {}).map(([key, mission]) => [key, relink(mission)]));
     } else {
       added.push({
-        ...link({ id: newId(), title: partTitle(haul, index), ...stopsFromPart(part), reward: source?.reward }, part),
+        ...link({ id: newId(), title: partTitle(haul, index), ...stopsFromPart(part), reward: source?.reward ?? (part.holder?.id === me ? record.reward : null) }, part),
         included: true, followObjective: false, contract, ...(source?.run ? { run: source.run } : {}),
       });
     }
@@ -714,7 +752,7 @@ export function dropPart(plan, id, part, { keep = false } = {}) {
   if (keep) {
     const loosen = (mission) => {
       if (!matches(mission)) return mission;
-      const { haul, haulState, ...rest } = mission;
+      const { haul, haulState, crewState, ...rest } = mission;
       const { server = null, crew } = partOf(mission);
       return { ...rest, kept: { id, part, server, ...(crew && { crew }) } };
     };
@@ -728,7 +766,7 @@ export function dropPart(plan, id, part, { keep = false } = {}) {
 
 /** Keep a part in the plan that the player has just left the crew of, until they decide about it. */
 export const loseCrew = (plan, id, part) => ({
-  ...plan, missions: plan.missions.map((mission) => mission.haul?.id === id && mission.haul.part === part ? { ...mission, haulState: "freed" } : mission),
+  ...plan, missions: plan.missions.map((mission) => mission.haul?.id === id && mission.haul.part === part ? { ...mission, crewState: "freed" } : mission),
 });
 
 /** Whether cargo of a part is on the player's ship, as far as the plan knows. */
@@ -791,15 +829,27 @@ export function followNews(plan, news, newId, before = news) {
     // One that was put back once is only posted again by the player.
     if (whole && !whole.mission.postKey) next = putParts(next, haul, { me: news.me, server: news.server, newId, original: whole.mission, log: haul.contract.id, force: false }).plan;
   }
+  const back = new Map(); // Parts whose crew the player is in again, as the community has them.
   const missions = next.missions.map((mission) => {
     if (!mission.haul || mission.haul.server !== news.server) return mission;
     const state = partState(mission.haul, news);
-    if (state === undefined || state === (mission.haulState ?? null)) return mission;
+    if (state === undefined || state === linkState(mission)) return mission;
     if (state && (before?.state !== "ready" || before.server !== news.server || partState(mission.haul, before) !== state)) return mission;
-    const { haulState, ...rest } = mission;
-    return state ? { ...rest, haulState: state } : rest;
+    const { crewState, ...rest } = mission;
+    if (mission.haul.crew || state === "joined") {
+      if (state) return { ...rest, crewState: state };
+      const part = news.mine.find(({ id }) => id === mission.haul.id).parts.find(({ id }) => id === mission.haul.part);
+      back.set(partKey(mission), part);
+      return asTold(rest, part);
+    }
+    const { haulState, ...linked } = rest;
+    return state ? { ...linked, haulState: state } : linked;
   });
   if (missions.some((mission, index) => mission !== next.missions[index])) next = { ...next, missions };
+  if (back.size) {
+    next = { ...next, splits: Object.fromEntries(Object.entries(next.splits ?? {}).map(([id, whole]) =>
+      [id, back.has(partKey(whole)) ? asTold(whole, back.get(partKey(whole))) : whole])) };
+  }
   for (const [id, record] of Object.entries(next.hauls ?? {})) {
     if (record.server !== news.server) continue;
     const outcome = closedAs(id, news);
@@ -813,7 +863,7 @@ export function followNews(plan, news, newId, before = news) {
 }
 
 /** Whether it is the game, and not only the player, that says a stop is done. */
-const isDoneInGame = (mission, stop) => isLogged(stop) || mission.log?.ended === "complete";
+export const isDoneInGame = (mission, stop) => isLogged(stop) || mission.log?.ended === "complete";
 
 /** Whether a stop is still to be marked again, see followMarks. */
 export const isTickDue = (plan, server) => [...plan.missions, ...Object.values(plan.splits ?? {})]
@@ -875,7 +925,10 @@ function closedAs(id, { mine, open, closed }) {
   return !haul ? "gone" : !haul.closed_at ? "" : haul.outcome === "delivered" ? "delivered" : "cancelled";
 }
 
-/** What became of a part: null while the player has it or is in its crew, undefined when that isn't known. */
+/**
+ * What became of a part: null while the player has it or is in its crew as the plan says, "again" if they have it under
+ * another claim, and "joined" if they are in the crew of another holder. Undefined when it isn't known.
+ */
 function partState({ id, part, claim }, news) {
   const outcome = closedAs(id, news);
   if (outcome) return outcome;
@@ -884,12 +937,14 @@ function partState({ id, part, claim }, news) {
   // Every open haul with a part of the player's, or one whose crew they are in, is among theirs.
   if (!haul) return open.some((it) => it.id === id && (it.mine > 0 || it.crewed > 0)) ? undefined : "freed";
   const held = haul.parts.find((it) => it.id === part);
-  return !held || !isFlying(held, me) ? "freed" : held.claim === claim ? null : "again";
+  return !held || !isFlying(held, me) ? "freed" : held.claim === claim ? null : held.holder?.id === me ? "again" : "joined";
 }
 
+const UNSEEN = " Nobody sees what you do here until you go on with it.";
 const STATES = {
   freed: "This part of the haul was freed, so somebody else can claim it now.",
-  again: "This part was freed and you hold it again. Nobody sees what you do here until you go on with it.",
+  again: "This part was freed and you hold it again." + UNSEEN,
+  joined: "You're in the crew of this part now." + UNSEEN,
   delivered: "The haul was closed as delivered.",
   cancelled: "The haul was cancelled.",
   gone: "The haul isn't in the community any more.",
@@ -898,7 +953,8 @@ const STATES = {
 const CREW_STATES = {
   ...STATES,
   freed: "You aren't in the crew of this part any more.",
-  again: "You're in the crew of this part again. Nobody sees what you do here until you go on with it.",
+  again: "You hold this part yourself now." + UNSEEN,
+  joined: "You're in the crew of this part again." + UNSEEN,
 };
 
 /** That cargo of a part is aboard. With a crew, it may be somebody else who marked it. */
@@ -906,10 +962,14 @@ export const aboardText = (crewed) => crewed ? "Cargo of it is marked as picked 
 
 /** What the player has to know about a part in the plan, if anything. */
 export function partNote(mission) {
-  const text = mission.haul && (mission.haul.crew ? CREW_STATES : STATES)[mission.haulState];
-  if (!text || mission.haulState === "delivered" && allDone(mission)) return "";
+  const state = linkState(mission);
+  const text = state && (mission.haul.crew ? CREW_STATES : STATES)[state];
+  if (!text || state === "delivered" && allDone(mission)) return "";
   const aboard = hasCargoAboard([mission]) ? " " + aboardText(mission.haul.crew) + "." : "";
-  return text + aboard + (mission.haulState === "again" ? "" : " Keep it in your plan if you still fly it.");
+  const goesOn = state === "again" || state === "joined";
+  // See putParts.
+  const told = goesOn && (mission.haul.crew || state === "joined") && stopsOf(mission).some(({ completed }) => completed) ? " Its stops are marked as in the community then." : "";
+  return text + aboard + told + (goesOn ? "" : " Keep it in your plan if you still fly it.");
 }
 
 /** Whether one of the game's whole contracts could be a haul that has another ID, or none. */
@@ -1010,14 +1070,14 @@ export function haulsToClose(plan, news) {
 
 /** What a haul of the player's own earns as: the mission it was made from, under the same ID as if it was put back. */
 function postedWhole(plan, id) {
-  const { original, log } = plan.hauls[id];
+  const { original, log, reward: saved } = plan.hauls[id];
   // Its parts show the reward, so it can have been corrected in one of them.
-  const reward = flying(plan.missions, id).map((mission) => mission.reward).find((typed) => typed != null && typed !== original.reward) ?? original.reward;
+  const reward = flying(plan.missions, id).map((mission) => mission.reward).find((typed) => typed != null && typed !== original.reward) ?? saved ?? original.reward;
   return { id: original.id, title: original.title, reward, ...(log && { log: { id: log } }) };
 }
 
 /** What is told of a mission's reward. The game pays a contract as a whole, whoever flies which part or trip of it. */
-export const rewardText = (mission) => mission.reward ? formatAmount(mission.reward) + " aUEC" + (mission.part || partOf(mission) ? " for the whole contract" : "") : "";
+export const rewardText = (mission) => mission.reward && !isAlong(mission) ? formatAmount(mission.reward) + " aUEC" + (mission.part || partOf(mission) ? " for the whole contract" : "") : "";
 
 const missionIds = (missions) => missions.map(({ id }) => id);
 
@@ -1028,7 +1088,7 @@ function isAllOfIt(plan, id) {
 }
 
 /** Whether the player only flew along, in the crew of a haul that isn't theirs. */
-const isOnlyCrew = (plan, mission) => Boolean(partOf(mission)?.crew) && !isPosted(plan, partOf(mission).id);
+const isOnlyCrew = (plan, mission) => isAlong(mission) && !isPosted(plan, partOf(mission).id);
 
 /** Missions that the player has just finished by hand. Contracts from the game wait for the game to close them. */
 export function payFinished(plan, earnings, ids, at) {
@@ -1127,24 +1187,35 @@ const capital = (text) => text[0].toUpperCase() + text.slice(1);
 /** Whether the player was in the crew of a part without holding it, and now has nothing to do with it. */
 const lostSeat = (part, next, me) => isCrew(part, me) && part.holder?.id !== me && !(next && isFlying(next, me));
 
+/** What the player can do to a haul that would be news if others did it. A part is given back or freed by either. */
+export const ownDoing = {
+  close: (haul) => "close " + haul,
+  free: (haul, part) => "free " + haul + " " + part,
+  unseat: (haul, part, account) => "unseat " + haul + " " + part + " " + account,
+};
+
 const canCompare = (before, after) => before?.state === "ready" && after?.state === "ready" && before.me === after.me && before.server === after.server;
 
 /** Open hauls whose crew the player isn't in any more. The news says nothing else about them, so why has to be looked up. */
-export const lostCrews = (before, after) => !canCompare(before, after) ? [] : before.mine.filter((haul) => !haul.closed_at && closedAs(haul.id, after) === "" &&
-  !after.mine.some(({ id }) => id === haul.id) && haul.parts.some((part) => lostSeat(part, null, after.me))).map(({ id }) => id);
+export const lostCrews = (before, after, own = new Set()) => !canCompare(before, after) ? [] : before.mine.filter((haul) => !haul.closed_at && closedAs(haul.id, after) === "" &&
+  !after.mine.some(({ id }) => id === haul.id) && haul.parts.some((part) => lostSeat(part, null, after.me) && !own.has(ownDoing.unseat(haul.id, part.id, after.me)))).map(({ id }) => id);
 
 /**
  * What others did with the hauls that concern the player, in words, from two answers after each other. `newest(id)` is
- * the newest that is known of a haul, for those in lostCrews.
+ * the newest that is known of a haul, for those in lostCrews. `own` is what the player did there themselves, see ownDoing.
  */
-export function haulNews(before, after, newest = () => null) {
+export function haulNews(before, after, newest = () => null, own = new Set()) {
   if (!canCompare(before, after)) return [];
   const { me } = after;
   return before.mine.filter((haul) => !haul.closed_at).flatMap((was) => {
     const posted = was.poster?.id === me;
-    const holds = was.parts.some(({ holder }) => holder?.id === me);
+    const freed = ({ id }) => own.has(ownDoing.free(was.id, id));
+    const holds = was.parts.some((part) => part.holder?.id === me && !freed(part));
+    /** Whether somebody else ended the player's seat. */
+    const unseatedBy = (part, next) => lostSeat(part, next, me) && !freed(part) && !own.has(ownDoing.unseat(was.id, part.id, me));
     const outcome = closedAs(was.id, after);
     if (outcome === "gone") return ["The haul " + was.title + " isn't there any more."];
+    if (outcome && own.has(ownDoing.close(was.id))) return [];
     if (outcome) return ["The haul " + was.title + (outcome === "delivered" ? " was delivered." : " was cancelled.")];
     const several = was.parts.length > 1;
     /** They may have left on another device, so nobody is named. */
@@ -1158,26 +1229,26 @@ export function haulNews(before, after, newest = () => null) {
       const seen = newest(was.id);
       const parts = seen?.version > was.version ? seen.parts : [];
       return [...holds ? ["Your part of " + was.title + " was freed."] : [],
-        ...was.parts.flatMap((part, index) => lostSeat(part, null, me) ? [unseated(part, parts.find(({ id }) => id === part.id), index)] : [])];
+        ...was.parts.flatMap((part, index) => unseatedBy(part, null) ? [unseated(part, parts.find(({ id }) => id === part.id), index)] : [])];
     }
     return was.parts.flatMap((part, index) => {
       const next = now.parts.find(({ id }) => id === part.id);
       if (!next) return [];
       const name = (several ? "part " + (index + 1) + " of " : "") + was.title;
-      if (part.holder?.id === me) {
+      if (part.holder?.id === me && !(next.holder?.id !== me && freed(part))) {
         if (next.holder?.id !== me) return ["Your " + (several ? name : "part of " + name) + " was freed."];
         // With another claim, the part was given up and claimed anew, and that has a crew of its own.
         if (next.claim !== part.claim) return [];
         const others = (crew, than) => (crew ?? []).filter(({ id }) => !than?.some((it) => it.id === id));
         return [
           ...others(next.crew, part.crew).map(({ name: who, role }) => who + " joined your crew for " + name + " (" + roleText(role).toLowerCase() + ")."),
-          ...others(part.crew, next.crew).map(({ name: who }) => who + " isn't in your crew for " + name + " any more."),
+          ...others(part.crew, next.crew).filter(({ id }) => !own.has(ownDoing.unseat(was.id, part.id, id))).map(({ name: who }) => who + " isn't in your crew for " + name + " any more."),
         ];
       }
-      if (lostSeat(part, next, me)) return [unseated(part, next, index)];
+      if (unseatedBy(part, next)) return [unseated(part, next, index)];
       if (!posted || next.holder?.id === me) return [];
       if (next.holder && next.holder.id !== part.holder?.id) return [next.holder.name + " claimed " + name + "."];
-      if (part.holder && !next.holder) return [capital(name) + " is free again."];
+      if (part.holder && !next.holder) return freed(part) ? [] : [capital(name) + " is free again."];
       if (next.holder && partProgress(next) === "delivered" && partProgress(part) !== "delivered") return [next.holder.name + " delivered " + name + "."];
       return [];
     });
@@ -1212,14 +1283,16 @@ export function fitProblem(ship, part) {
 const wantedPlaces = (part, key) => part[key].filter(({ done }) => !done).map(({ place }) => place.id);
 
 /**
- * How a part goes with the route: {extra} with the places that it adds, which are none or one, or {here: true} if nothing
- * is planned and it is picked up where the player is. Null if it is further away than that.
+ * How a part goes with the route: {here, extra}, where `extra` lists the places that it adds, which are none or one, and
+ * `here` tells that something is picked up where the player is, which is no extra stop. If nothing is planned, that has
+ * to be so for all of it. Null if it is further away than that.
  */
 function wayTo(part, { start, end, stops }) {
   const [from, to] = [wantedPlaces(part, "pickups"), wantedPlaces(part, "deliveries")];
   if (!stops.size) return from.length && from.every((id) => id === start) ? { here: true, extra: [] } : null;
-  const extra = [...new Set([...from.filter((id) => !stops.has(id)), ...to.filter((id) => !stops.has(id) && id !== end)])];
-  return extra.length < 2 ? { here: false, extra } : null;
+  const here = from.some((id) => id === start && !stops.has(id));
+  const extra = [...new Set([...from.filter((id) => !stops.has(id) && id !== start), ...to.filter((id) => !stops.has(id) && id !== end)])];
+  return extra.length < 2 ? { here, extra } : null;
 }
 
 /** Whether the plan seems to have the whole contract of a part already. Its stops are on the route for that reason only. */

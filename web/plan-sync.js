@@ -3,7 +3,7 @@
  * based on an older revision, so the device that is behind merges first and then sends the result.
  */
 
-import { coveredContracts, partKey, partOf, tidyHauls } from "./hauls.js";
+import { coveredContracts, isDoneInGame, partKey, partOf, tidyHauls } from "./hauls.js";
 
 const MAX_EARNINGS = 500;
 const STOP_LISTS = ["pickups", "deliveries"];
@@ -140,13 +140,37 @@ function mergeLog(base, mine, theirs) {
 
 /** Merge two copies of a mission. Without a base they were added separately, so everything is kept. */
 function mergeMission(base, mine, theirs) {
-  return mergeRecord(base, mine, theirs, (before, here, there, key) => {
+  const merged = mergeRecord(base, mine, theirs, (before, here, there, key) => {
     if (STOP_LISTS.includes(key)) return mergeStops(before, here, there);
     if (key === "log") return mergeLog(before, here, there);
     // Imported missions start off the route, so only a player can have put one on it.
     if (key === "included" && !base && (here === false) !== (there === false)) return true;
     return choose(before, here, there);
   });
+  return marksOfClaim(merged, mine, theirs);
+}
+
+/**
+ * What is done on a part that the player flies along on, or did, belongs to the claim it is linked to. So if another
+ * copy has another claim, or is only kept, its marks aren't taken over. What the game said is.
+ */
+function isOtherClaim(...missions) {
+  const links = missions.map(partOf);
+  return links.every(Boolean) && links.some(({ crew }) => crew) && links[0].claim !== links[1].claim;
+}
+
+function marksOfClaim(merged, mine, theirs) {
+  if (!merged.haul || !isOtherClaim(mine, theirs)) return merged;
+  const { kept, ...mission } = merged;
+  const source = same(merged.haul, mine.haul) ? mine : theirs;
+  for (const key of STOP_LISTS) {
+    mission[key] = (merged[key] ?? []).map((stop) => {
+      const own = source[key]?.find(({ location }) => location === stop.location);
+      const completed = Boolean((own ?? stop).completed || stop.completed && [mine, theirs].some((mission) => isDoneInGame(mission, stop)));
+      return completed === Boolean(stop.completed) ? stop : { ...stop, completed };
+    });
+  }
+  return mission;
 }
 
 /** Group items that belong together, as sets of the items' positions. */
@@ -336,11 +360,18 @@ function finishedStops(missions) {
   }));
 }
 
+/** A mission with only what the game said is done. */
+const onlyInGame = (mission) => ({
+  ...mission,
+  ...Object.fromEntries(STOP_LISTS.filter((key) => mission[key]).map((key) => [key, mission[key].map((stop) =>
+    ({ ...stop, completed: Boolean(stop.completed && isDoneInGame(mission, stop)) }))])),
+});
+
 /** Finish the stops of these missions that another version of the same cargo finished since the base. */
 function carryFinished(missions, other, base) {
-  const finished = finishedStops(other);
   const before = finishedStops(base);
   return missions.map((mission) => {
+    const finished = finishedStops(other.map((copy) => isOtherClaim(mission, copy) ? onlyInGame(copy) : copy));
     // A stop that was finished here and no longer is has been undone on purpose.
     const undone = finishedStops(base.filter(({ id }) => id === mission.id));
     const carries = (key, { location }) =>

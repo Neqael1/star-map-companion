@@ -21,7 +21,7 @@ import { changePage, createAside, createBoard } from "/board.js";
 import { describePlanner, rememberError, reportProblem, updateProblem } from "/feedback.js";
 import { updateNews } from "/update-news.js";
 import {
-  aboardText, answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, loggedDefinition, partNote, partOf, payDelivered, payEnded, payFinished, payMarked, postKey, postReason, rewardText, stopsFromPart, tidyHauls, wholeQuestion,
+  aboardText, answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, isAlong, linkState, loggedDefinition, partNote, partOf, payDelivered, payEnded, payFinished, payMarked, postKey, postReason, rewardText, stopsFromPart, tidyHauls, wholeQuestion,
 } from "/hauls.js";
 
 const $ = (id) => document.getElementById(id);
@@ -1196,7 +1196,7 @@ function removePart(mission, said) {
  * it may not know that the part is done, or null.
  */
 function removalQuestion(mission) {
-  if (!mission.haul || mission.haulState || mission.log?.ended) return null;
+  if (!mission.haul || linkState(mission) || mission.log?.ended) return null;
   // Trips count together, so the last one that is done doesn't finish the part by itself.
   if (!tripsOfPart(mission).every(stopsDone)) return "back";
   // Only the computer knows what was sent.
@@ -1296,7 +1296,7 @@ function wholeChoice(mission, { haul, title, stray }) {
 function lostChoice(mission) {
   const { id, part } = mission.haul;
   const actions = element("div", "", "place-choice");
-  if (mission.haulState === "again") {
+  if (["again", "joined"].includes(linkState(mission))) {
     if (hauls?.isMine(mission.haul)) actions.append(controlButton("Go on with it", "goon", () => {
       hauls.goOn(mission.haul).then(() => toast("The community sees your progress again"), (error) => toast(error.message));
     }));
@@ -1799,7 +1799,7 @@ function openMissionDialog() {
 function editMission(mission) {
   editingMission = mission;
   // What the contract pays isn't the crew's.
-  $("mission-reward-field").hidden = Boolean(partOf(mission)?.crew);
+  $("mission-reward-field").hidden = isAlong(mission);
   $("mission-title").value = mission.title;
   $("mission-reward").value = formatAmount(mission.reward ?? null);
   for (const role of CARGO_ROLES) {

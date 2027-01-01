@@ -121,14 +121,14 @@ test("everybody can do only what is theirs to do in a crew", () => {
   const haul = { poster: person("c3"), closed_at: null };
   const held = part("q", "a1", { seats: 2, crew: [["b2", "loading"]] });
   const choices = (it, me, manage = false) => partChoices(haul, it, { me, manage }).join(" ");
-  assert.equal(choices(held, "a1"), "mark back seats");
+  assert.equal(choices(held, "a1"), "mark back crew seats");
   assert.equal(choices(held, "b2"), "mark role leave");
   assert.equal(choices(held, "c3"), "join free", "the poster is a member like any other");
   assert.equal(choices({ ...held, seats: 1 }, "d4"), "", "no seat is open");
   const delivered = { ...held, pickups: [{ done: true }], deliveries: [{ done: true }] };
   assert.equal(choices(delivered, "d4"), "");
-  assert.equal(choices(delivered, "b2"), "mark", "only to undo a mistake");
-  assert.equal(choices(delivered, "a1"), "mark back");
+  assert.equal(choices(delivered, "b2"), "mark role leave", "the haul is still open");
+  assert.equal(choices(delivered, "a1"), "mark back crew", "only no seats to offer");
   assert.equal(partChoices({ ...haul, closed_at: 5 }, held, { me: "b2" }).length, 0);
 });
 
@@ -264,4 +264,72 @@ screen("who may free a part is told that its crew goes with it", async () => {
   const page = await opened("c3", [part("q1", "b2", { seats: 1, crew: [["a1", "flying"]] })]);
   await page.press("free:q1");
   assert.match(page.question(), /Bo loses it.* One person in their crew loses their seat\./);
+});
+
+/** Both stops of a part are done, as another one of the crew marks them. The haul stays open. */
+function deliver(page, at = 0) {
+  for (const it of [...page.haul.parts[at].pickups, ...page.haul.parts[at].deliveries]) it.done = true;
+  page.haul.version++;
+}
+
+screen("a delivered part of an open haul keeps its crew, which can be seen to", async () => {
+  const page = await opened("a1", [part("q1", "a1", { seats: 2, crew: [["b2", "flying"]] }), part("q2", null)]);
+  await page.press("remove:q1:b2");
+  deliver(page);
+  await page.wait();
+  assert.equal(page.question(), "Remove Bo from your crew? They can't come back to part 1 while you have it.");
+  assert.equal(page.key("seats:q1"), null);
+  await page.press("yes0:remove:q1:b2");
+  assert.equal(page.said(), "Bo isn't in your crew any more.");
+  const mate = await opened("b2", [part("q1", "a1", { seats: 1, crew: [["b2", "flying"]] }), part("q2", null)]);
+  deliver(mate);
+  await mate.wait();
+  assert.ok(mate.key("role:q1"));
+  await mate.press("leave:q1");
+  assert.equal(mate.said(), "You left the crew of part 1.");
+});
+
+screen("seats that are sent a while after they were chosen leave an open question alone", async () => {
+  const page = await opened("a1", [part("q1", "a1", { seats: 1, crew: [["b2", "flying"]] })]);
+  page.choose("seats:q1", "3");
+  await page.press("remove:q1:b2");
+  await page.wait(600);
+  assert.equal(page.changes().length, 1);
+  assert.ok(page.question(), "still asked");
+  assert.equal(document.activeElement, page.key("no:remove:q1:b2"));
+  assert.equal(page.key("seats:q1").value, "3");
+});
+
+screen("seats that are sent later take the keyboard from nowhere", async () => {
+  const page = await opened("a1", [part("q1", "a1", { seats: 1 })]);
+  page.choose("seats:q1", "3");
+  page.key("back:q1").focus();
+  await page.wait(600);
+  assert.equal(page.changes().length, 1);
+  assert.equal(document.activeElement, page.key("back:q1"));
+});
+
+screen("seats that are sent after the player went elsewhere say which haul they were for", async () => {
+  const page = await opened("a1", [part("q1", "a1")]);
+  page.choose("seats:q1", "3");
+  page.hash = "#hauls";
+  page.render();
+  await settled();
+  await page.wait(600);
+  assert.equal(page.changes().length, 1);
+  assert.equal(page.said(), "Metals: 3 seats for crew on this haul.");
+});
+
+screen("seats chosen for two parts are both sent, and none for a part that is given back", async () => {
+  const page = await opened("a1", [part("q1", "a1"), part("q2", "a1")]);
+  page.choose("seats:q1", "2");
+  page.choose("seats:q2", "4");
+  await page.wait(600);
+  await page.wait(600);
+  assert.deepEqual(page.haul.parts.map((it) => it.seats), [2, 4]);
+  page.choose("seats:q1", "5");
+  await page.press("back:q1");
+  await page.press("yes0:back:q1");
+  await page.wait(600);
+  assert.equal(page.said(), "You gave back part 1.");
 });

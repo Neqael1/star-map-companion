@@ -46,15 +46,16 @@ export const looksAfter = (haul, { me, manage }) => !haul.closed_at && (manage |
 
 /**
  * What somebody can do with a part: "claim", "mark" its stops and give it "back", or "free" it. In a crew: "join" it,
- * "mark" its stops, change the "role" there or "leave" it. "seats" is to say how many may come along.
+ * "mark" its stops, change the "role" there or "leave" it. Of one's own part, "crew" is to see to who is in it, and
+ * "seats" to say how many may come along, which a delivered part has no use for.
  */
 export function partChoices(haul, part, who) {
   if (haul.closed_at) return [];
   const state = partProgress(part);
-  if (part.holder?.id === who.me) return !part.claim ? [] : ["mark", "back", ...hasCrew(part) && state !== "delivered" ? ["seats"] : []];
+  if (part.holder?.id === who.me) return !part.claim ? [] : ["mark", "back", ...hasCrew(part) ? ["crew"] : [], ...hasCrew(part) && state !== "delivered" ? ["seats"] : []];
   if (state === "free") return ["claim"];
   const free = part.holder && state !== "delivered" && looksAfter(haul, who) ? ["free"] : [];
-  if (isCrew(part, who.me)) return [...part.claim ? ["mark"] : [], ...state !== "delivered" ? ["role", "leave"] : [], ...free];
+  if (isCrew(part, who.me)) return [...part.claim ? ["mark"] : [], "role", "leave", ...free];
   return [...openSeats(part) ? ["join"] : [], ...free];
 }
 
@@ -111,8 +112,7 @@ export function createHaulBoard({ root, call, recheck, toList }) {
   let board = null; // The list as it was read last.
   let asking = null; // The one question that is open: {key, about}.
   let working = null; // The change that is on its way.
-  let seats = null; // {haul, part, claim, count} that the player has just chosen and that isn't sent yet.
-  let seatTimer;
+  const seats = new Map(); // By part ID: {haul, claim, count, name, timer} that was just chosen and isn't sent yet.
   let crewWanted = false; // Whether only those open hauls are listed that look for crew.
   let latest = 0; // Only the newest answer is shown, so a slow one can't undo a change.
   let trouble = ""; // Why nothing newer is shown, if the last answer didn't come.
@@ -133,7 +133,8 @@ export function createHaulBoard({ root, call, recheck, toList }) {
   function meet(next) {
     if (next === epoch) return;
     if (asking) tell(CHANGED);
-    asking = board = seats = null;
+    asking = board = null;
+    dropSeats();
     known.clear();
     epoch = next;
   }
@@ -178,12 +179,20 @@ export function createHaulBoard({ root, call, recheck, toList }) {
     timer = setTimeout(read, ASK_EVERY);
   }
 
+  /** Forgets a choice of seats that isn't sent yet, or all of them. */
+  function dropSeats(part) {
+    for (const id of part === undefined ? [...seats.keys()] : [part]) {
+      clearTimeout(seats.get(id)?.timer);
+      seats.delete(id);
+    }
+  }
+
   /** Nothing of whoever was signed in before stays, also not in the page. */
   function forget() {
     latest += 1;
     clearTimeout(timer);
-    clearTimeout(seatTimer);
-    working = chosen = epoch = board = asking = seats = null;
+    dropSeats();
+    working = chosen = epoch = board = asking = null;
     crewWanted = false;
     shown = false;
     trouble = "";
@@ -272,7 +281,7 @@ export function createHaulBoard({ root, call, recheck, toList }) {
       };
     }
     const mate = kind === "remove" && part?.crew?.find((it) => it.id === stops);
-    if (mate && choices.includes("seats")) {
+    if (mate && choices.includes("crew")) {
       return {
         about: part.claim, no: "Cancel",
         text: "Remove " + mate.name + " from your crew? They can't come back to " + partName(haul, part) + " while you have it.",
@@ -425,15 +434,9 @@ export function createHaulBoard({ root, call, recheck, toList }) {
     return row;
   }
 
-  /** Who flies along on a part, and for whoever has it, how many may and who doesn't any more. */
-  function crewBox(haul, part, index, question) {
-    if (!hasCrew(part) || !part.holder) return [];
-    const open = haul.closed_at ? 0 : openSeats(part);
+  /** Where the holder of a part says how many may come along. */
+  function seatsLine(haul, part, index, name, open) {
     const { crew } = part;
-    const words = open && !crew.length ? "Crew wanted: " + seatsText(open) : [crew.length && "Crew: " + crewText(part, me), open && seatsText(open)].filter(Boolean).join(". ");
-    if (!partChoices(haul, part, { me, manage }).includes("seats")) return words ? [element("p", words, open && !crew.length ? "crew-wanted" : "haul-crew")] : [];
-    const name = partName(haul, part);
-    const box = element("div", undefined, "haul-crew");
     const line = element("div", undefined, "crew-seats");
     const label = element("label", "Seats for crew");
     const select = element("select");
@@ -447,15 +450,28 @@ export function createHaulBoard({ root, call, recheck, toList }) {
       option.disabled = count < crew.length;
       select.append(option);
     }
-    select.value = String(seats?.haul === haul.id && seats.part === part.id ? seats.count : part.seats);
+    select.value = String(seats.get(part.id)?.count ?? part.seats);
     select.addEventListener("change", () => {
-      seats = { haul: haul.id, part: part.id, claim: part.claim, count: Number(select.value), name };
-      clearTimeout(seatTimer);
-      seatTimer = setTimeout(sendSeats, SEATS_AFTER);
+      clearTimeout(seats.get(part.id)?.timer);
+      seats.set(part.id, { haul: haul.id, claim: part.claim, count: Number(select.value), name, timer: setTimeout(sendSeats, SEATS_AFTER, part.id) });
     });
     line.append(label, select);
     if (open) line.append(element("span", seatsText(open), "note"));
-    box.append(line);
+    return line;
+  }
+
+  /** Who flies along on a part, and for whoever has it, how many may and who doesn't any more. */
+  function crewBox(haul, part, index, question) {
+    if (!hasCrew(part) || !part.holder) return [];
+    const open = haul.closed_at ? 0 : openSeats(part);
+    const { crew } = part;
+    const words = open && !crew.length ? "Crew wanted: " + seatsText(open) : [crew.length && "Crew: " + crewText(part, me), open && seatsText(open)].filter(Boolean).join(". ");
+    const choices = partChoices(haul, part, { me, manage });
+    const maySeat = choices.includes("seats");
+    if (!choices.includes("crew") || !maySeat && !crew.length) return words ? [element("p", words, open && !crew.length ? "crew-wanted" : "haul-crew")] : [];
+    const name = partName(haul, part);
+    const box = element("div", undefined, "haul-crew");
+    if (maySeat) box.append(seatsLine(haul, part, index, name, open));
     if (crew.length) {
       const list = element("ul", undefined, "crew-list");
       list.setAttribute("aria-label", "Your crew on " + name);
@@ -512,18 +528,19 @@ export function createHaulBoard({ root, call, recheck, toList }) {
   /**
    * One at a time. `work(send)` returns what to say, or {ask, said} with the key of a question that has to be
    * answered first. `send` asks the community and takes in the haul that it answers with. `focus` finds the
-   * keyboard's next place.
+   * keyboard's next place. `later` is the haul of a change that is sent a while after it was made: the player may be
+   * busy with something else by then, so an open question and the keyboard stay where they are.
    */
-  async function act(work, focus, claiming = false) {
+  async function act(work, focus, { claiming = false, later = null } = {}) {
     if (working) return;
     const turn = working = {};
-    const where = chosen;
+    const where = later ?? chosen;
     const from = document.activeElement;
     const isThere = (node) => node === document.body || node === from || Boolean(from.dataset.key) && node.dataset.key === from.dataset.key;
     latest += 1; // An answer from before the change would undo it.
     clearTimeout(timer);
     root.setAttribute("aria-busy", "true");
-    tell("");
+    if (!later) tell("");
     // Somebody else may be signed in when an answer comes, or nobody. It isn't for them, and nothing follows from it.
     const isOver = () => working !== turn;
     async function send(...request) {
@@ -549,10 +566,13 @@ export function createHaulBoard({ root, call, recheck, toList }) {
     working = null;
     root.removeAttribute("aria-busy");
     const stayed = shown && chosen === where;
-    const follows = stayed && isThere(document.activeElement); // Unless the player went on to something else.
-    if (stayed) asking = question && { key: question, about: questionFor(known.get(where), question)?.about };
+    // Unless the player went on to something else.
+    const follows = !later && stayed && isThere(document.activeElement);
+    if (!later && stayed) asking = question && { key: question, about: questionFor(known.get(where), question)?.about };
+    const open = asking;
     draw();
-    tell(stayed ? said : (known.get(where)?.title ?? "Haul") + ": " + said);
+    // A question that this has taken away is what has to be said then.
+    if (!(later && open && !asking)) tell(stayed ? said : (known.get(where)?.title ?? "Haul") + ": " + said);
     if (follows && asking) focusQuestion();
     else if (follows) (focus() ?? heading()).focus();
     if (failed?.code === "not_allowed") void recheck(); // Our own rank may have changed.
@@ -594,7 +614,7 @@ export function createHaulBoard({ root, call, recheck, toList }) {
         throw new Error("This part isn't yours. Somebody else may have signed in with this browser.");
       }
       return "You claimed " + partName(haul, part) + ". You can add it to your plan in the app: Community, Hauls, this haul, Add to plan.";
-    }, () => partHeading("claim:" + part.id), true);
+    }, () => partHeading("claim:" + part.id), { claiming: true });
   }
 
   /* Crews */
@@ -640,30 +660,32 @@ export function createHaulBoard({ root, call, recheck, toList }) {
     }, () => partHeading("remove:" + part.id));
   }
 
-  /** Sends the number of seats that was chosen last, once nothing else is on its way. */
-  function sendSeats() {
-    if (!seats) return;
+  /** Sends the number of seats that was chosen last for a part, once nothing else is on its way. */
+  function sendSeats(part) {
+    const choice = seats.get(part);
+    if (!choice) return;
     if (working) {
-      seatTimer = setTimeout(sendSeats, SEATS_AFTER);
+      choice.timer = setTimeout(sendSeats, SEATS_AFTER, part);
       return;
     }
-    const { haul, part, claim, count, name } = seats;
+    const { haul, claim, count, name } = choice;
     void act(async (send) => {
       try {
         await send(path(haul, "parts", part, "seats"), "PUT", { claim, seats: count });
       } finally {
-        if (seats?.haul === haul && seats.part === part && seats.count === count) {
-          seats = null;
+        if (seats.get(part) === choice) {
+          seats.delete(part);
           drawn.delete("haul-parts"); // The list shows what was chosen, which may not be so.
         }
       }
       return count ? plural(count, "seat") + " for crew on " + name + "." : "No seats for crew on " + name + ".";
-    }, () => keyed("seats:" + part));
+    }, null, { later: haul });
   }
 
   /** Gives the player's own part back, or takes it from the member that the question named. */
   function release(haul, part, key, about, said) {
     const isOwn = part.holder.id === me;
+    dropSeats(part.id); // They go with the part.
     void act((send) => insist(send, haul.id, (now) => {
       const held = now.parts.find(({ id }) => id === part.id);
       if (now.closed_at) refuse("haul_closed");

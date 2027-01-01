@@ -104,7 +104,8 @@ export const crewWarning = (count, whose = "your") => !count ? "" : count === 1 
 export function suitedText({ here, extra, fits, goes }, placeName) {
   return [
     here ? "Starts where you are." : extra.length ? "One extra stop: " + placeName(extra[0]) + "." : "All stops are on your route.",
-    fits === null ? "Not all of its cargo is known, so check yourself whether it fits your ship." : goes === true ? "It goes along with what you have planned." : goes === false ? "It needs another run." :
+    fits === null ? "Not all of its cargo is known, so check yourself whether it fits your ship." : goes === true ? "It goes along with what you have planned." : goes === "again" ? "It goes along, but you'd have to come back to a place." :
+      goes === false ? "It needs another run." :
       goes === null ? "Not all cargo in your plan is known, so check yourself whether this fits beside it." : "",
   ].filter(Boolean).join(" ");
 }

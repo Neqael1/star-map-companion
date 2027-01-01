@@ -2026,22 +2026,29 @@ async function checkRun(missions, indices, ship) {
   const sent = indices.toSorted((a, b) => a - b);
   const plan = await post("/api/plan", routeRequest(chosen));
   const stops = plan.stops.map((stop) => ({ ...stop, mission: sent[stop.mission] }));
-  const loading = buildLoadingPlan(ship, cargoLots(chosen).lots, groupVisits(stops, plan.end));
+  const visits = groupVisits(stops, plan.end);
+  const loading = buildLoadingPlan(ship, cargoLots(chosen).lots, visits);
   return {
+    visits: visits.length,
     fits: plan.cargo?.fits !== false && !loading.unassigned.length,
     failed: [...new Set(loading.unassigned.map(({ lot }) => lot.mission))],
   };
 }
 
 /**
- * Whether a free part of a haul can be flown together with what is on the route now. Null if not all cargo there is
- * known. Only the planner on this computer is asked.
+ * Whether a free part of a haul can be flown together with what is on the route now: true, false, or "again" if only by
+ * coming back to a place. Null if not all cargo there is known. Only the planner on this computer is asked.
  */
 async function goesAlong(part) {
   const ship = ships.get(state.ship);
   const missions = [...onRoute(), { id: "free-part", title: "", ...stopsFromPart(part) }];
   if (!ship || cargoLots(missions).unresolved.length) return null;
-  return (await checkRun(missions, missions.flatMap((mission, index) => mission ? [index] : []), ship)).fits;
+  const known = new Set([...routeNow().stops, state.end]);
+  const flown = (list) => checkRun(list, list.flatMap((mission, index) => mission ? [index] : []), ship);
+  const before = state.plan?.visits.length ?? (await flown(onRoute())).visits;
+  const { fits, visits } = await flown(missions);
+  const added = new Set([...part.pickups, ...part.deliveries].map(({ place }) => place.id).filter((id) => !known.has(id)));
+  return fits && visits > before + added.size ? "again" : fits;
 }
 
 /** What is to be flown now, for the parts of hauls that are suggested. */

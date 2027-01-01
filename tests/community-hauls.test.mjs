@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { mock } from "node:test";
-import { cargoText, countParts, createCommunityHauls, createNewsQueue, hasHauls, haulDelay, haulParty, marksText, partState, partyQuestion, scuText, withHauls } from "../web/community-hauls.js";
+import { cargoText, countParts, createCommunityHauls, createNewsQueue, hasHauls, haulDelay, haulParty, marksText, partState, partyQuestion, scuText, suitedText, withHauls } from "../web/community-hauls.js";
 import { fitProblem, postKey, putParts, tidyHauls } from "../web/hauls.js";
 import { haulServer } from "./hauls-server.mjs";
 import { pageWith } from "./small-dom.mjs";
@@ -1559,6 +1559,7 @@ screen("free parts on the way are suggested with the reason, and nothing is clai
   for (const [who, whole] of [["b2", mission({ title: "Theirs" })], ["b2", big], ["a1", mission({ title: "Own" })]]) post(server, who, whole);
   const app = member(server, "a1", [going("north", "depot")], { ship: HULL });
   app.goes = (part) => part.id === "q1";
+  assert.match(suitedText({ here: false, extra: [], fits: true, goes: "again" }, String), /^All stops are on your route\. It goes along, but you'd have to come back to a place\.$/);
   await looking(app);
   const north = "All stops are on your route. It goes along with what you have planned.";
   assert.deepEqual(suited(app), [["Theirs", north], ["Theirs", "One extra stop: South Outpost. It needs another run."]]);

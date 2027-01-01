@@ -300,7 +300,9 @@ it turned on say "Your party doesn't see them yet. Trying…", and ask again eve
 The server can also pass on how the members of a party and their ships are doing, such as
 health and shields. That is part of the same switch, so it is off in every release too. The
 server would hold only the latest of it, in memory and never in the database or a log, until
-the player stops sharing it, leaves the party, signs out or is offline.
+the player stops sharing it, leaves the party or signs out. An app says every few seconds that
+it is still so. If nothing comes for 20 seconds, the server forgets it and tells the party that
+it isn't known any more. Cards stay, because they are what a player chose and not a measurement.
 
 The server knows who is connected, since when, who is in which party and squad, which
 hauls a party is for, whom its leader removed, and the latest card of each member. It holds

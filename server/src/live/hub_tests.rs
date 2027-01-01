@@ -1693,3 +1693,72 @@ fn news_of_the_party_of_a_haul_does_not_wait() {
     clock.hauls_change(&[]);
     assert!(!may_wait(&clock), "the haul is over");
 }
+
+/// How somebody in the party of `who` is doing, as far as `who` was not `told`.
+fn news(clock: &Clock, who: &Who, told: &mut ToldVitals) -> Option<serde_json::Value> {
+    let known = clock.hub.view(&who.account)?.known();
+    let news = clock.hub.vitals_for(&who.account, told, &known)?;
+    told.add(&news, &known);
+    Some(serde_json::to_value(news).unwrap()["members"].take())
+}
+
+fn healthy(health: u32) -> Option<Vitals> {
+    serde_json::from_value(json!({ "player": { "health": health } })).unwrap()
+}
+
+#[test]
+fn how_somebody_is_doing_is_only_known_while_word_of_it_comes() {
+    let mut clock = Clock::new();
+    let [ada, bo] = [app(1), app(2)];
+    let _streams = [&ada, &bo].map(|who| clock.open(who));
+    let code = clock.make(&ada);
+    clock.join(&bo, &code).unwrap();
+    let mut told = ToldVitals::default();
+    let share = |clock: &mut Clock, health| {
+        let now = clock.now;
+        clock.hub.share_vitals(&bo.session, healthy(health), now)
+    };
+    share(&mut clock, 50).unwrap();
+    let shown = json!({ "a2": { "player": { "health": 50 } } });
+    assert_eq!(news(&clock, &ada, &mut told), Some(shown));
+    // The clean-up knows when to look, and each word puts it off.
+    assert_eq!(clock.hub.next(), Some(clock.now + SECOND * 20));
+    for _ in 0..5 {
+        clock.wait(SECOND * 19);
+        share(&mut clock, 50).unwrap();
+        assert_eq!(clock.hub.next(), Some(clock.now + SECOND * 20));
+        assert_eq!(news(&clock, &ada, &mut told), None);
+    }
+    clock.wait(SECOND * 20 - Duration::from_millis(1));
+    assert_eq!(news(&clock, &ada, &mut told), None);
+    clock.wait(Duration::from_millis(1));
+    assert_eq!(news(&clock, &ada, &mut told), Some(json!({ "a2": null })));
+    assert!(clock.hub.next().unwrap() > clock.now + SECOND * 20);
+    // It is back with the next word, even the same.
+    share(&mut clock, 50).unwrap();
+    assert!(news(&clock, &ada, &mut told).is_some());
+}
+
+#[test]
+fn saying_the_same_again_does_not_use_up_what_a_change_needs() {
+    let mut clock = Clock::new();
+    let ada = app(1);
+    let _stream = clock.open(&ada);
+    clock.make(&ada);
+    let share = |clock: &mut Clock, health| {
+        let now = clock.now;
+        clock.hub.share_vitals(&ada.session, healthy(health), now)
+    };
+    for _ in 0..100 {
+        share(&mut clock, 0).unwrap();
+    }
+    // The first of these ten was the one that was repeated.
+    for health in 1..10 {
+        share(&mut clock, health).unwrap();
+    }
+    assert_eq!(share(&mut clock, 10), Err(Problem::RateLimited(1)));
+    // Even now it can be said that it is still so. What was refused can't.
+    share(&mut clock, 9).unwrap();
+    clock.wait(SECOND);
+    share(&mut clock, 10).unwrap();
+}

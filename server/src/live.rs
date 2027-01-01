@@ -83,6 +83,9 @@ pub struct Live {
     /// Told after every change, whoever it concerns. Only what members share with
     /// their party is told to the streams of that party alone.
     changed: watch::Sender<()>,
+    /// Told when time alone may change something sooner than before, although
+    /// there is nothing that every stream would have to look at.
+    sooner: Notify,
     seats: Arc<Semaphore>,
 }
 
@@ -91,6 +94,7 @@ impl Default for Live {
         Self {
             hub: Mutex::default(),
             changed: watch::Sender::new(()),
+            sooner: Notify::new(),
             seats: Arc::new(Semaphore::new(STREAMS)),
         }
     }
@@ -165,6 +169,7 @@ impl Live {
             };
             select! {
                 _ = changed.changed() => {}
+                () = self.sooner.notified() => {}
                 () = due => {
                     // An app may have said meanwhile that it is still there.
                     let is_due = self.hub().next().is_some_and(|next| next <= Instant::now());
@@ -609,7 +614,10 @@ async fn set_vitals(
     if vitals.is_some() && !SHARED_TELEMETRY {
         return Err(Problem::SharingOff);
     }
-    live.hub().share_vitals(&session, vitals, Instant::now())?;
+    let is_sooner = live.hub().share_vitals(&session, vitals, Instant::now())?;
+    if is_sooner {
+        live.sooner.notify_one();
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

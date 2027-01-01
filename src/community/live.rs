@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -30,7 +30,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, watch},
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
 use super::{
@@ -58,6 +58,14 @@ pub const HEALTHY: Duration = Duration::from_millis(if cfg!(test) { 100 } else {
 /// The server closes a stream after 150 seconds without a word from us, because a
 /// reverse proxy can keep it open long after a PC has lost its power.
 pub const HERE_EVERY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 60_000 });
+/// In a party, somebody's call for help may depend on the connection. So the server
+/// is asked whether it is there once it has said nothing for so long. It pings every
+/// 25 seconds, so that is about as often.
+pub const QUIET: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 15_000 });
+/// If nothing has come by then, the connection is taken for lost.
+pub const ANSWERED_BY: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
+/// A request can get lost, so another one follows it, on a connection of its own.
+const ASKED_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 2_000 });
 /// How often to look whether the PC has been asleep.
 pub const LOOK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2_000 });
 /// This much more than that has passed if it has.
@@ -486,6 +494,12 @@ impl Live {
         }
     }
 
+    fn has_party(&self, key: &Key) -> bool {
+        let last = self.last();
+        let last = last.as_ref().filter(|last| last.key == *key);
+        last.is_some_and(|last| last.news.party.is_some())
+    }
+
     /// Whether the server takes cards. `None` without a party, as far as is known.
     pub fn takes_cards(&self, key: &Key) -> Option<bool> {
         let last = self.last();
@@ -729,6 +743,8 @@ async fn stay_connected(community: &Community, key: &Key) {
     let mut failures = 0;
     let mut woken: Option<Instant> = None;
     let mut looked = live.clock();
+    // Whether the server was taken for gone, and hasn't answered quickly since.
+    let is_slow = AtomicBool::new(false);
     loop {
         let started = Instant::now();
         // After a sleep the server has long given up on the stream, which the
@@ -736,7 +752,7 @@ async fn stay_connected(community: &Community, key: &Key) {
         let end = tokio::select! {
             biased;
             () = community.stream_cut_off() => End::Cut,
-            end = connect(community, key) => end,
+            end = connect(community, key, &is_slow) => end,
             () = live.woken(&mut looked) => {
                 woken = Some(Instant::now());
                 End::Broken
@@ -797,7 +813,7 @@ async fn note(community: &Community, key: &Key, trouble: Trouble) {
 }
 
 /// Hold one connection until it ends.
-async fn connect(community: &Community, key: &Key) -> End {
+async fn connect(community: &Community, key: &Key, is_slow: &AtomicBool) -> End {
     let patience = community.0.patience;
     let path = "/v1/live";
     let Some((url, request)) = request(&key.address, Method::GET, path, Some(key), None) else {
@@ -835,9 +851,10 @@ async fn connect(community: &Community, key: &Key) -> End {
         body: response.into_body(),
         read: Vec::new(),
     };
+    let heard = watch::Sender::new(Instant::now());
     tokio::select! {
-        () = pass_on(community, key, stream, lines) => {}
-        () = stay_known(community, key) => {}
+        () = pass_on(community, key, stream, lines, &heard) => {}
+        () = stay_known(community, key, &heard, is_slow) => {}
     }
     End::Broken
 }
@@ -853,13 +870,38 @@ async fn read(response: Response<Incoming>, patience: Duration) -> Option<Value>
     Some(serde_json::from_slice(&answer).unwrap_or(Value::Null))
 }
 
-/// Say now and then that we are still here, for as long as the stream is open.
-/// Whatever goes wrong with that is no trouble: the stream itself shows whether
-/// the server is there. Returns when the server has no stream of ours any more.
-async fn stay_known(community: &Community, key: &Key) {
+/// Say now and then that we are still here, for as long as the stream is open, and
+/// ask in a party whether the server is, once that is in doubt. Otherwise it is no
+/// trouble if something goes wrong with that. Returns when the server has no stream
+/// of ours any more, or seems to be gone.
+async fn stay_known(
+    community: &Community,
+    key: &Key,
+    heard: &watch::Sender<Instant>,
+    is_slow: &AtomicBool,
+) {
     loop {
-        sleep(HERE_EVERY).await;
-        let Some((status, answer)) = say_here(community, key).await else {
+        let saying = async {
+            sleep(HERE_EVERY).await;
+            say_here(community, key, true, is_slow).await
+        };
+        let response = tokio::select! {
+            response = saying => response,
+            () = quiet_in_party(community, key, heard) => {
+                match is_there(community, key, heard, is_slow).await {
+                    Sign::Answer(response) => Some(response),
+                    Sign::Line => continue,
+                    Sign::None => return,
+                }
+            }
+        };
+        let Some(response) = response else {
+            continue;
+        };
+        // Whatever it says, somebody is there.
+        heard.send_replace(Instant::now());
+        let status = response.status();
+        let Some(answer) = read(response, community.0.patience).await else {
             continue;
         };
         if status == StatusCode::OK && answer["open"] == false {
@@ -872,18 +914,105 @@ async fn stay_known(community: &Community, key: &Key) {
     }
 }
 
-async fn say_here(community: &Community, key: &Key) -> Option<(StatusCode, Value)> {
+/// Wait until the server has said nothing for too long to somebody in a party.
+async fn quiet_in_party(community: &Community, key: &Key, heard: &watch::Sender<Instant>) {
+    let mut lines = heard.subscribe();
+    loop {
+        let last = *lines.borrow_and_update();
+        // Whether there is a party only changes with a line.
+        let quiet = async {
+            if !community.0.live.has_party(key) {
+                std::future::pending::<()>().await;
+            }
+            sleep_until(last + QUIET).await;
+        };
+        tokio::select! {
+            () = quiet => return,
+            _ = lines.changed() => {}
+        }
+    }
+}
+
+/// What shows that the server is there.
+enum Sign {
+    Answer(Response<Incoming>),
+    /// The stream has said something after all.
+    Line,
+    None,
+}
+
+async fn is_there(
+    community: &Community,
+    key: &Key,
+    heard: &watch::Sender<Instant>,
+    is_slow: &AtomicBool,
+) -> Sign {
+    let mut lines = heard.subscribe();
+    // What fails at once may work a moment later.
+    let ask = async |is_kept: bool| loop {
+        if let Some(response) = say_here(community, key, is_kept, is_slow).await {
+            return response;
+        }
+        sleep(ASKED_AGAIN).await;
+    };
+    let again = async {
+        sleep(ASKED_AGAIN).await;
+        ask(false).await
+    };
+    // If the server was there after all when it was taken for gone, it is only
+    // slow. Then it gets as long as for anything else, or this would go on and on.
+    let patience = if is_slow.load(Ordering::Relaxed) {
+        community.0.patience.max(ANSWERED_BY)
+    } else {
+        ANSWERED_BY
+    };
+    let sign = async {
+        tokio::select! {
+            response = ask(true) => Sign::Answer(response),
+            response = again => Sign::Answer(response),
+            _ = lines.changed() => Sign::Line,
+        }
+    };
+    timeout(patience, sign).await.unwrap_or_else(|_| {
+        is_slow.store(true, Ordering::Relaxed);
+        Sign::None
+    })
+}
+
+/// Returns as soon as there is an answer, whatever it is. `is_kept` tells whether
+/// that may come over the connection that is kept for such requests.
+async fn say_here(
+    community: &Community,
+    key: &Key,
+    is_kept: bool,
+    is_slow: &AtomicBool,
+) -> Option<Response<Incoming>> {
     let patience = community.0.patience;
     let path = "/v1/live/here";
     let (url, request) = request(&key.address, Method::POST, path, Some(key), None)?;
-    let line = &community.0.line;
-    let sending = timeout(patience, line.send_within(&url, request, patience));
-    let response = sending.await.ok()?.ok()?;
-    Some((response.status(), read(response, patience).await?))
+    let sending = async {
+        if is_kept {
+            community.0.line.send_within(&url, request, patience).await
+        } else {
+            https::send_within(&url, request, patience).await
+        }
+    };
+    let asked = Instant::now();
+    let response = timeout(patience, sending).await.ok()?.ok()?;
+    if asked.elapsed() < ANSWERED_BY {
+        is_slow.store(false, Ordering::Relaxed);
+    }
+    Some(response)
 }
 
 /// Pass on what the stream says until it ends.
-async fn pass_on(community: &Community, key: &Key, stream: u64, mut lines: Lines) {
+async fn pass_on(
+    community: &Community,
+    key: &Key,
+    stream: u64,
+    mut lines: Lines,
+    heard: &watch::Sender<Instant>,
+) {
     let mut vitals = AllVitals::new();
     while let Ok(Some(line)) = timeout(SILENCE, lines.next()).await {
         let Ok(line) = serde_json::from_slice::<Value>(&line) else {
@@ -920,6 +1049,8 @@ async fn pass_on(community: &Community, key: &Key, stream: u64, mut lines: Lines
             Some(_) => {}
             None => break,
         }
+        // Only now is it known whether there is a party.
+        heard.send_replace(Instant::now());
         sleep(PACE).await;
     }
 }

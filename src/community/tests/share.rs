@@ -278,6 +278,21 @@ async fn what_goes_wrong_is_tried_again_and_harms_nothing_else() {
 }
 
 #[tokio::test]
+async fn what_worked_in_between_starts_the_waits_from_the_beginning() {
+    let fake = Fake::live(&state_with(squads(json!(null)))).await;
+    let (app, say) = App::sharing("share-shaky", &fake).await;
+    let started = Instant::now();
+    for number in 0..12 {
+        fake.refuse_status(Some(Fault::Status(502, "gone")));
+        say(at_lorville(&format!("Ship{number}")), Duration::ZERO);
+        app.shares("trying").await;
+        fake.refuse_status(None);
+        app.shares("sharing").await;
+    }
+    assert!(started.elapsed() < Duration::from_secs(8));
+}
+
+#[tokio::test]
 async fn a_server_that_wants_fewer_gets_fewer_but_is_still_told_to_show_nothing() {
     let fake = Fake::live(&state_with(squads(json!(null)))).await;
     let (app, say) = App::sharing("share-busy", &fake).await;
@@ -388,7 +403,11 @@ async fn the_choice_is_kept_for_one_account_of_one_community() {
     app.share(true).await;
     let kept = fs::read_to_string(&app.file).unwrap();
     let kept: Value = serde_json::from_str(&kept).unwrap();
-    assert_eq!(kept["shares_as"].as_str().unwrap().len(), 43, "no names");
+    assert_eq!(
+        kept["shares_place_as"].as_str().unwrap().len(),
+        43,
+        "no names"
+    );
 
     app.restart();
     app.community.start();
@@ -429,7 +448,7 @@ async fn the_choice_is_kept_for_one_account_of_one_community() {
     app.shares("sharing").await;
     assert_eq!(fake.statuses().last(), Some(&told("Mule")));
     app.share(false).await;
-    assert_eq!(settings::shares_as(&app.file), None);
+    assert_eq!(settings::shares_place_as(&app.file), None);
 
     // What can't be kept isn't switched on, but always off.
     app.share(true).await;
@@ -454,7 +473,7 @@ async fn the_last_choice_stands_whatever_came_in_between() {
         });
         drop((on, off));
         assert_eq!(app.live().await["share"]["on"], false);
-        assert_eq!(settings::shares_as(&app.file), None);
+        assert_eq!(settings::shares_place_as(&app.file), None);
         assert_eq!(fake.statuses().last(), Some(&nothing()));
     }
 }
@@ -497,7 +516,7 @@ async fn closing_the_app_and_signing_out_end_it() {
     sleep(A_WHILE).await;
     assert_eq!(fake.statuses().len(), sent);
     assert!(
-        settings::shares_as(&app.file).is_some(),
+        settings::shares_place_as(&app.file).is_some(),
         "for the next start"
     );
 

@@ -28,10 +28,11 @@ use tokio::{
 };
 
 use super::{
-    Address, ApiError, Community, Key, Trouble, base64url, finish, finish_or_trouble,
+    ANSWER_LIMIT, Address, ApiError, Community, How, Key, Trouble, base64url, finish,
+    finish_or_trouble,
     hauls::refuse,
-    live::{Live, NewsAnswer, View, wait_after},
-    plain,
+    live::{LONGEST_WAIT, Live, NewsAnswer, View, wait_after},
+    plain, request,
 };
 use crate::{
     settings,
@@ -44,6 +45,13 @@ use crate::{
 pub const SEND_EVERY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5_000 });
 /// The same for the vitals, which it takes once a second.
 const VITALS_EVERY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1_100 });
+/// Vitals that don't change are sent again after this, so that the server can tell
+/// them from those of an app that can't send any more. The party isn't told of it.
+pub const VITALS_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 1_500 } else { 5_000 });
+/// The longest wait until vitals are tried again. The party sees old ones until then.
+pub const VITALS_LONGEST: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 3_000 });
+/// Vitals that take longer than this to get there are old by then.
+pub const VITALS_PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 5_000 });
 /// By then the server shows what it has accepted, unless it has lost it. It
 /// takes about 2 seconds, to tell the party of several changes together.
 pub const SHOWN_BY: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 12_000 });
@@ -130,6 +138,12 @@ pub trait Shared: Clone + PartialEq + Serialize + Send + Sync + 'static {
     const FIELD: &str;
     /// The server takes no more than that for long.
     const EVERY: Duration;
+    /// How often it is sent even if nothing changes.
+    const AGAIN: Option<Duration>;
+    /// The longest wait after the server didn't take it.
+    const LONGEST: Duration;
+    /// How long to wait for an answer, if not as long as for anything else.
+    const PATIENCE: Option<Duration>;
     /// What to tell a player who can't share it, or couldn't stop that.
     const PAUSED: &str;
     const STILL_SEEN: &str;
@@ -152,6 +166,9 @@ impl Shared for Whereabouts {
     const PATH: &str = "/v1/live/status";
     const FIELD: &str = "status";
     const EVERY: Duration = SEND_EVERY;
+    const AGAIN: Option<Duration> = None;
+    const LONGEST: Duration = LONGEST_WAIT;
+    const PATIENCE: Option<Duration> = None;
     const PAUSED: &str = PAUSED;
     const STILL_SEEN: &str = STILL_SEEN;
     type Source = TelemetryStatus;
@@ -181,11 +198,11 @@ impl Shared for Whereabouts {
     }
 
     fn chosen(settings: &Path) -> Option<String> {
-        settings::shares_as(settings)
+        settings::shares_place_as(settings)
     }
 
     fn choose(settings: &Path, account: Option<String>) -> Result<(), String> {
-        settings::set_shares_as(settings, account)
+        settings::set_shares_place_as(settings, account)
     }
 }
 
@@ -193,6 +210,9 @@ impl Shared for Vitals {
     const PATH: &str = "/v1/live/vitals";
     const FIELD: &str = "vitals";
     const EVERY: Duration = VITALS_EVERY;
+    const AGAIN: Option<Duration> = Some(VITALS_AGAIN);
+    const LONGEST: Duration = VITALS_LONGEST;
+    const PATIENCE: Option<Duration> = Some(VITALS_PATIENCE);
     const PAUSED: &str = VITALS_PAUSED;
     const STILL_SEEN: &str = VITALS_STILL_SEEN;
     type Source = Option<Arc<Vitals>>;
@@ -242,7 +262,10 @@ struct Sent<T> {
     accepted: Option<(u64, T)>,
     /// When it last accepted something, unless that came to nothing.
     good: Option<Instant>,
+    /// How often in a row the server didn't take it.
     failures: u32,
+    /// The same for what it took but didn't show.
+    unseen: u32,
     /// When the server last gave no answer to something to show.
     unanswered: Option<Instant>,
     /// Nothing new is shown before this.
@@ -261,6 +284,7 @@ impl<T> Default for Sent<T> {
             accepted: None,
             good: None,
             failures: 0,
+            unseen: 0,
             unanswered: None,
             next: None,
             retry: None,
@@ -279,12 +303,20 @@ impl<T> Sent<T> {
         }
     }
 
-    /// Returns how long to wait after this failure.
+    /// Returns how long to wait after the server didn't take something.
     fn failed(&mut self) -> Duration {
-        let lasted = self.good.take().is_some_and(|at| at.elapsed() >= LASTED);
-        self.failures = if lasted { 1 } else { self.failures + 1 };
+        self.failures += 1;
+        self.good = None;
         self.accepted = None;
         wait_after(self.failures)
+    }
+
+    /// The same after it took something, but doesn't show it.
+    fn lost(&mut self) -> Duration {
+        let lasted = self.good.take().is_some_and(|at| at.elapsed() >= LASTED);
+        self.unseen = if lasted { 1 } else { self.unseen + 1 };
+        self.accepted = None;
+        wait_after(self.unseen)
     }
 
     /// Something that got no answer may still get to the server.
@@ -369,10 +401,14 @@ pub fn fingerprint(address: &Address, account: &str) -> String {
 
 impl<T: Shared> Share<T> {
     pub fn new(settings: Option<&Path>) -> Self {
-        if !SHARED_TELEMETRY && let Some(file) = settings {
-            // Whoever wants to share once that is possible again has to say so
-            // then. If this fails, there is the next start.
-            let _ = T::choose(file, None);
+        if let Some(file) = settings {
+            // If this fails, there is the next start.
+            let _ = settings::forget_old_consent(file);
+            if !SHARED_TELEMETRY {
+                // Whoever wants to share once that is possible again has to say
+                // so then.
+                let _ = T::choose(file, None);
+            }
         }
         Self {
             on: watch::Sender::new(settings.and_then(T::chosen)),
@@ -576,7 +612,14 @@ impl Community {
     /// the sign-in, and nothing else is put off by it.
     async fn put<T: Shared>(&self, key: &Key, what: Option<&T>) -> Result<(), Trouble> {
         let body = json!({ T::FIELD: what });
-        let asking = self.ask(&key.address, Method::PUT, T::PATH, Some(key), Some(&body));
+        let request = request(&key.address, Method::PUT, T::PATH, Some(key), Some(&body));
+        let mut patience = self.0.patience;
+        // To have nothing shown any more is worth waiting for.
+        if let Some(shorter) = T::PATIENCE.filter(|_| what.is_some()) {
+            patience = patience.min(shorter);
+        }
+        let how = How::Again(patience);
+        let asking = self.send_within(&key.address, Some(key), request, ANSWER_LIMIT, how);
         asking.await.map(drop)
     }
 
@@ -615,10 +658,17 @@ impl Community {
 
         let accepted = (sent.accepted.as_ref())
             .is_some_and(|(stream, last)| *stream == view.stream && *last == what);
+        let now = Instant::now();
+        let again = sent.good.zip(T::AGAIN).map(|(at, every)| at + every);
+        let again = again.filter(|_| accepted);
+        if let Some(again) = again.filter(|at| *at > now) {
+            // Until then, it doesn't matter either if it isn't shown.
+            return Some(again.min(until));
+        }
+        let accepted = accepted && again.is_none();
         if accepted && view.shown {
             return Some(until);
         }
-        let now = Instant::now();
         let shown_by = sent.good.map(|at| at + SHOWN_BY);
         if let Some(shown_by) = shown_by.filter(|at| accepted && *at > now) {
             return Some(shown_by.min(until));
@@ -630,7 +680,7 @@ impl Community {
             // It was lost, as when the player has moved to another party. A
             // server that never shows it isn't asked over and over.
             share.told.store(0, Ordering::Relaxed);
-            let next = now + sent.failed();
+            let next = now + sent.lost();
             sent.next = Some(next);
             return Some(next.min(until));
         }
@@ -642,6 +692,7 @@ impl Community {
         let wait = match answer {
             Ok(()) => {
                 sent.good = Some(now);
+                sent.failures = 0;
                 share.told.store(view.stream, Ordering::Relaxed);
                 T::accepted(&self.0.live, &key, asked, &me, Some(&what));
                 sent.accepted = Some((view.stream, what));
@@ -653,7 +704,7 @@ impl Community {
                     sent.unanswered = Some(now);
                 }
                 let asked = trouble.wait().unwrap_or_default();
-                sent.failed().max(asked).max(T::EVERY)
+                sent.failed().min(T::LONGEST).max(asked).max(T::EVERY)
             }
         };
         let next = now + wait;
@@ -886,5 +937,19 @@ mod tests {
         share.on.send_replace(Some("mira".into()));
         assert_eq!(share.is_on("mira"), SHARED_TELEMETRY);
         assert!(!share.is_on("bo"));
+    }
+
+    #[test]
+    fn what_is_never_shown_is_sent_less_and_less_until_it_was_for_a_while() {
+        let mut sent = Sent::<Whereabouts>::default();
+        for count in 1..5 {
+            // It is accepted each time.
+            sent.good = Some(Instant::now());
+            sent.lost();
+            assert_eq!(sent.unseen, count);
+        }
+        sent.good = Instant::now().checked_sub(LASTED);
+        sent.lost();
+        assert_eq!(sent.unseen, 1);
     }
 }

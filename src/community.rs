@@ -291,6 +291,8 @@ struct Inner {
     /// Told when the background check has something new to wait for.
     wake: Notify,
     live: live::Live,
+    /// For what the server is told every few seconds.
+    line: https::Line,
     share: share::Share<share::Whereabouts>,
     vitals: share::Share<Vitals>,
     hauls: hauls::Hauls,
@@ -416,6 +418,15 @@ fn request(
     }
     let body = body.map(Value::to_string).unwrap_or_default();
     Some((url, request.body(Full::new(Bytes::from(body))).ok()?))
+}
+
+/// How to send a request, and how long to wait for the answer.
+#[derive(Clone, Copy)]
+enum How {
+    /// Over a connection of its own.
+    Once(Duration),
+    /// Over one that is kept for the next one like this. It may be sent twice.
+    Again(Duration),
 }
 
 /// For how long the server asked to be left alone.
@@ -622,6 +633,7 @@ impl Community {
             asked: AsyncMutex::new(None),
             wake: Notify::new(),
             live: live::Live::default(),
+            line: https::Line::default(),
             share,
             vitals,
             hauls: hauls::Hauls::default(),
@@ -777,8 +789,8 @@ impl Community {
         request: Option<(Uri, Request<Full<Bytes>>)>,
         limit: u64,
     ) -> Result<Value, Trouble> {
-        self.send_within(address, key, request, limit, self.0.patience)
-            .await
+        let how = How::Once(self.0.patience);
+        self.send_within(address, key, request, limit, how).await
     }
 
     /// The same for a request that takes longer than others.
@@ -788,8 +800,9 @@ impl Community {
         key: Option<&Key>,
         request: Option<(Uri, Request<Full<Bytes>>)>,
         limit: u64,
-        patience: Duration,
+        how: How,
     ) -> Result<Value, Trouble> {
+        let (How::Once(patience) | How::Again(patience)) = how;
         let unreachable = || {
             Trouble::Unreachable(format!(
                 "Could not reach the community server at {}. Check the internet connection or try again later.",
@@ -798,9 +811,11 @@ impl Community {
         };
         let asking = async {
             let (url, request) = request.ok_or_else(|| unexpected(address))?;
-            let response = https::send_within(&url, request, patience)
-                .await
-                .map_err(|_| unreachable())?;
+            let response = match how {
+                How::Once(patience) => https::send_within(&url, request, patience).await,
+                How::Again(patience) => self.0.line.send_within(&url, request, patience).await,
+            };
+            let response = response.map_err(|_| unreachable())?;
             let status = response.status();
             if status.is_redirection() {
                 return Err(Trouble::Unreachable(format!(
@@ -2005,7 +2020,7 @@ mod tests {
         Catalog, Feedback, MobileShare, PhoneSharing, Services, SharedPlan, TelemetryService,
         board::Board, update::Updater,
     };
-    use axum::body::Body;
+    use axum::{body::Body, serve::ListenerExt};
     use http_body_util::BodyExt;
     use std::{
         collections::HashMap,
@@ -2067,6 +2082,8 @@ mod tests {
     struct Script {
         api: Option<(u32, u32)>,
         fault: Option<Fault>,
+        /// How many there have been.
+        connections: usize,
         /// Challenges of the codes that can still be used.
         codes: HashMap<String, String>,
         /// Tokens that are signed in.
@@ -2115,6 +2132,8 @@ mod tests {
                 let fake = answering.clone();
                 async move { fake.answer(request).await }
             });
+            let counting = fake.clone();
+            let listener = listener.tap_io(move |_| counting.script().connections += 1);
             tokio::spawn(axum::serve(listener, app).into_future());
             fake
         }

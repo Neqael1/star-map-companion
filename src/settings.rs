@@ -11,6 +11,10 @@ use std::{
 use crate::shared_plan::{Claim, Progress};
 
 const CHANNELS: [&str; 4] = ["LIVE", "PTU", "EPTU", "TECH-PREVIEW"];
+/// Under this name, versions before 0.14 kept that the party may see the ship and
+/// the place. Then nobody could share them for a while, so it doesn't count any
+/// more: whoever wants to has to say so again.
+const OLD_CONSENT: &str = "shares_as";
 const NO_FOLDER: &str = "Could not find the user settings folder.";
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
@@ -23,7 +27,7 @@ struct Settings {
     /// For which account of which community the player's party may see their ship
     /// and where they are, in a form that doesn't tell which one it is.
     #[serde(skip_serializing_if = "Option::is_none")]
-    shares_as: Option<String>,
+    shares_place_as: Option<String>,
     /// The same for how they and their ship are doing.
     #[serde(skip_serializing_if = "Option::is_none")]
     shares_vitals_as: Option<String>,
@@ -103,7 +107,7 @@ impl Default for Settings {
         Self {
             game_log: None,
             auto_update: true,
-            shares_as: None,
+            shares_place_as: None,
             shares_vitals_as: None,
             community: None,
             haul_progress: Vec::new(),
@@ -183,12 +187,25 @@ pub fn set_auto_update(file: &Path, automatic: bool) -> Result<(), String> {
 }
 
 /// Only what the player has switched on, so a file that can't be read is a "no".
-pub fn shares_as(file: &Path) -> Option<String> {
-    load_from(file).ok()?.shares_as
+pub fn shares_place_as(file: &Path) -> Option<String> {
+    load_from(file).ok()?.shares_place_as
 }
 
-pub fn set_shares_as(file: &Path, account: Option<String>) -> Result<(), String> {
-    set_sharing(file, |settings| &mut settings.shares_as, account)
+pub fn set_shares_place_as(file: &Path, account: Option<String>) -> Result<(), String> {
+    set_sharing(file, |settings| &mut settings.shares_place_as, account)
+}
+
+/// Delete what versions before 0.14 kept about sharing, or they would go by it
+/// if the player goes back to one.
+pub fn forget_old_consent(file: &Path) -> Result<(), String> {
+    let _lock = SETTINGS_LOCK
+        .lock()
+        .map_err(|_| "Could not access the community setting.")?;
+    let mut settings = load_from(file)?;
+    if settings.other.remove(OLD_CONSENT).is_none() {
+        return Ok(());
+    }
+    save_to(file, &settings)
 }
 
 pub fn shares_vitals_as(file: &Path) -> Option<String> {
@@ -458,27 +475,54 @@ mod tests {
     fn nothing_is_shared_until_the_player_says_so() {
         let file = file("share");
         let (nobody, mira) = (None, Some("mira".to_owned()));
-        assert_eq!(shares_as(&file), nobody, "no file yet");
+        assert_eq!(shares_place_as(&file), nobody, "no file yet");
         // As 0.9.0 leaves it.
         let before = r#"{"game_log": null, "auto_update": false, "community": {
             "address": "https://community.example", "name": "Example", "account": null}}"#;
         fs::write(&file, before).unwrap();
-        assert_eq!(shares_as(&file), nobody);
+        assert_eq!(shares_place_as(&file), nobody);
         set_auto_update(&file, true).unwrap();
-        assert_eq!(shares_as(&file), nobody);
-        set_shares_as(&file, mira.clone()).unwrap();
-        assert_eq!(shares_as(&file), mira);
+        assert_eq!(shares_place_as(&file), nobody);
+        set_shares_place_as(&file, mira.clone()).unwrap();
+        assert_eq!(shares_place_as(&file), mira);
         set_community(&file, None).unwrap();
-        assert_eq!(shares_as(&file), mira);
-        set_shares_as(&file, None).unwrap();
-        assert_eq!(shares_as(&file), nobody);
-        assert!(!fs::read_to_string(&file).unwrap().contains("shares_as"));
+        assert_eq!(shares_place_as(&file), mira);
+        set_shares_place_as(&file, None).unwrap();
+        assert_eq!(shares_place_as(&file), nobody);
+        assert!(
+            !fs::read_to_string(&file)
+                .unwrap()
+                .contains("shares_place_as")
+        );
         // How they are doing is another choice.
         assert_eq!(shares_vitals_as(&file), nobody);
         set_shares_vitals_as(&file, mira.clone()).unwrap();
-        assert_eq!((shares_as(&file), shares_vitals_as(&file)), (nobody, mira));
+        assert_eq!(
+            (shares_place_as(&file), shares_vitals_as(&file)),
+            (nobody, mira)
+        );
         set_shares_vitals_as(&file, None).unwrap();
         assert!(auto_update(&file));
+    }
+
+    #[test]
+    fn what_was_agreed_to_before_0_14_is_deleted_and_never_counts() {
+        let file = file("old-consent");
+        let before = r#"{"auto_update": false, "shares_as": "mira", "future": 1}"#;
+        fs::write(&file, before).unwrap();
+        assert_eq!(shares_place_as(&file), None);
+        assert_eq!(shares_vitals_as(&file), None);
+        forget_old_consent(&file).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("mira") && text.contains("future"));
+        assert!(!auto_update(&file));
+        // What is agreed to now stays.
+        set_shares_place_as(&file, Some("mira".into())).unwrap();
+        forget_old_consent(&file).unwrap();
+        assert_eq!(shares_place_as(&file), Some("mira".into()));
+        fs::write(&file, "{").unwrap();
+        assert!(forget_old_consent(&file).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{");
     }
 
     #[test]
@@ -505,10 +549,10 @@ mod tests {
         assert!(set_auto_update(&file, true).is_err());
         assert_eq!(community(&file), None);
         assert!(set_community(&file, None).is_err());
-        assert_eq!(shares_as(&file), None);
-        assert!(set_shares_as(&file, Some("mira".into())).is_err());
+        assert_eq!(shares_place_as(&file), None);
+        assert!(set_shares_place_as(&file, Some("mira".into())).is_err());
         let replacing = load_or_replace(&file);
-        assert!(!replacing.auto_update && replacing.shares_as.is_none());
+        assert!(!replacing.auto_update && replacing.shares_place_as.is_none());
         assert_eq!(fs::read_to_string(&file).unwrap(), "{");
     }
 

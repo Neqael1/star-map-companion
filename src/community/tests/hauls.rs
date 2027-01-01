@@ -3,6 +3,7 @@
 use super::live::eventually;
 use super::*;
 use crate::{community::hauls::*, shared_plan::Claim};
+use tokio::sync::Barrier;
 
 const HAULS: &str = "/api/community/hauls";
 const LIST: &str = "GET /v1/hauls ";
@@ -22,6 +23,15 @@ pub struct Script {
     always_restored: bool,
     hauls: Vec<Value>,
     claims: u32,
+    /// Who has been removed from which crew, by haul and part.
+    removed: Vec<((usize, usize), String)>,
+    /// So many of the next requests with progress wait for each other, so that
+    /// they are all decided by the same version of the haul.
+    races: Option<(Arc<Barrier>, usize)>,
+    /// Who is removed from a crew just before the next progress arrives.
+    ousts: Option<(usize, usize, &'static str)>,
+    /// Whether it is new enough to list the free parts.
+    lists_free_parts: bool,
     /// Answers to requests with this in them, instead of the right one.
     wrong: Option<(&'static str, Fault)>,
     /// Answers with this to the next requests for the list or a haul.
@@ -61,6 +71,12 @@ fn all_done(stops: &Value) -> bool {
     stops.iter().all(|stop| stop["done"] == true)
 }
 
+/// Whether this account is in the crew of the part.
+fn is_mate(part: &Value, id: &Value) -> bool {
+    let mut crew = part["crew"].as_array().into_iter().flatten();
+    crew.any(|mate| mate["id"] == *id)
+}
+
 fn summary(haul: &Value, me: &Value) -> Value {
     let places = |key: &str| -> Vec<Value> {
         let parts = haul["parts"].as_array().unwrap().iter();
@@ -94,10 +110,32 @@ fn summary(haul: &Value, me: &Value) -> Value {
     ] {
         summary[key] = haul[key].clone();
     }
+    let parts = haul["parts"].as_array().unwrap();
+    // Only a server that knows crews says so.
+    if parts.iter().any(|part| part.get("crew").is_some()) {
+        let open = parts
+            .iter()
+            .filter(|part| haul["closed_at"].is_null() && !part["holder"].is_null() && !over(part));
+        let seats: u64 = open
+            .map(|part| {
+                let taken = part["crew"].as_array().unwrap().len() as u64;
+                part["seats"].as_u64().unwrap().saturating_sub(taken)
+            })
+            .sum();
+        summary["seats"] = json!(seats);
+        summary["crewed"] = json!(count(haul, |part| is_mate(part, &me["id"])));
+    }
     summary
 }
 
 impl Script {
+    /// What this request has to wait for, if anything.
+    pub fn racer(&mut self, line: &str) -> Option<Arc<Barrier>> {
+        let (race, left) = self.races.as_mut().filter(|_| line.ends_with(PROGRESS))?;
+        *left = left.checked_sub(1)?;
+        Some(race.clone())
+    }
+
     /// Something has changed.
     fn raise(&mut self, haul: usize) {
         self.revision += 1;
@@ -108,9 +146,16 @@ impl Script {
     fn claim(&mut self, haul: usize, part: usize, holder: Option<&str>) -> Value {
         self.claims += 1;
         let claim = holder.map(|_| format!("c{}", self.claims));
+        let part_number = part;
         let part = &mut self.hauls[haul]["parts"][part];
         part["holder"] = json!(holder.map(|id| json!({"id": id, "name": "Mira"})));
         part["claim"] = json!(claim);
+        // The crew and the seats go with the claim.
+        if part.get("crew").is_some() {
+            part["crew"] = json!([]);
+            part["seats"] = json!(0);
+        }
+        self.removed.retain(|it| it.0 != (haul, part_number));
         for key in STOPS {
             for stop in part[key].as_array_mut().unwrap() {
                 stop["done"] = json!(false);
@@ -147,6 +192,43 @@ impl Script {
         }
     }
 
+    /// Somebody takes a seat, or changes what they do there.
+    fn join(&mut self, haul: usize, part: usize, id: &str, role: &str) {
+        let crew = self.hauls[haul]["parts"][part]["crew"]
+            .as_array_mut()
+            .unwrap();
+        match crew.iter_mut().find(|mate| mate["id"] == id) {
+            Some(mate) => mate["role"] = json!(role),
+            None => crew.push(json!({"id": id, "name": format!("Name {id}"), "role": role})),
+        }
+        self.raise(haul);
+    }
+
+    /// Somebody leaves a crew, or is removed from it.
+    fn leave(&mut self, haul: usize, part: usize, id: &str) {
+        let crew = self.hauls[haul]["parts"][part]["crew"]
+            .as_array_mut()
+            .unwrap();
+        crew.retain(|mate| mate["id"] != id);
+        self.raise(haul);
+    }
+
+    /// The parts that nobody has.
+    fn free_parts(&self) -> Vec<Value> {
+        let open = self.hauls.iter().rev();
+        let open = open.filter(|haul| haul["closed_at"].is_null());
+        open.flat_map(|haul| {
+            let parts = haul["parts"].as_array().unwrap();
+            let free = parts.iter().enumerate();
+            let free = free.filter(|(_, part)| part["holder"].is_null());
+            free.map(move |(at, part)| {
+                json!({"haul": haul["id"], "title": haul["title"], "poster": haul["poster"],
+                    "number": at + 1, "of": parts.len(), "part": part})
+            })
+        })
+        .collect()
+    }
+
     pub fn answer(&mut self, line: &str, body: &Value, account: &Value) -> Option<Response> {
         let (method, path) = line.split_once(' ')?;
         let rest = path.strip_prefix("/v1/hauls")?;
@@ -175,7 +257,14 @@ impl Script {
         let epoch = json!(format!("e{}", self.restores));
         let me = json!({"id": account["id"], "name": account["name"]});
         let mut path = rest.split('/').skip(1);
-        let Some(id) = path.next() else {
+        let first = path.next();
+        // Servers from before crews take this for the ID of a haul.
+        if first == Some("free-parts") && self.lists_free_parts {
+            let list = json!({"epoch": epoch, "revision": self.revision,
+                "parts": self.free_parts()});
+            return Some(json_answer(200, list));
+        }
+        let Some(id) = first else {
             if method == "GET" {
                 let listed = |open: bool| -> Vec<Value> {
                     let hauls = self.hauls.iter().rev();
@@ -205,6 +294,12 @@ impl Script {
             let (haul, part, place, done) = self.meddles.remove(0);
             self.mark(haul, part, place, done);
         }
+        if line.ends_with(PROGRESS)
+            && let Some((haul, part, who)) = self.ousts.take()
+        {
+            self.removed.push(((haul, part), who.into()));
+            self.leave(haul, part, who);
+        }
         let open = self.hauls[at]["closed_at"].is_null();
         let action = (method, path.next(), path.next(), path.next());
         let part = action.2.and_then(|id| {
@@ -218,6 +313,52 @@ impl Script {
                 self.hauls[at]["closed_at"] = json!(9_000);
                 self.hauls[at]["outcome"] = body["outcome"].clone();
                 self.raise(at);
+            }
+            ("PUT", Some("parts"), _, Some("seats")) => {
+                let part = &mut self.hauls[at]["parts"][part?];
+                if part["claim"] != body["claim"] || part["holder"]["id"] != me["id"] {
+                    return Some(refuse(409, "part_taken"));
+                }
+                let taken = part["crew"].as_array().unwrap().len() as u64;
+                if body["seats"].as_u64().unwrap() < taken {
+                    return Some(refuse(409, "seats_taken"));
+                }
+                if part["seats"] != body["seats"] {
+                    part["seats"] = body["seats"].clone();
+                    self.raise(at);
+                }
+            }
+            ("PUT", Some("parts"), _, Some("crew")) => {
+                let number = part?;
+                let part = &self.hauls[at]["parts"][number];
+                if part["holder"].is_null() || part["holder"]["id"] != body["holder"] {
+                    return Some(refuse(409, "part_taken"));
+                }
+                if part["holder"]["id"] == me["id"] {
+                    return Some(refuse(409, "own_part"));
+                }
+                let id = me["id"].as_str().unwrap();
+                if self.removed.contains(&((at, number), id.into())) {
+                    return Some(refuse(403, "not_allowed"));
+                }
+                let taken = part["crew"].as_array().unwrap().len() as u64;
+                if !is_mate(part, &me["id"]) && taken >= part["seats"].as_u64().unwrap() {
+                    return Some(refuse(409, "no_seat"));
+                }
+                self.join(at, number, id, body["role"].as_str().unwrap());
+            }
+            ("DELETE", Some("parts"), _, Some("crew")) => {
+                let number = part?;
+                let who = path.next()?.to_owned();
+                let part = &self.hauls[at]["parts"][number];
+                let removes = part["holder"]["id"] == me["id"];
+                if !removes && me["id"] != who.as_str() {
+                    return Some(refuse(403, "not_allowed"));
+                }
+                if removes {
+                    self.removed.push(((at, number), who.clone()));
+                }
+                self.leave(at, number, &who);
             }
             ("POST", Some("parts"), _, Some("claim")) => {
                 let holder = &self.hauls[at]["parts"][part?]["holder"];
@@ -238,7 +379,8 @@ impl Script {
                 self.saved = settings::haul_progress(&self.settings);
                 let version = self.hauls[at]["version"].clone();
                 let part = &mut self.hauls[at]["parts"][part?];
-                if part["claim"] != body["claim"] || part["holder"]["id"] != me["id"] {
+                let is_flying = part["holder"]["id"] == me["id"] || is_mate(part, &me["id"]);
+                if part["claim"] != body["claim"] || !is_flying {
                     return Some(refuse(409, "part_taken"));
                 }
                 let is_news = STOPS.iter().any(|&key| {
@@ -271,7 +413,7 @@ impl Script {
         let mut haul = self.hauls[at].clone();
         haul["epoch"] = epoch;
         for part in haul["parts"].as_array_mut().unwrap() {
-            if part["holder"]["id"] != me["id"] {
+            if part["holder"]["id"] != me["id"] && !is_mate(part, &me["id"]) {
                 part["claim"] = Value::Null;
             }
         }
@@ -550,7 +692,7 @@ async fn what_the_server_lists_reaches_the_page() {
     app.community.start();
     let pilot = Pilot::with(app);
     let nothing = json!({"state": "signed_out", "server": null, "me": null, "manage": false,
-        "revision": null, "open": [], "closed": [], "mine": [], "unsent": 0,
+        "revision": null, "open": [], "closed": [], "crews": false, "mine": [], "unsent": 0,
         "shared_telemetry": crate::telemetry::SHARED_TELEMETRY});
     assert_eq!(pilot.hauls().await, nothing);
     pilot.app.sign_in(&fake).await;
@@ -2627,4 +2769,527 @@ async fn what_0_12_has_settled_still_counts() {
     pilot.is_told(marked(&claim, told, json!({}))).await;
     assert_eq!(pilot.unsent().await, 0);
     assert_eq!(fake.progress().len(), 1);
+}
+
+// Crews.
+
+/// Posted by `a2`, as a server that knows crews tells of it.
+fn crewed_haul(id: &str, parts: &[&str]) -> Value {
+    let mut haul = haul(id, parts);
+    for part in haul["parts"].as_array_mut().unwrap() {
+        part["seats"] = json!(0);
+        part["crew"] = json!([]);
+    }
+    haul
+}
+
+/// A server on which `a1` holds the first part of `h1` with two open seats, and
+/// so many of them as are named are taken.
+async fn crew_server(crew: &[&str]) -> (Fake, Value) {
+    let fake = Fake::hauls(vec![crewed_haul("h1", &["p1", "p2"])]).await;
+    let claim = fake.give(0, 0, Some("a1"));
+    {
+        let mut script = fake.script();
+        script.hauls.lists_free_parts = true;
+        script.hauls.hauls[0]["parts"][0]["seats"] = json!(2);
+        for id in crew {
+            script.hauls.join(0, 0, id, "loading");
+        }
+    }
+    fake.tell();
+    (fake, claim)
+}
+
+/// Another member with a companion of their own.
+async fn another(name: &str, fake: &Fake, id: &str) -> Pilot {
+    fake.script().signs_in_as = Some(json!({"id": id, "name": "Kit", "role": "member"}));
+    Pilot::new(name, fake).await
+}
+
+/// The holder `a1` and `a3` of their crew, both with the part in their plan.
+struct Crew {
+    fake: Fake,
+    holder: Pilot,
+    mate: Pilot,
+    theirs: Claim,
+    mine: Claim,
+}
+
+async fn a_crew(name: &str) -> Crew {
+    let (fake, claim) = crew_server(&["a3"]).await;
+    let holder = Pilot::new(&format!("{name}-holder"), &fake).await;
+    let mate = another(&format!("{name}-mate"), &fake, "a3").await;
+    let theirs = holder.claim("h1", "p1", &claim);
+    let mine = mate.claim("h1", "p1", &claim);
+    assert_ne!(theirs.server, mine.server);
+    holder.plans(json!([mission(&theirs, &[])])).await;
+    mate.plans(json!([mission(&mine, &[])])).await;
+    holder.reads(9).await;
+    mate.reads(9).await;
+    Crew {
+        fake,
+        holder,
+        mate,
+        theirs,
+        mine,
+    }
+}
+
+#[tokio::test]
+async fn crews_reach_the_page_and_so_does_the_claim_of_ones_crew() {
+    let (fake, claim) = crew_server(&["a3", "a4"]).await;
+    {
+        let mut script = fake.script();
+        script.hauls.hauls[0]["parts"][0]["crew"][1]["role"] = json!("Captain!");
+    }
+    let mate = another("crew-shown", &fake, "a3").await;
+    let shown = mate.reads(9).await;
+    assert_eq!(shown["crews"], true);
+    assert_eq!(ids(&shown["mine"]), ["h1"]);
+    let listed = &shown["open"][0];
+    let numbers = (&listed["mine"], &listed["crewed"], &listed["seats"]);
+    assert_eq!(numbers, (&json!(0), &json!(1), &json!(0)));
+    let parts = &shown["mine"][0]["parts"];
+    assert_eq!(parts[0]["claim"], claim);
+    assert_eq!(parts[0]["seats"], 2);
+    assert_eq!(
+        parts[0]["crew"],
+        json!([{"id": "a3", "name": "Name a3", "role": "loading"},
+            {"id": "a4", "name": "Name a4", "role": "crew"}])
+    );
+    assert_eq!(parts[1]["claim"], Value::Null);
+    // Nobody else is told the claim.
+    let other = another("crew-other", &fake, "a5").await;
+    let path = format!("{HAULS}/h1");
+    let haul = other.app.act("GET", &path, Value::Null).await;
+    assert_eq!(haul["parts"][0]["claim"], Value::Null);
+    let shown = other.hauls().await;
+    assert_eq!(shown["mine"], json!([]));
+    // Even a server that tells too much.
+    let mut loud = crewed_haul("h1", &["p1"]);
+    loud["parts"][0]["holder"] = json!({"id": "a1", "name": "Mira"});
+    loud["parts"][0]["claim"] = json!("c9");
+    fake.script().hauls.says = Some(loud);
+    let haul = other.app.act("GET", &path, Value::Null).await;
+    assert_eq!(haul["parts"][0]["claim"], Value::Null);
+    fake.script().hauls.says = None;
+    // What is said of a problem may not name anybody in a crew.
+    let mut known = crate::feedback::words::Community::default();
+    let key = mate.app.community.current_key().unwrap();
+    mate.app.community.add_words_of_hauls(&key, &mut known);
+    assert!(
+        known.members.contains(&"Name a4".to_owned()),
+        "{:?}",
+        known.members
+    );
+    // Open seats are counted as long as the part is held and not delivered.
+    fake.script().hauls.leave(0, 0, "a4");
+    fake.tell();
+    eventually("a seat", async || {
+        mate.hauls().await["open"][0]["seats"] == 1
+    })
+    .await;
+    // Something the player does shows at once, counted the same way.
+    let body = json!({"role": "escort", "holder": "a1"});
+    let crew = format!("{HAULS}/h1/parts/p1/crew");
+    mate.app.act("PUT", &crew, body).await;
+    let shown = mate.hauls().await;
+    assert_eq!(shown["open"][0]["crewed"], 1);
+    assert_eq!(shown["open"][0]["seats"], 1);
+}
+
+#[tokio::test]
+async fn nonsense_about_crews_never_reaches_the_page() {
+    let (fake, _) = crew_server(&[]).await;
+    let pilot = Pilot::new("crew-wrong", &fake).await;
+    pilot.reads(8).await;
+    let mate = |id: &str| json!({"id": id, "name": "x", "role": "loading"});
+    let wrong = |key: &str, value: Value| {
+        let mut wrong = crewed_haul("h1", &["p1"]);
+        wrong["parts"][0]["holder"] = json!({"id": "a1", "name": "Mira"});
+        wrong["parts"][0][key] = value;
+        wrong
+    };
+    let many: Vec<_> = (0..8).map(|at| mate(&format!("m{at}"))).collect();
+    for wrong in [
+        wrong("seats", json!(8)),
+        wrong("seats", json!(-1)),
+        wrong("seats", json!("all")),
+        wrong("crew", json!(many)),
+        wrong("crew", json!([mate("a b")])),
+        wrong("crew", json!([mate("a3"), mate("a3")])),
+        wrong("crew", json!([mate("a1")])),
+        wrong("crew", json!([{"id": "a3", "name": "x"}])),
+    ] {
+        fake.script().hauls.says = Some(wrong);
+        let path = format!("{HAULS}/h1");
+        let code = pilot.refused("GET", &path, Value::Null).await;
+        assert_eq!(code, "unreachable");
+    }
+}
+
+#[tokio::test]
+async fn seats_and_crews_are_passed_on() {
+    let (fake, claim) = crew_server(&[]).await;
+    let holder = Pilot::new("crew-passes", &fake).await;
+    let mate = another("crew-passes-mate", &fake, "a3").await;
+    holder.reads(8).await;
+    mate.reads(8).await;
+    let sent = || {
+        let script = fake.script();
+        let mut changes = script.sent.iter().rev();
+        let last = changes.find(|(it, _)| !it.starts_with("GET")).unwrap();
+        last.clone()
+    };
+    let part = format!("{HAULS}/h1/parts/p1");
+    let (seats, crew) = (format!("{part}/seats"), format!("{part}/crew"));
+    let body = json!({"claim": claim, "seats": 1, "reward": 5});
+    let haul = holder.app.act("PUT", &seats, body).await;
+    assert_eq!(haul["parts"][0]["seats"], 1);
+    let only = json!({"claim": claim, "seats": 1});
+    assert_eq!(sent(), ("PUT /v1/hauls/h1/parts/p1/seats".into(), only));
+    let own = json!({"role": "flying", "holder": "a1"});
+    assert_eq!(holder.refused("PUT", &crew, own.clone()).await, "own_part");
+    let joins = json!({"role": "loading", "holder": "a1"});
+    let mut given = joins.clone();
+    given["ship"] = json!("Secret");
+    let haul = mate.app.act("PUT", &crew, given).await;
+    assert_eq!(haul["parts"][0]["crew"][0]["role"], "loading");
+    assert_eq!(sent(), ("PUT /v1/hauls/h1/parts/p1/crew".into(), joins));
+    let shown = mate.hauls().await;
+    assert_eq!(ids(&shown["mine"]), ["h1"]);
+    assert_eq!(shown["open"][0]["crewed"], 1);
+    let none = json!({"claim": claim, "seats": 0});
+    assert_eq!(holder.refused("PUT", &seats, none).await, "seats_taken");
+    let stale = json!({"role": "escort", "holder": "a9"});
+    assert_eq!(mate.refused("PUT", &crew, stale).await, "part_taken");
+    // Leaving is one's own, and so is coming back.
+    let seat = format!("{crew}/a3");
+    let haul = mate.app.act("DELETE", &seat, Value::Null).await;
+    assert_eq!(haul["parts"][0]["crew"], json!([]));
+    let path = "DELETE /v1/hauls/h1/parts/p1/crew/a3";
+    assert_eq!(sent(), (path.into(), Value::Null));
+    assert_eq!(mate.hauls().await["mine"], json!([]));
+    let joins = json!({"role": "escort", "holder": "a1"});
+    mate.app.act("PUT", &crew, joins.clone()).await;
+    // Whom the holder removes can't.
+    let body = json!({"claim": claim});
+    holder.app.act("DELETE", &seat, body.clone()).await;
+    assert_eq!(sent(), (path.into(), body));
+    assert_eq!(mate.refused("PUT", &crew, joins).await, "not_allowed");
+    // Nothing that could lead elsewhere goes into a path or to the server.
+    let before = fake.seen("/v1/hauls/h1/parts");
+    for wrong in ["..%2Fme", "a%3Fb"] {
+        let path = format!("{crew}/{wrong}");
+        assert_eq!(
+            mate.refused("DELETE", &path, Value::Null).await,
+            "not_found"
+        );
+    }
+    let wrong = json!({"role": "x", "holder": "../me"});
+    assert_eq!(mate.refused("PUT", &crew, wrong).await, "not_found");
+    let wrong = json!({"claim": "a b"});
+    assert_eq!(holder.refused("DELETE", &seat, wrong).await, "not_found");
+    assert_eq!(fake.seen("/v1/hauls/h1/parts"), before);
+}
+
+#[tokio::test]
+async fn the_free_parts_are_listed_for_the_page() {
+    let mut second = crewed_haul("h2", &["p3", "p4"]);
+    second["title"] = json!(" Big\u{202e} haul ");
+    let fake = Fake::hauls(vec![crewed_haul("h1", &["p1", "p2"]), second]).await;
+    fake.give(0, 0, Some("a2"));
+    let app = App::new("free-parts");
+    app.community.start();
+    let pilot = Pilot::with(app);
+    let path = format!("{HAULS}/free-parts");
+    let free = async || pilot.app.act("GET", &path, Value::Null).await;
+    let nothing = |state: &str| json!({"state": state, "revision": null, "parts": []});
+    assert_eq!(free().await, nothing("signed_out"));
+    pilot.app.sign_in(&fake).await;
+    // A server from before crews.
+    assert_eq!(free().await, nothing("unsupported"));
+    fake.script().hauls.lists_free_parts = true;
+    let shown = free().await;
+    assert_eq!(shown["state"], "ready");
+    assert_eq!(shown["revision"], 8);
+    let parts = shown["parts"].as_array().unwrap();
+    let listed: Vec<_> = parts
+        .iter()
+        .map(|it| json!([it["haul"], it["part"]["id"], it["number"], it["of"]]))
+        .collect();
+    assert_eq!(
+        json!(listed),
+        json!([["h2", "p3", 1, 2], ["h2", "p4", 2, 2], ["h1", "p2", 2, 2]])
+    );
+    assert_eq!(parts[0]["title"], "Big haul");
+    assert_eq!(parts[0]["poster"]["name"], "Bo");
+    assert_eq!(parts[0]["part"]["pickups"][0]["place"]["id"], "arc-l1");
+    // Nothing of the player's went along.
+    {
+        let script = fake.script();
+        let asked = script
+            .sent
+            .iter()
+            .filter(|(it, _)| it.contains("free-parts"));
+        assert!(asked.clone().all(|(_, body)| body.is_null()));
+        assert_eq!(asked.count(), 2);
+    }
+    let good = json!({"haul": "h1", "title": "x", "poster": null, "number": 1, "of": 1,
+        "part": part("p1")});
+    let list = |parts: Value| json!({"epoch": "e0", "revision": 9, "parts": parts});
+    let with = |key: &str, value: Value| {
+        let mut wrong = good.clone();
+        wrong[key] = value;
+        list(json!([wrong]))
+    };
+    let mut held = part("p1");
+    held["holder"] = json!({"id": "a2", "name": "Bo"});
+    for wrong in [
+        json!([]),
+        list(json!([good, good])),
+        list(json!(vec![good.clone(); FREE_LIMIT + 1])),
+        with("haul", json!("../me")),
+        with("number", json!(0)),
+        with("number", json!(2)),
+        with("of", json!(PART_LIMIT + 1)),
+        with("poster", json!({"id": "a b", "name": "x"})),
+        with("part", held),
+    ] {
+        fake.script().hauls.says = Some(wrong.clone());
+        assert_eq!(free().await, nothing("unreachable"), "{wrong}");
+    }
+    fake.script().hauls.says = Some(list(json!([good])));
+    assert_eq!(free().await["state"], "ready");
+    fake.script().hauls.says = None;
+    fake.fault(Some(Fault::Status(502, "gone")));
+    assert_eq!(free().await, nothing("unreachable"));
+}
+
+#[tokio::test]
+async fn two_of_a_crew_who_tick_at_the_same_moment_both_count() {
+    let crew = a_crew("crew-race").await;
+    let (fake, claim) = (&crew.fake, &crew.theirs.claim);
+    fake.script().hauls.races = Some((Arc::new(Barrier::new(2)), 2));
+    let first = json!([mission(&crew.theirs, &["everus"])]);
+    let second = json!([mission(&crew.mine, &["arc-l1"])]);
+    tokio::join!(crew.holder.plans(first), crew.mate.plans(second));
+    fake.has(0, 0, [true, true, false, false]).await;
+    crew.holder.all_sent().await;
+    crew.mate.all_sent().await;
+    // Both went by the same version, so one of them had to decide again.
+    let sent = fake.progress();
+    assert!(sent.len() >= 3, "{sent:?}");
+    assert_eq!(sent[0]["version"], sent[1]["version"]);
+    assert!(sent.iter().all(|it| it["claim"] == *claim));
+    // Each is told what the other has done, and writes it down.
+    fake.tell();
+    crew.holder
+        .is_told(marked(&crew.theirs, json!({"arc-l1": true}), json!({})))
+        .await;
+    crew.mate
+        .is_told(marked(&crew.mine, json!({"everus": true}), json!({})))
+        .await;
+    let both = ["everus", "arc-l1"];
+    crew.holder
+        .plans(json!([mission(&crew.theirs, &both)]))
+        .await;
+    crew.mate.plans(json!([mission(&crew.mine, &both)])).await;
+    let count = sent.len();
+    sleep(A_WHILE).await;
+    assert_eq!(fake.progress().len(), count);
+    assert_eq!(fake.done(0, 0), [true, true, false, false]);
+}
+
+#[tokio::test]
+async fn what_one_of_a_crew_unticks_of_anothers_stays_unticked() {
+    let crew = a_crew("crew-untick").await;
+    let fake = &crew.fake;
+    crew.holder
+        .plans(json!([mission(&crew.theirs, &["everus"])]))
+        .await;
+    fake.has(0, 0, [false, true, false, false]).await;
+    fake.tell();
+    crew.mate
+        .is_told(marked(&crew.mine, json!({"everus": true}), json!({})))
+        .await;
+    crew.mate
+        .plans(json!([mission(&crew.mine, &["everus"])]))
+        .await;
+    crew.mate.has_settled(&crew.mine, &["everus"]).await;
+    crew.mate.plans(json!([mission(&crew.mine, &[])])).await;
+    fake.has(0, 0, [false; 4]).await;
+    // The holder hasn't written that yet, and does something else meanwhile.
+    fake.tell();
+    crew.holder
+        .is_told(marked(&crew.theirs, json!({"everus": false}), json!({})))
+        .await;
+    crew.holder
+        .plans(json!([mission(&crew.theirs, &["everus", "lorville"])]))
+        .await;
+    fake.has(0, 0, [false, false, true, false]).await;
+    crew.holder
+        .plans(json!([mission(&crew.theirs, &["lorville"])]))
+        .await;
+    crew.holder.all_sent().await;
+    sleep(A_WHILE).await;
+    assert_eq!(fake.done(0, 0), [false, false, true, false]);
+}
+
+#[tokio::test]
+async fn nothing_more_is_sent_for_who_is_removed_while_a_tick_is_on_its_way() {
+    let crew = a_crew("crew-removed").await;
+    let fake = &crew.fake;
+    fake.script().hauls.ousts = Some((0, 0, "a3"));
+    crew.mate
+        .plans(json!([mission(&crew.mine, &["everus"])]))
+        .await;
+    eventually("sent", async || fake.seen(PROGRESS) == 1).await;
+    crew.mate.all_sent().await;
+    fake.tell();
+    eventually("out", async || crew.mate.hauls().await["mine"] == json!([])).await;
+    crew.mate
+        .plans(json!([mission(&crew.mine, &["everus", "arc-l1"])]))
+        .await;
+    sleep(A_WHILE).await;
+    assert_eq!(fake.seen(PROGRESS), 1);
+    assert_eq!(fake.done(0, 0), [false; 4]);
+    assert_eq!(crew.mate.unsent().await, 0);
+    assert_eq!(crew.mate.hauls().await.get("elsewhere"), None);
+    // The holder goes on as before.
+    crew.holder
+        .plans(json!([mission(&crew.theirs, &["baijini"])]))
+        .await;
+    fake.has(0, 0, [false, false, false, true]).await;
+}
+
+#[tokio::test]
+async fn a_part_given_back_ends_it_for_the_crew() {
+    let crew = a_crew("crew-given-back").await;
+    let fake = &crew.fake;
+    fake.fault(Some(Fault::Status(502, "gone")));
+    fake.hang_up();
+    crew.mate
+        .plans(json!([mission(&crew.mine, &["everus"])]))
+        .await;
+    assert_eq!(crew.mate.unsent().await, 1);
+    fake.script().hauls.claim(0, 0, None);
+    fake.script().hauls.claim(0, 0, Some("a2"));
+    fake.tell();
+    fake.fault(None);
+    crew.mate.all_sent().await;
+    sleep(A_WHILE).await;
+    assert_eq!(fake.progress().len(), 0);
+    assert_eq!(fake.done(0, 0), [false; 4]);
+}
+
+#[tokio::test]
+async fn a_haul_closed_with_somebody_elses_tick_is_told_to_the_others() {
+    let (fake, claim) = crew_server(&["a3"]).await;
+    // Only the one part, so that its last stop closes the haul.
+    fake.script().hauls.hauls[0]["parts"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let holder = Pilot::new("crew-closed-holder", &fake).await;
+    let mate = another("crew-closed-mate", &fake, "a3").await;
+    let theirs = holder.claim("h1", "p1", &claim);
+    let mine = mate.claim("h1", "p1", &claim);
+    let most = ["everus", "arc-l1", "lorville"];
+    holder.plans(json!([mission(&theirs, &most)])).await;
+    mate.plans(json!([mission(&mine, &[])])).await;
+    fake.has(0, 0, [true, true, true, false]).await;
+    // The crew member ticks the last two, one of which the holder has done,
+    // and the other is the last of all.
+    let last = ["lorville", "baijini"];
+    mate.plans(json!([mission(&mine, &last)])).await;
+    fake.has(0, 0, [true; 4]).await;
+    mate.all_sent().await;
+    fake.tell();
+    holder
+        .is_told(marked(&theirs, json!({}), json!({"baijini": true})))
+        .await;
+    let all = ["everus", "arc-l1", "lorville", "baijini"];
+    holder.plans(json!([mission(&theirs, &all)])).await;
+    holder.all_sent().await;
+    // The crew member learns the rest, although the haul is closed.
+    mate.is_told(marked(
+        &mine,
+        json!({"arc-l1": true, "everus": true}),
+        json!({}),
+    ))
+    .await;
+    let sent = fake.progress().len();
+    mate.plans(json!([mission(&mine, &all)])).await;
+    sleep(A_WHILE).await;
+    assert_eq!(fake.progress().len(), sent);
+    assert_eq!(mate.unsent().await, 0);
+}
+
+#[tokio::test]
+async fn what_one_of_a_crew_ticks_offline_joins_what_the_others_did() {
+    let crew = a_crew("crew-offline").await;
+    let fake = &crew.fake;
+    // Only the crew member is away.
+    crew.mate.app.community.state().session = None;
+    crew.mate.app.community.wake();
+    crew.mate
+        .plans(json!([mission(&crew.mine, &["everus"])]))
+        .await;
+    let mate = crew.mate.restart(|_| {}).await;
+    crew.holder
+        .plans(json!([mission(&crew.theirs, &["lorville"])]))
+        .await;
+    fake.has(0, 0, [false, true, true, false]).await;
+    mate.all_sent().await;
+    fake.tell();
+    mate.is_told(marked(&crew.mine, json!({}), json!({"lorville": true})))
+        .await;
+}
+
+#[tokio::test]
+async fn whoever_comes_back_to_a_crew_undoes_nothing_with_an_old_plan() {
+    for elsewhere in [false, true] {
+        let crew = a_crew(&format!("crew-back-{elsewhere}")).await;
+        let fake = &crew.fake;
+        crew.mate
+            .plans(json!([mission(&crew.mine, &["everus"])]))
+            .await;
+        fake.has(0, 0, [false, true, false, false]).await;
+        crew.mate.has_settled(&crew.mine, &["everus"]).await;
+        let path = format!("{HAULS}/h1/parts/p1/crew");
+        if elsewhere {
+            // On another device.
+            fake.script().hauls.leave(0, 0, "a3");
+            fake.tell();
+            eventually("out", async || crew.mate.hauls().await["mine"] == json!([])).await;
+        } else {
+            let seat = format!("{path}/a3");
+            crew.mate.app.act("DELETE", &seat, Value::Null).await;
+        }
+        // The holder unticks it, while the other still has it ticked.
+        fake.mark("everus", false);
+        crew.mate
+            .plans(json!([mission(&crew.mine, &["everus"])]))
+            .await;
+        sleep(A_WHILE).await;
+        assert_eq!(fake.progress().len(), 1, "nothing while out");
+        if elsewhere {
+            fake.script().hauls.join(0, 0, "a3", "loading");
+            fake.tell();
+        } else {
+            let body = json!({"role": "loading", "holder": "a1"});
+            crew.mate.app.act("PUT", &path, body).await;
+        }
+        crew.mate
+            .is_told(marked(&crew.mine, json!({"everus": false}), json!({})))
+            .await;
+        sleep(A_WHILE).await;
+        assert_eq!(fake.done(0, 0), [false; 4]);
+        // And what they do from now on counts again.
+        crew.mate
+            .plans(json!([mission(&crew.mine, &["lorville"])]))
+            .await;
+        fake.has(0, 0, [false, false, true, false]).await;
+    }
 }

@@ -7,7 +7,7 @@ let focused = null;
 class Element extends EventTarget {
   constructor(tagName) {
     super();
-    Object.assign(this, { tagName, parentElement: null, children: [], attributes: new Map(), dataset: {}, hidden: false, checked: false, value: "", id: "", className: "", type: "" });
+    Object.assign(this, { tagName, parentElement: null, children: [], attributes: new Map(), dataset: {}, hidden: false, checked: false, value: "", style: { setProperty(name, value) { this[name] = value; } }, id: "", className: "", type: "" });
   }
   get textContent() { return this.children.map((child) => typeof child === "string" ? child : child.textContent).join(""); }
   set textContent(text) { this.replaceChildren(...text === "" ? [] : [String(text)]); }
@@ -29,6 +29,15 @@ class Element extends EventTarget {
   }
   append(...nodes) { this.#insert(this.children.length, nodes); }
   prepend(...nodes) { this.#insert(0, nodes); }
+  remove() {
+    this.parentElement?.children.splice(this.parentElement.children.indexOf(this), 1);
+    this.parentElement = null;
+  }
+  replaceWith(node) {
+    this.before(node);
+    this.parentElement.children.splice(this.parentElement.children.indexOf(this), 1);
+    this.parentElement = null;
+  }
   before(...nodes) { this.parentElement.#insert(this.parentElement.children.indexOf(this), nodes); }
   setAttribute(name, value) {
     this.attributes.set(name, value);
@@ -79,8 +88,14 @@ class Element extends EventTarget {
     for (; node.parentElement; node = node.parentElement) if (node.hidden) return [];
     return node === document.body && !node.hidden ? [{}] : [];
   }
+  /** Where a test puts it. */
+  rect = { top: 0, bottom: 0 };
+  getBoundingClientRect() { return this.rect; }
   focus() { if (this.getClientRects().length) focused = this; }
   select() {}
+  scrollIntoView() {}
+  setCustomValidity(text) { this.validity = { customError: text !== "" }; }
+  validity = { customError: false };
   showModal() { this.open = true; }
   close() { this.open = false; }
   click() { this.dispatchEvent(new Event("click")); }

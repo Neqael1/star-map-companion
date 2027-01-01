@@ -3,10 +3,16 @@
 
   scripts/import-ship-model.py <StarBreaker checkout> <Data.p4k> [ship id ...] [--faces N] [--detail N] [--out DIR] [--work DIR]
   scripts/import-ship-model.py ~/StarBreaker .../LIVE/Data.p4k hull-a hull-b
+  scripts/import-ship-model.py ~/StarBreaker .../LIVE/Data.p4k --facts
 
-Writes web/models/<ship id>.glb for each ship (every ship in SHIPS when none are named). Needs a release build of
+Writes web/models/<ship id>.glb for each ship (every one when none are named). Needs a release build of
 https://github.com/diogotr7/StarBreaker including dump-ship-clips.rs, and numpy, scipy, scikit-image and
 fast-simplification. The game files are only read. --work keeps the large raw exports for the next run.
+The hulls are simplified from the game's models, which belong to Cloud Imperium Games.
+
+Ships that carry cargo are in SHIPS. Every other vehicle is only in data/hulls.json: its first class is the game
+entity, and "model" names another hull's file when the two look the same. To add one, write its id, name,
+manufacturer, classes and model there, build the model, and let --facts fill in the kind, shield sides and size.
 
 The exported ship has a node for every mount point, its loadout says which cargo grid each one holds, and the grid's
 inventory record gives its size. A mount point is the bottom centre of its grid. Ships that carry cargo unfolded are
@@ -26,6 +32,7 @@ import numpy as np
 from scipy import ndimage
 from skimage.measure import marching_cubes
 
+ROOT = Path(__file__).resolve().parent.parent
 SHIP_FILES = "Objects/Spaceships/Ships/"
 # Ship id: game entity, then the rigs to pose and the animation that unfolds each.
 SHIPS = {
@@ -79,6 +86,7 @@ SHIPS = {
     "c1-spirit": ("CRUS_Spirit_C1", {}),
     "golem-ox": ("DRAK_Golem_OX", {}),
     "galaxy-base": ("RSI_Galaxy", {}),
+    "galaxy-cargo": ("RSI_Galaxy_TEMP_Cargo", {}),
     "cutlass-black": ("DRAK_Cutlass_Black", {}),
     "600i": ("ORIG_600i", {}),
     "400i": ("ORIG_400i", {}),
@@ -149,6 +157,8 @@ FITTED = {
 MAY_CARRY = re.compile(r"^(?!controlpanel|.*cargogrid).*(cargo|_lift|elevator|filler|_module|_rack)")
 CELL = 1.25
 GAP = 1.6
+# Vehicles shorter than this many metres get finer samples and fewer faces.
+SMALL = 9
 BOXES = {1: (1, 1, 1), 2: (1, 2, 1), 4: (2, 2, 1), 8: (2, 2, 2), 16: (2, 4, 2), 24: (2, 6, 2), 32: (2, 8, 2)}
 STARBOARD, UP, AFT = np.eye(3)
 FLOATS = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
@@ -360,6 +370,10 @@ def find_mount(model, steps, taken):
         options = [index for index in model.below(level) if (index, port) not in taken]
         found = next((index for name in (node, port) if name for index in options if model.names[index] == name), None)
         if found is None and node:
+            # A module without a model of its own leaves what it holds, such as a lift, elsewhere in the ship.
+            found = next((index for index in model.below(model.roots)
+                          if (index, port) not in taken and model.names[index] == node), None)
+        if found is None and node:
             raise SystemExit(f"No node for mount point {'/'.join(step[0] for step in steps)}")
         if found is not None:
             level, world = [found], model.world[found]
@@ -394,8 +408,14 @@ def place(mount, size, largest):
 def outer_shell(triangles, detail, faces):
     """Fill everything the outside cannot reach, then wrap what is left in a smooth, light mesh."""
     corners = np.concatenate(list(triangles))
+    # A few records leave loose parts a kilometre away.
+    low, high = np.percentile(corners, (1, 99), axis=(0, 1))
+    spread = (high - low).max()
+    corners = corners[((corners > low - spread) & (corners < high + spread)).all((1, 2))]
     size = np.ptp(corners, (0, 1)).max()
-    voxel = max(size / detail, 0.03)
+    small = size < SMALL
+    voxel = max(size / detail, 0.015 if small else 0.03)
+    faces = faces * 4 // 5 if small else faces
     # Block openings narrower than GAP to find the space around the ship. Small vehicles need a smaller one.
     reach = max(2, round(min(GAP, size * 0.08) / 2 / voxel))
     margin = reach + 4
@@ -416,16 +436,16 @@ def outer_shell(triangles, detail, faces):
     near = ndimage.distance_transform_edt(~filled).astype(np.float32) <= reach
     around, _ = ndimage.label(~near)
     outside = ndimage.binary_dilation(around == around[0, 0, 0], iterations=round(reach * 1.5) + 1, mask=~filled)
-    solid = ~outside
-    pieces, _ = ndimage.label(solid)
+    field = ndimage.gaussian_filter((~outside).astype(np.float32), 1)
+    # Leave out loose scraps, such as the tip of an aerial too thin to be kept whole.
+    pieces, _ = ndimage.label(field > 0.4)
     sizes = np.bincount(pieces.ravel())
     sizes[0] = 0
-    solid = (sizes >= sizes.sum() * 0.002)[pieces]
-    field = ndimage.gaussian_filter(solid.astype(np.float32), 1)
+    field[(pieces > 0) & (sizes < sizes.sum() * 0.002)[pieces]] = 0
     vertices, triangles, _, _ = marching_cubes(field, 0.4)
     vertices, triangles = (low + (vertices + 0.5) * voxel).astype(np.float32), triangles.astype(np.int32)
-    # Busy hulls stop short of the target at the usual setting.
-    for effort in (7, 9, 10):
+    # Going straight to the usual effort of 7 leaves some hulls a crude lump. Busy ones need more than that.
+    for effort in range(1, 11):
         if len(triangles) > faces:
             vertices, triangles = fast_simplification.simplify(vertices, triangles, target_count=faces, agg=effort)
     return vertices, triangles
@@ -458,8 +478,41 @@ def write(path, vertices, triangles, grids):
                      + text + struct.pack("<I", len(data)) + b"BIN\0" + data)
 
 
+def read_hulls():
+    return json.loads((ROOT / "data/hulls.json").read_text())["hulls"]
+
+
+def own_models():
+    """The game entity of each hull without a cargo grid that has a model of its own."""
+    return {hull["id"]: hull["classes"][0] for hull in read_hulls()
+            if hull["id"] not in SHIPS and hull["model"] == f'/models/{hull["id"]}.glb'}
+
+
+def write_facts(game):
+    """Fill in what the game's files and the finished models say about every hull."""
+    hulls = read_hulls()
+    names = {"Bubble": "bubble", "FrontBack": "front-back", "Quadrant": "quadrant"}
+    faces = game.table("SCItemShieldEmitterParams", "FaceType")
+    movement = game.table("VehicleComponentParams", "movementClass")
+    hovering = game.table("VehicleComponentParams", "isGravlevVehicle")
+    for hull in hulls:
+        entity = (SHIPS[hull["id"]][0] if hull["id"] in SHIPS else hull["classes"][0]).lower()
+        # Suits have no movement class. They walk.
+        flies = movement.get(entity) == ["Spaceship"]
+        hull["kind"] = "hover" if flies and hovering[entity] == ["true"] else "ship" if flies else "ground"
+        shields = [faces[item][0] for _, item, _ in game.entries(game.loadout(entity, True)) if item in faces]
+        hull["shield"] = names[shields[0]] if shields else None
+        # The game's own dimensions are room to spawn in: often far off, and in no fixed order.
+        box = Model(ROOT / f'web{hull["model"]}').gltf["accessors"][0]
+        width, height, length = (round(high - low, 1) for low, high in zip(box["min"], box["max"]))
+        hull["size"] = {"length": length, "width": width, "height": height}
+    order = lambda hull: (hull["manufacturer"].lower(), hull["name"].lower())
+    lines = [json.dumps(hull, ensure_ascii=False, separators=(",", ":")) for hull in sorted(hulls, key=order)]
+    (ROOT / "data/hulls.json").write_text('{"hulls":[\n' + ",\n".join(lines) + "\n]}\n")
+
+
 def build(ship, options, work, game):
-    entity, rigs = SHIPS[ship]
+    entity, rigs = SHIPS.get(ship) or (own_models()[ship], {})
     build_folder = options.starbreaker / "target/release"
     tool = build_folder / "starbreaker"
 
@@ -489,7 +542,8 @@ def build(ship, options, work, game):
 
     parts = [model, *(module for module, _ in modules.values())]
     grids, taken = [], {part: set() for part in parts}
-    for item, steps in game.fitted(entity.lower(), swaps={port: item for port, (item, _) in swaps.items()}):
+    carried = game.fitted(entity.lower(), swaps={port: item for port, (item, _) in swaps.items()}) if ship in SHIPS else ()
+    for item, steps in carried:
         if not (size := game.grid(item)):
             continue
         ports = [port for port, _, _ in steps]
@@ -500,10 +554,11 @@ def build(ship, options, work, game):
         name = next(way for way in (name, f"{ports[0].removeprefix('hardpoint_')}_{name}", *(f"{name}_{n}" for n in range(2, 99)))
                     if way not in {grid["name"] for grid in grids})
         grids.append({"name": name, **place(find_mount(part, steps[inside:], taken[part]), *size)})
-    if not grids:
+    if ship in SHIPS and not grids:
         raise SystemExit(f"No cargo grids found in {entity}'s loadout")
 
-    vertices, triangles = outer_shell((corners for part in parts for corners in part.triangles()), options.detail, options.faces)
+    corners = (corners for part in parts for corners in part.triangles())
+    vertices, triangles = outer_shell(corners, options.detail, options.faces)
     target = options.out / f"{ship}.glb"
     write(target, vertices, triangles, grids)
     total = sum(grid["width"] * grid["height"] * grid["length"] for grid in grids)
@@ -521,16 +576,20 @@ def main():
     parser.add_argument("ships", nargs="*", metavar="ship id")
     parser.add_argument("--faces", type=int, default=5000)
     parser.add_argument("--detail", type=int, default=400, help="samples along the ship's longest side")
-    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent.parent / "web/models")
+    parser.add_argument("--out", type=Path, default=ROOT / "web/models")
     parser.add_argument("--work", type=Path)
+    parser.add_argument("--facts", action="store_true", help="only update the kind, shield sides and size in data/hulls.json")
     options = parser.parse_args()
-    if unknown := set(options.ships) - set(SHIPS):
+    ships = options.ships or [*SHIPS, *own_models()]
+    if unknown := set(ships) - {*SHIPS, *own_models()}:
         parser.error(f"unknown ship: {', '.join(sorted(unknown))}")
     with tempfile.TemporaryDirectory() as folder:
         work = options.work or Path(folder)
         work.mkdir(parents=True, exist_ok=True)
         game = GameData(options.starbreaker / "target/release/starbreaker", options.archive, work)
-        for ship in options.ships or SHIPS:
+        if options.facts:
+            return write_facts(game)
+        for ship in ships:
             build(ship, options, work, game)
 
 

@@ -1,21 +1,24 @@
 // The game writes the same ship with and without a "_GS" part, depending on where the name comes from.
-const plain = (gameClass) => (gameClass ?? "").toLowerCase().split("_").filter((part) => part && part !== "gs").join("_");
+export const plain = (gameClass) => (gameClass ?? "").toLowerCase().split("_").filter((part) => part && part !== "gs").join("_");
 const plainName = (name) => (name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 
 /**
  * The cargo ship a telemetry vehicle stands for, or null for one without a cargo grid.
- * Entries that share a hull, such as one ship with different modules, can't be told apart
- * by the game's name, so the one already chosen is kept.
+ * The game doesn't always say which module a ship has. So a chosen ship that is the reported one
+ * with a module, see `module_of`, is kept. With a class of its own, or one that isn't known here,
+ * the ship has another module.
  */
 export function flownShip(ships, vehicle, chosen) {
   if (!vehicle) return null;
   const wanted = plain(vehicle.class_name);
   let matches = wanted ? ships.filter((ship) => plain(ship.game_class) === wanted) : [];
+  const isKnown = matches.length > 0 || !wanted;
   if (!matches.length) {
     const name = plainName(vehicle.name);
     matches = name ? ships.filter((ship) => plainName(ship.name) === name) : [];
   }
-  return matches.find(({ id }) => id === chosen) ?? matches[0] ?? null;
+  const kept = ships.find(({ id }) => id === chosen);
+  return kept && matches.some(({ id }) => id === kept.id || isKnown && id === kept.module_of) ? kept : matches[0] ?? null;
 }
 
 /**

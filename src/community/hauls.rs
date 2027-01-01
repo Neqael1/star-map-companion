@@ -37,6 +37,7 @@ use crate::{
     feedback::words::Community as Private,
     settings::HaulProgress,
     shared_plan::{Claim, Current, SharedPlan},
+    telemetry::SHARED_TELEMETRY,
 };
 
 /// Without a live connection, the server is asked again no sooner than this.
@@ -673,6 +674,8 @@ struct Shown {
     closed: Vec<Summary>,
     mine: Vec<Haul>,
     unsent: usize,
+    /// Whether what only the game's telemetry says may be posted.
+    shared_telemetry: bool,
     /// Left out if there is nothing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     elsewhere: Vec<progress::Elsewhere>,
@@ -1011,6 +1014,7 @@ impl Community {
             closed: Vec::new(),
             mine: Vec::new(),
             unsent: 0,
+            shared_telemetry: SHARED_TELEMETRY,
             elsewhere: Vec::new(),
         };
         let Some((key, account)) = session else {

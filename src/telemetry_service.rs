@@ -1,7 +1,12 @@
-//! One background poller owns the credential and game connection. Browsers only
-//! receive the public status and can disconnect without stopping the poller.
+//! One background reader owns the credential and game connection. Browsers only
+//! receive the public status and can disconnect without stopping the reader.
+//!
+//! The game sends a frame about 20 times a second for as long as the connection
+//! lasts. The status is taken from one of them every 3 seconds, and the balances
+//! with it. The vitals follow every change, as far as somebody can follow that.
 use std::{
     collections::VecDeque,
+    pin::Pin,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -14,13 +19,25 @@ use tokio::{
 
 use crate::{
     game_log::EndedMission,
-    telemetry::{self, Snapshot},
+    telemetry::{self, Frame, Snapshot},
     vault::{self, Operation, Vault},
+    vitals::{self, Vitals},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// For how long the game may say nothing before it counts as gone.
+const PATIENCE: Duration = Duration::from_secs(4);
+const TIMED_OUT: &str = "Timed out waiting for Star Citizen telemetry.";
+/// The vitals are told no more often than this.
+const SHOW_EVERY: Duration = Duration::from_millis(250);
+/// Older ones would only mislead.
+const VITALS_AGE: Duration = Duration::from_secs(5);
+/// The game never has to wait for long, and nothing piles up.
+const FRAMES: usize = 8;
 const MAX_RETRY: Duration = Duration::from_secs(30);
 pub const MAX_AGE: Duration = Duration::from_secs(10);
+/// It isn't known yet whether there is a saved passphrase.
+const RESTORING: &str = "restoring";
 const UNAVAILABLE: &str = "The telemetry background service is unavailable.";
 
 #[derive(Clone, Serialize, Default)]
@@ -186,6 +203,7 @@ type Command = (Change, oneshot::Sender<Result<TelemetryStatus, String>>);
 pub struct TelemetryService {
     commands: mpsc::Sender<Command>,
     status: watch::Receiver<TelemetryStatus>,
+    vitals: watch::Receiver<Shown>,
     balances: Arc<Mutex<BalanceHistory>>,
 }
 
@@ -193,14 +211,14 @@ impl TelemetryService {
     pub fn new() -> Self {
         Self::start(
             Vault::new(vault::keyring("game-telemetry")),
-            |passphrase| async move { telemetry::read_snapshot(&passphrase).await },
+            |passphrase, frames| async move { telemetry::stream(&passphrase, frames).await },
         )
     }
 
     /// Connected to neither the keyring nor the game.
     #[cfg(test)]
     pub fn disconnected() -> Self {
-        Self::start(Vault::new(|_| Ok(None)), |_| std::future::pending())
+        Self::start(Vault::new(|_| Ok(None)), |_, _| std::future::pending())
     }
 
     /// Says what a test wants the game to have said, so long ago.
@@ -210,6 +228,7 @@ impl TelemetryService {
         let service = Self {
             commands: mpsc::channel(1).0,
             status,
+            vitals: watch::channel(None).1,
             balances: Arc::default(),
         };
         let say = move |snapshot: Option<Snapshot>, ago| {
@@ -225,54 +244,135 @@ impl TelemetryService {
         (service, say)
     }
 
-    fn start<F>(vault: Vault, read: impl Fn(Arc<str>) -> F + Send + Sync + 'static) -> Self
+    /// Shows what a test wants of the player, and whether it is connected at all.
+    #[cfg(test)]
+    pub fn showing() -> (Self, impl Fn(bool, Option<Vitals>) + Clone + use<>) {
+        let (publish, status) = watch::channel(TelemetryStatus::default());
+        let (show, vitals) = watch::channel(None);
+        let service = Self {
+            commands: mpsc::channel(1).0,
+            status,
+            vitals,
+            balances: Arc::default(),
+        };
+        let publish = Arc::new((publish, show));
+        let say = move |enabled, vitals: Option<Vitals>| {
+            publish.1.send_if_modified(|shown| {
+                let was_nothing = std::mem::replace(shown, vitals.map(Arc::new)).is_none();
+                shown.is_some() || !was_nothing
+            });
+            publish.0.send_if_modified(|status| {
+                std::mem::replace(&mut status.enabled, enabled) != enabled
+            });
+        };
+        (service, say)
+    }
+
+    /// `read` passes on every frame and returns why there are no more.
+    fn start<F>(
+        vault: Vault,
+        read: impl Fn(Arc<str>, mpsc::Sender<Frame>) -> F + Send + Sync + 'static,
+    ) -> Self
     where
-        F: Future<Output = Result<Snapshot, String>> + Send,
+        F: Future<Output = String> + Send + 'static,
     {
         let (commands, mut inbox) = mpsc::channel::<Command>(8);
         let (publish, status) = watch::channel(TelemetryStatus {
-            phase: "restoring",
+            phase: RESTORING,
             message: "Checking for a saved telemetry passphrase…".into(),
             ..Default::default()
         });
+        let (show, vitals) = watch::channel(None);
         let balances = Arc::new(Mutex::new(BalanceHistory::default()));
         let history = balances.clone();
         tokio::spawn(async move {
             let mut worker = Worker::restore(vault, history).await;
             publish.send_replace(worker.status.clone());
-            let mut next_poll = Instant::now();
+            let mut display = Display::new(show);
+            let mut stream: Option<Stream> = None;
+            let mut next_try = Instant::now();
             let mut delay = POLL_INTERVAL;
             loop {
-                // A command drops the in-flight read or sleep. No detached
-                // poll can publish stale game data after pause or replacement.
-                tokio::select! {
+                let is_missing = worker.status.enabled && stream.is_none();
+                let overdue = stream.as_ref().map(|stream| stream.overdue);
+                // A command drops the connection or sleep. Nothing detached can
+                // publish stale game data after pause or replacement.
+                let failure = tokio::select! {
                     biased;
                     command = inbox.recv() => {
                         let Some((change, reply)) = command else { break };
+                        stream = None;
+                        display.clear();
                         let result = worker.apply(change).await;
                         publish.send_replace(worker.status.clone());
                         let _ = reply.send(result.map(|()| worker.status.fresh()));
                         delay = POLL_INTERVAL;
-                        next_poll = Instant::now();
+                        next_try = Instant::now();
+                        continue;
                     }
-                    result = async {
-                        sleep_until(next_poll).await;
-                        read(worker.passphrase.clone().expect("enabled telemetry requires a credential")).await
-                    }, if worker.status.enabled => {
-                        let retry = worker.record(result).await;
-                        publish.send_replace(worker.status.clone());
-                        if !retry { delay = POLL_INTERVAL; }
-                        next_poll = Instant::now() + delay;
-                        if retry { delay = (delay * 2).min(MAX_RETRY); }
+                    () = until(display.next()) => {
+                        display.catch_up();
+                        continue;
                     }
+                    heard = hear(&mut stream) => match heard {
+                        Heard::Frame(frame) => {
+                            display.note(&frame);
+                            let snapshot = stream.as_mut().and_then(|it| it.sample(&frame));
+                            if let Some(snapshot) = snapshot {
+                                worker.record(Ok(snapshot)).await;
+                                publish.send_replace(worker.status.clone());
+                                delay = POLL_INTERVAL;
+                            }
+                            continue;
+                        }
+                        Heard::End(error) => {
+                            stream = None;
+                            error
+                        }
+                    },
+                    () = until(overdue) => {
+                        let is_empty = stream.as_mut().is_some_and(Stream::is_without_player);
+                        if !is_empty {
+                            stream = None;
+                        }
+                        TIMED_OUT.to_owned()
+                    }
+                    () = sleep_until(next_try), if is_missing => {
+                        let passphrase = worker.passphrase.clone();
+                        let passphrase = passphrase.expect("enabled telemetry requires a credential");
+                        stream = Some(Stream::open(|frames| read(passphrase, frames)));
+                        display.start_over();
+                        continue;
+                    }
+                };
+                worker.record(Err(failure)).await;
+                publish.send_replace(worker.status.clone());
+                if !worker.status.enabled {
+                    display.clear();
+                }
+                if stream.is_none() {
+                    next_try = Instant::now() + delay;
+                    delay = (delay * 2).min(MAX_RETRY);
                 }
             }
         });
         Self {
             commands,
             status,
+            vitals,
             balances,
         }
+    }
+
+    /// Whether the player wants to be connected, as far as is known.
+    pub fn is_wanted(&self) -> bool {
+        let status = self.status.borrow();
+        status.enabled || status.phase == RESTORING
+    }
+
+    /// How the player and what they fly are doing. `None` if that isn't known now.
+    pub fn vitals(&self) -> watch::Receiver<Shown> {
+        self.vitals.clone()
     }
 
     /// The balances seen so far. They are not part of the status, which devices poll.
@@ -287,7 +387,7 @@ impl TelemetryService {
         self.status.borrow().fresh()
     }
 
-    /// Told whenever the game has been asked, or the connection is another one.
+    /// Told every 3 seconds while the game answers, or if the connection is another one.
     pub fn watch(&self) -> watch::Receiver<TelemetryStatus> {
         self.status.clone()
     }
@@ -352,6 +452,167 @@ fn validate(passphrase: &str) -> Result<(), String> {
         return Err("Enter a telemetry passphrase of 1 to 128 printable ASCII characters.".into());
     }
     Ok(())
+}
+
+/// One connection to the game.
+struct Stream {
+    /// Ends with the reason why there are no more frames.
+    reading: Pin<Box<dyn Future<Output = String> + Send>>,
+    frames: mpsc::Receiver<Frame>,
+    end: Option<String>,
+    reader: telemetry::Reader,
+    /// When the next snapshot is to be taken, and until when one has to come.
+    due: Instant,
+    overdue: Instant,
+    /// The last frame came while there was no player, and when.
+    empty: Option<Instant>,
+}
+
+enum Heard {
+    Frame(Box<Frame>),
+    End(String),
+}
+
+impl Stream {
+    fn open<F>(read: impl FnOnce(mpsc::Sender<Frame>) -> F) -> Self
+    where
+        F: Future<Output = String> + Send + 'static,
+    {
+        let (sender, frames) = mpsc::channel(FRAMES);
+        let now = Instant::now();
+        Self {
+            reading: Box::pin(read(sender)),
+            frames,
+            end: None,
+            reader: telemetry::Reader::default(),
+            due: now,
+            overdue: now + PATIENCE,
+            empty: None,
+        }
+    }
+
+    async fn hear(&mut self) -> Heard {
+        loop {
+            // What came before the end counts.
+            if let Ok(mut frame) = self.frames.try_recv() {
+                self.reader.note(&mut frame);
+                return Heard::Frame(Box::new(frame));
+            }
+            if let Some(end) = self.end.take() {
+                return Heard::End(end);
+            }
+            tokio::select! {
+                biased;
+                Some(mut frame) = self.frames.recv() => {
+                    self.reader.note(&mut frame);
+                    return Heard::Frame(Box::new(frame));
+                }
+                end = &mut self.reading => self.end = Some(end),
+            }
+        }
+    }
+
+    /// The snapshot from this frame, if it is time for one.
+    fn sample(&mut self, frame: &Frame) -> Option<Snapshot> {
+        let now = Instant::now();
+        self.empty = frame.actor.is_none().then_some(now);
+        if now < self.due {
+            return None;
+        }
+        let snapshot = self.reader.snapshot(frame)?;
+        self.due = now + POLL_INTERVAL;
+        self.overdue = self.due + PATIENCE;
+        Some(snapshot)
+    }
+
+    /// The game is in its menu or loading. A new connection would hear nothing
+    /// else, and this one hears at once when the player is there again. But it
+    /// has to go on saying so.
+    fn is_without_player(&mut self) -> bool {
+        self.overdue = Instant::now() + PATIENCE;
+        self.empty.is_some_and(|at| at.elapsed() < PATIENCE)
+    }
+}
+
+async fn hear(stream: &mut Option<Stream>) -> Heard {
+    match stream {
+        Some(stream) => stream.hear().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn until(at: Option<Instant>) {
+    match at {
+        Some(at) => sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+type Shown = Option<Arc<Vitals>>;
+
+/// Tells what the frames say of the player and the vehicle, in a speed that
+/// somebody can follow.
+struct Display {
+    show: watch::Sender<Shown>,
+    reader: vitals::Observer,
+    /// Something newer than what is shown.
+    newer: Option<Option<Vitals>>,
+    /// Nothing is shown before this.
+    pause: Instant,
+    expires: Option<Instant>,
+}
+
+impl Display {
+    fn new(show: watch::Sender<Shown>) -> Self {
+        Self {
+            show,
+            reader: vitals::Observer::default(),
+            newer: None,
+            pause: Instant::now(),
+            expires: None,
+        }
+    }
+
+    /// The connection is another one. What is shown stands until that says more.
+    fn start_over(&mut self) {
+        self.reader = vitals::Observer::default();
+    }
+
+    fn note(&mut self, frame: &Frame) {
+        let Some(vitals) = self.reader.read(frame) else {
+            return;
+        };
+        let now = Instant::now();
+        self.expires = Some(now + VITALS_AGE);
+        let is_shown = self.show.borrow().as_deref() == vitals.as_ref();
+        self.newer = (!is_shown).then_some(vitals);
+        if now >= self.pause {
+            self.catch_up();
+        }
+    }
+
+    /// When there is something to do, whatever the game says until then.
+    fn next(&self) -> Option<Instant> {
+        let pause = self.newer.as_ref().map(|_| self.pause);
+        pause.into_iter().chain(self.expires).min()
+    }
+
+    fn catch_up(&mut self) {
+        let now = Instant::now();
+        if self.expires.is_some_and(|expires| expires <= now) {
+            return self.clear();
+        }
+        if let Some(vitals) = self.newer.take_if(|_| self.pause <= now) {
+            self.show.send_replace(vitals.map(Arc::new));
+            self.pause = now + SHOW_EVERY;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.newer = None;
+        self.expires = None;
+        self.show.send_if_modified(|shown| shown.take().is_some());
+    }
 }
 
 struct Worker {
@@ -484,7 +745,7 @@ impl Worker {
         );
     }
 
-    async fn record(&mut self, result: Result<Snapshot, String>) -> bool {
+    async fn record(&mut self, result: Result<Snapshot, String>) {
         if result.is_err() {
             self.update_balances(BalanceHistory::interrupt);
         }
@@ -500,7 +761,6 @@ impl Worker {
                 self.status.updated_at = Some(now);
                 self.status
                     .set_phase("connected", "Live telemetry connected.");
-                false
             }
             Err(error)
                 if error.contains("rejected the passphrase")
@@ -515,12 +775,10 @@ impl Worker {
                     "blocked",
                     "Game telemetry rejected the passphrase. Update it to reconnect.",
                 );
-                false
             }
             Err(error) => {
                 self.status
                     .set_phase("retry", format!("{error} Retrying shortly."));
-                true
             }
         }
     }
@@ -529,7 +787,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::{pause, timeout};
+    use tokio::time::{pause, sleep, timeout};
 
     const DONE: i64 = 1_000_000;
 
@@ -676,21 +934,6 @@ mod tests {
         assert_eq!(history.balances.len(), 1);
     }
 
-    #[tokio::test]
-    async fn polls_feed_the_history_until_the_connection_is_forgotten() {
-        let service = TelemetryService::start(Memory::default().vault(), |_| async {
-            Ok(Snapshot {
-                balance: Some(500),
-                ..Snapshot::default()
-            })
-        });
-        service.configure("a".into(), false, true).await.unwrap();
-        phase(&service, "connected").await;
-        assert_eq!(service.balances().balances[0].amount, 500);
-        service.forget().await;
-        assert!(service.balances().balances.is_empty());
-    }
-
     #[derive(Clone, Default)]
     struct Memory(Arc<Mutex<Option<String>>>);
 
@@ -711,20 +954,110 @@ mod tests {
 
     async fn phase(service: &TelemetryService, phase: &str) -> TelemetryStatus {
         let mut view = service.status.clone();
-        timeout(Duration::from_secs(2), view.wait_for(|s| s.phase == phase))
+        timeout(Duration::from_secs(20), view.wait_for(|s| s.phase == phase))
             .await
             .expect("phase did not arrive")
             .unwrap()
             .clone()
     }
 
+    /// A frame with this much money in it.
+    fn frame(balance: i64) -> Frame {
+        let state = telemetry::ActorState {
+            uec_balance: balance,
+            ..Default::default()
+        };
+        Frame {
+            actor: Some(telemetry::ActorFrame {
+                state: Some(state),
+                vitals: None,
+            }),
+            ..Frame::default()
+        }
+    }
+
+    /// The same with this much health left, of 100.
+    fn hurt(health: f32) -> Frame {
+        let mut frame = frame(500);
+        let gauge = telemetry::Gauge {
+            current: health,
+            max: 100.0,
+        };
+        frame.actor.as_mut().unwrap().vitals = Some(telemetry::ActorVitals {
+            health: Some(gauge),
+            ..Default::default()
+        });
+        frame
+    }
+
+    /// The other end of a connection to the game.
+    struct Game {
+        phrase: Arc<str>,
+        frames: mpsc::Sender<Frame>,
+        end: oneshot::Sender<String>,
+    }
+
+    impl Game {
+        async fn say(&self, frame: Frame) {
+            assert!(self.frames.send(frame).await.is_ok(), "still listening");
+        }
+
+        /// The same frame 20 times a second for so long.
+        async fn go_on(&self, frame: &Frame, time: Duration) {
+            let until = Instant::now() + time;
+            while Instant::now() < until {
+                self.say(frame.clone()).await;
+                sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        fn end(self, error: &str) {
+            self.end.send(error.into()).unwrap();
+        }
+    }
+
+    /// A service that is connected to a game with each new connection.
+    async fn playing(vault: Vault) -> (TelemetryService, mpsc::UnboundedReceiver<Game>) {
+        let (started, games) = mpsc::unbounded_channel();
+        let service = TelemetryService::start(vault, move |phrase, frames| {
+            let (end, ended) = oneshot::channel();
+            let game = Game {
+                phrase,
+                frames,
+                end,
+            };
+            assert!(started.send(game).is_ok());
+            async move { ended.await.unwrap() }
+        });
+        let configured = service.configure("first".into(), false, true).await;
+        assert!(configured.unwrap().enabled);
+        (service, games)
+    }
+
+    /// Says something once, and then nothing until the connection is dropped.
+    async fn says(frame: Frame, frames: mpsc::Sender<Frame>) -> String {
+        let _ = frames.send(frame).await;
+        std::future::pending().await
+    }
+
+    #[tokio::test]
+    async fn readings_feed_the_history_until_the_connection_is_forgotten() {
+        let service =
+            TelemetryService::start(Memory::default().vault(), |_, to| says(frame(500), to));
+        service.configure("a".into(), false, true).await.unwrap();
+        phase(&service, "connected").await;
+        assert_eq!(service.balances().balances[0].amount, 500);
+        service.forget().await;
+        assert!(service.balances().balances.is_empty());
+    }
+
     #[tokio::test]
     async fn paused_credentials_restore_without_contacting_the_game() {
         let memory = Memory::default();
         let start = || {
-            TelemetryService::start(memory.vault(), |phrase| async move {
+            TelemetryService::start(memory.vault(), |phrase, frames| {
                 assert_eq!(&*phrase, "example");
-                Ok(Snapshot::default())
+                says(frame(0), frames)
             })
         };
         let service = start();
@@ -761,43 +1094,39 @@ mod tests {
 
     #[tokio::test]
     async fn replacing_or_pausing_a_credential_cancels_the_only_reader() {
-        let (started, mut requests) = mpsc::unbounded_channel();
-        let service = TelemetryService::start(Memory::default().vault(), move |phrase| {
-            let (answer, result) = oneshot::channel();
-            started.send((phrase, answer)).unwrap();
-            async move { result.await.unwrap() }
-        });
-        service
-            .configure("first".into(), false, true)
-            .await
-            .unwrap();
-        let (first, old) = requests.recv().await.unwrap();
-        assert_eq!(&*first, "first");
+        let (service, mut games) = playing(Memory::default().vault()).await;
+        let old = games.recv().await.unwrap();
+        assert_eq!(&*old.phrase, "first");
         for _ in 0..12 {
             assert!(service.clone().status().await.enabled);
         }
-        assert!(requests.try_recv().is_err());
+        assert!(games.try_recv().is_err());
         service
             .configure("second".into(), false, true)
             .await
             .unwrap();
-        assert!(old.is_closed());
-        let (second, pending) = requests.recv().await.unwrap();
-        assert_eq!(&*second, "second");
+        assert!(old.end.is_closed() && old.frames.is_closed());
+        let pending = games.recv().await.unwrap();
+        assert_eq!(&*pending.phrase, "second");
+        pending.say(hurt(50.0)).await;
+        phase(&service, "connected").await;
+        assert!(service.vitals().borrow().is_some());
         service.pause().await;
-        assert!(pending.is_closed());
+        assert!(pending.end.is_closed() && pending.frames.is_closed());
         assert!(service.status().await.snapshot.is_none());
+        assert_eq!(*service.vitals().borrow(), None);
+        assert!(games.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn locked_store_keeps_session_live_and_rejected_auth_stops_retries() {
-        let service = TelemetryService::start(Vault::new(|_| Err(())), |phrase| async move {
-            if &*phrase == "wrong" {
-                Err("Star Citizen rejected the passphrase.".into())
-            } else {
-                Ok(Snapshot::default())
-            }
-        });
+        let service =
+            TelemetryService::start(Vault::new(|_| Err(())), |phrase, frames| async move {
+                if &*phrase == "wrong" {
+                    return "Star Citizen rejected the passphrase.".into();
+                }
+                says(frame(0), frames).await
+            });
         for invalid in ["".to_owned(), "a\nb".to_owned(), "a".repeat(129)] {
             assert!(service.configure(invalid, true, true).await.is_err());
         }
@@ -815,35 +1144,251 @@ mod tests {
 
     #[tokio::test]
     async fn retries_back_off_and_old_snapshots_expire_without_a_browser() {
-        let (started, mut requests) = mpsc::unbounded_channel();
-        let service = TelemetryService::start(Memory::default().vault(), move |_| {
-            let (answer, result) = oneshot::channel();
-            started.send(answer).unwrap();
-            async move { result.await.unwrap() }
-        });
-        service
-            .configure("session".into(), false, true)
-            .await
-            .unwrap();
-        let first = requests.recv().await.unwrap();
+        let (service, mut games) = playing(Memory::default().vault()).await;
+        let mut game = games.recv().await.unwrap();
         pause();
-        first.send(Ok(Snapshot::default())).unwrap();
+        game.say(frame(0)).await;
         phase(&service, "connected").await;
-        for seconds in [3, 3, 6, 12, 24, 30, 30] {
-            // Wait for the timer and the poller's next turn. A single yield
+        for seconds in [3, 6, 12, 24, 30, 30] {
+            game.end("No game connection.");
+            // Wait for the timer and the reader's next turn. A single yield
             // after advancing the clock need not schedule both of them.
             let start = Instant::now();
             let expected = Duration::from_secs(seconds);
-            let answer = timeout(expected + Duration::from_millis(20), requests.recv())
+            game = timeout(expected + Duration::from_millis(20), games.recv())
                 .await
-                .expect("scheduled poll")
+                .expect("scheduled try")
                 .unwrap();
             assert!(start.elapsed() + Duration::from_millis(20) >= expected);
-            answer.send(Err("No game connection.".into())).unwrap();
-            tokio::task::yield_now().await;
         }
         let status = service.status().await;
         assert!(status.snapshot.is_none() && status.enabled);
         assert_eq!(status.phase, "retry");
+        // What works starts the waits from the beginning.
+        game.say(frame(0)).await;
+        phase(&service, "connected").await;
+        let mut dead = hurt(50.0);
+        let events = vec![telemetry::GameEvent { kind: 2 }];
+        dead.events = Some(telemetry::EventsFrame { events });
+        game.say(dead).await;
+        game.end("No game connection.");
+        let start = Instant::now();
+        let game = games.recv().await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(4));
+        // Nobody knows what has happened in between.
+        let condition = async || {
+            sleep(SHOW_EVERY).await;
+            let shown = service.vitals().borrow().clone();
+            serde_json::json!(shown.unwrap().player)["condition"].clone()
+        };
+        assert_eq!(condition().await, "dead");
+        game.say(hurt(50.0)).await;
+        assert_eq!(condition().await, "up");
+    }
+
+    #[tokio::test]
+    async fn one_connection_is_read_as_often_as_many_were() {
+        let (service, mut games) = playing(Memory::default().vault()).await;
+        let game = games.recv().await.unwrap();
+        pause();
+        let mut status = service.watch();
+        let started = Instant::now();
+        let counting = async {
+            let mut readings = 0;
+            loop {
+                status.changed().await.unwrap();
+                readings += usize::from(status.borrow().phase == "connected");
+                if readings == 21 {
+                    return started.elapsed();
+                }
+            }
+        };
+        let paid = frame(500);
+        let playing = game.go_on(&paid, Duration::from_secs(62));
+        let (time, ()) = tokio::join!(counting, playing);
+        // One at once, and 20 more every 3 seconds.
+        assert!((60_000..=61_100).contains(&time.as_millis()), "{time:?}");
+        assert!(games.try_recv().is_err());
+        // A payment that the game counts up on the screen is still one change.
+        for amount in (1_000..=48_000).step_by(1_000) {
+            game.say(frame(amount)).await;
+            sleep(Duration::from_millis(5)).await;
+        }
+        game.go_on(&frame(48_000), Duration::from_secs(4)).await;
+        let balances = service.balances().balances;
+        assert!(balances.len() <= 3, "{}", balances.len());
+        assert_eq!(balances.back().unwrap().amount, 48_000);
+        assert!(balances.iter().skip(1).all(|it| it.joined));
+    }
+
+    #[tokio::test]
+    async fn a_game_that_falls_silent_is_gone_even_if_the_connection_stays() {
+        let (service, mut games) = playing(Memory::default().vault()).await;
+        let game = games.recv().await.unwrap();
+        pause();
+        game.say(hurt(50.0)).await;
+        phase(&service, "connected").await;
+        let silent = Instant::now();
+        assert!(service.current().is_some());
+        let mut vitals = service.vitals();
+        let gone = timeout(MAX_AGE, vitals.wait_for(Option::is_none)).await;
+        assert!(gone.expect("too old").is_ok());
+        assert_eq!(silent.elapsed().as_secs(), 5);
+        assert!(service.status().await.snapshot.is_some());
+        let retry = phase(&service, "retry").await;
+        assert_eq!(silent.elapsed().as_secs(), 7);
+        assert!(retry.message.starts_with(TIMED_OUT));
+        assert!(game.frames.is_closed(), "a new connection may help");
+        let again = games.recv().await.unwrap();
+        assert_eq!(silent.elapsed().as_secs(), 10);
+        assert!(service.status().await.snapshot.is_none());
+        // This one says nothing from the start.
+        let next = games.recv().await.unwrap();
+        assert!(again.frames.is_closed());
+        assert_eq!(silent.elapsed().as_secs(), 10 + 4 + 6);
+        next.say(frame(900)).await;
+        phase(&service, "connected").await;
+        // Nobody knows what has happened in between.
+        let balances = service.balances().balances;
+        assert_eq!(balances.len(), 2);
+        assert!(!balances[1].joined);
+    }
+
+    #[tokio::test]
+    async fn a_game_without_a_player_is_waited_for_on_the_same_connection() {
+        let (service, mut games) = playing(Memory::default().vault()).await;
+        let game = games.recv().await.unwrap();
+        pause();
+        game.say(frame(500)).await;
+        phase(&service, "connected").await;
+        // In the menu, or while something loads.
+        game.go_on(&Frame::default(), Duration::from_secs(120))
+            .await;
+        let status = service.status().await;
+        assert!(status.snapshot.is_none() && status.phase == "retry");
+        assert!(status.message.starts_with(TIMED_OUT));
+        assert!(games.try_recv().is_err());
+        assert_eq!(*service.vitals().borrow(), None);
+        game.say(frame(700)).await;
+        let waited = Instant::now();
+        phase(&service, "connected").await;
+        assert!(waited.elapsed() < Duration::from_millis(50));
+        assert!(!service.balances().balances[1].joined);
+        // Then it falls silent there.
+        game.say(Frame::default()).await;
+        phase(&service, "retry").await;
+        let again = timeout(MAX_RETRY * 2, games.recv()).await;
+        assert!(again.expect("another connection").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_contract_that_never_comes_is_asked_for_again() {
+        let (service, mut games) = playing(Memory::default().vault()).await;
+        let game = games.recv().await.unwrap();
+        pause();
+        let tracking = |title: Option<&str>| {
+            let mut frame = frame(500);
+            let details = title.map(|title| telemetry::ContractDetails {
+                title: title.into(),
+                ..Default::default()
+            });
+            let state = frame.actor.as_mut().unwrap().state.as_mut().unwrap();
+            state.tracked_contract = Some(telemetry::ActorContract {
+                revision: 7,
+                details,
+            });
+            frame
+        };
+        let saying = async {
+            while !game.frames.is_closed() {
+                let _ = game.frames.send(tracking(None)).await;
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        saying.await;
+        assert_eq!(service.status().await.phase, "retry");
+        assert!(service.status().await.snapshot.is_none());
+        let game = games.recv().await.unwrap();
+        // Said once, it is known for as long as the connection lasts.
+        game.say(tracking(Some("Haul"))).await;
+        game.go_on(&tracking(None), Duration::from_secs(20)).await;
+        let status = service.status().await;
+        assert_eq!(status.phase, "connected");
+        assert_eq!(status.snapshot.unwrap().title.as_deref(), Some("Haul"));
+        assert!(games.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_burst_is_told_a_few_times_a_second_and_its_end_always() {
+        let (service, mut games) = playing(Memory::default().vault()).await;
+        let game = games.recv().await.unwrap();
+        pause();
+        let shown = service.vitals();
+        let health = || {
+            let shown = shown.borrow().clone();
+            shown.and_then(|it| it.player.as_ref().unwrap().health)
+        };
+        let mut vitals = service.vitals();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let telling = tokio::spawn({
+            let told = told.clone();
+            async move {
+                while vitals.changed().await.is_ok() {
+                    vitals.borrow_and_update();
+                    told.lock().unwrap().push(Instant::now());
+                }
+            }
+        });
+        for health in (1..=100).rev() {
+            game.say(hurt(health as f32)).await;
+            sleep(Duration::from_millis(20)).await;
+        }
+        // Nothing comes after the last one, and it still arrives.
+        sleep(SHOW_EVERY).await;
+        assert_eq!(health(), Some(1));
+        let times = std::mem::take(&mut *told.lock().unwrap());
+        assert!((7..=10).contains(&times.len()), "{}", times.len());
+        assert!(times.windows(2).all(|it| it[1] - it[0] >= SHOW_EVERY));
+        // Nothing new is nothing to tell.
+        game.go_on(&hurt(1.2), Duration::from_secs(20)).await;
+        assert!(told.lock().unwrap().is_empty());
+        // After a while of nothing, the first is told at once.
+        game.say(hurt(80.0)).await;
+        sleep(Duration::from_millis(1)).await;
+        assert_eq!(health(), Some(80));
+        // There and back within a moment leaves nothing to tell.
+        game.say(hurt(70.0)).await;
+        game.say(hurt(80.0)).await;
+        sleep(SHOW_EVERY * 2).await;
+        assert_eq!(told.lock().unwrap().len(), 1);
+        telling.abort();
+    }
+
+    #[tokio::test]
+    async fn a_passphrase_that_is_replaced_in_the_game_ends_it_at_once() {
+        let (service, mut games) = playing(Memory::default().vault()).await;
+        let game = games.recv().await.unwrap();
+        // What came before the end still counts.
+        game.say(hurt(50.0)).await;
+        game.say(frame(700)).await;
+        game.end("Star Citizen rejected the passphrase.");
+        let status = phase(&service, "blocked").await;
+        assert!(!status.enabled && status.snapshot.is_none());
+        assert_eq!(service.balances().balances.len(), 1);
+        assert_eq!(*service.vitals().borrow(), None);
+        pause();
+        sleep(MAX_RETRY * 2).await;
+        assert!(games.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn what_comes_together_with_the_end_counts() {
+        let service = TelemetryService::start(Memory::default().vault(), |_, frames| async move {
+            frames.send(frame(700)).await.unwrap();
+            "Star Citizen rejected the passphrase.".into()
+        });
+        service.configure("a".into(), false, true).await.unwrap();
+        phase(&service, "blocked").await;
+        assert_eq!(service.balances().balances.len(), 1);
     }
 }

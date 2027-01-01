@@ -351,6 +351,25 @@ screen("Enter pressed twice, or held down, does only what was asked", async () =
   assert.deepEqual(app.plan.missions, [], "it wasn't put back as well");
 });
 
+screen("a contract that only telemetry knows of isn't posted unless the app says that it may be shared", async () => {
+  const tracked = { ...mission(), telemetry: { key: "k" } };
+  const app = await looking(member(haulServer(), "a1", [tracked]));
+  app.hauls.post(hex(1));
+  assert.equal(app.dialog.open, false);
+  assert.match(app.said.at(-1), /^This contract only came from the game's telemetry/);
+
+  app.extra = { shared_telemetry: true };
+  await app.wait();
+  app.hauls.post(hex(1));
+  assert.equal(app.dialog.open, true);
+  // It may be another version of the app by the time it is posted.
+  app.extra = { shared_telemetry: false };
+  await app.wait();
+  await app.submit();
+  assert.match(app.$("post-feedback").textContent, /can't be posted now/);
+  assert.equal(app.calls.filter(([method, path]) => method === "POST" && path === "/hauls").length, 0);
+});
+
 screen("holding Enter in the window for posting writes lines, and posts nothing", async () => {
   const app = await looking(member(haulServer(), "a1", [mission()]));
   app.hauls.post(hex(1));
@@ -1177,7 +1196,8 @@ function messages() {
     page.now = { text, work, label };
     page.all.push(text);
   };
-  const news = createNewsQueue({ free: () => !page.now && !page.window, show });
+  const hide = () => page.hide();
+  const news = createNewsQueue({ free: () => !page.now && !page.window, show, hide });
   return Object.assign(page, {
     news,
     own(text, work) {
@@ -1212,6 +1232,58 @@ screen("news waits for an open Undo, and is said afterwards", async () => {
   page.window = false;
   page.news.next();
   assert.equal(page.now.text, "Three.");
+});
+
+screen("news that leads to the same place doesn't wait for each other", async () => {
+  const page = messages();
+  const [show, open] = [() => {}, () => {}];
+  const trouble = (text, extra) => ({ text, work: show, label: "Show", group: "trouble", ...extra });
+  page.news.add({ text: "The party is for Salt.", work: open, label: "Show haul" });
+  page.news.add(trouble("Mira needs help."));
+  page.news.add(trouble("Bo is downed."));
+  mock.timers.tick(200);
+  assert.deepEqual([page.now.text, page.now.label], ["The party is for Salt.", "Show haul"]);
+  page.hide();
+  assert.deepEqual([page.now.text, page.now.label], ["Mira needs help. Bo is downed.", "Show"]);
+  const said = [];
+  let there = true;
+  page.news.add(trouble("Ada needs help.", { said: () => said.push("Ada"), holds: () => there }));
+  assert.equal(page.now.text, "Mira needs help. Bo is downed. Ada needs help.", "at once, in the message that is there");
+  assert.deepEqual(said, ["Ada"]);
+  there = false;
+  page.news.add(trouble("Wex is under attack."));
+  assert.equal(page.now.text, "Mira needs help. Bo is downed. Wex is under attack.");
+  page.own("Mission removed", () => {});
+  page.news.add(trouble("Pip needs help."));
+  mock.timers.tick(200);
+  assert.equal(page.now.text, "Mission removed", "never in the place of an Undo");
+});
+
+screen("a message that isn't true any more is corrected, or goes", async () => {
+  const page = messages();
+  const calls = new Set(["Mira", "Bo"]);
+  let said = 0;
+  const call = (names) => {
+    const left = () => names.filter((name) => calls.has(name));
+    return { text: () => left().map((name) => name + " needs help.").join(" "), holds: () => left().length > 0, work() {}, label: "Show", group: "trouble", said: () => said++ };
+  };
+  page.news.check();
+  page.news.add(call(["Mira", "Bo"]));
+  mock.timers.tick(200);
+  page.news.check();
+  assert.deepEqual(page.all, ["Mira needs help. Bo needs help."], "still true, so it isn't said again");
+  calls.delete("Mira");
+  page.news.check();
+  assert.deepEqual([page.now.text, page.now.label, said], ["Bo needs help.", "Show", 1]);
+  page.news.add({ text: "One." });
+  mock.timers.tick(200);
+  calls.delete("Bo");
+  page.news.check();
+  assert.equal(page.now.text, "One.", "and what waited for it has its place");
+  // Never an "Undo".
+  page.own("Mission removed", () => {});
+  page.news.check();
+  assert.equal(page.now.text, "Mission removed");
 });
 
 screen("news with something to do about it has a message of its own, and is given up once it isn't true any more", async () => {

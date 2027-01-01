@@ -10,7 +10,9 @@ use axum::http::Method;
 use serde_json::Value;
 use tokio::time::{Instant, timeout};
 
-use super::{ANSWER_LIMIT, Address, Community, Trouble, request, share::fingerprint, unexpected};
+use super::{
+    ANSWER_LIMIT, Address, Community, How, Trouble, request, share::fingerprint, unexpected,
+};
 use crate::feedback::words;
 
 /// An answer to whether the server takes reports is good for so long.
@@ -280,7 +282,13 @@ impl Community {
         let path = "/v1/feedback";
         let request = request(&key.address, Method::POST, path, Some(&key), Some(body));
         let patience = self.0.patience * PATIENCE;
-        let sending = self.send_within(&key.address, Some(&key), request, ANSWER_LIMIT, patience);
+        let sending = self.send_within(
+            &key.address,
+            Some(&key),
+            request,
+            ANSWER_LIMIT,
+            How::Once(patience),
+        );
         let answer = sending.await.and_then(|answer| {
             let is_ours = answer["id"] == body["report"]["id"];
             is_ours

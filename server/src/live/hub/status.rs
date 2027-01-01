@@ -116,14 +116,9 @@ impl Hub {
     }
 
     /// Wake the streams of this party's members, and no others.
-    fn tell_party(&self, number: u64) {
-        let members = self.parties.get(&number).into_iter();
-        let members = members.flat_map(|party| &party.members);
-        let members = members.filter_map(|member| self.members.get(&member.id));
-        for device in members.flat_map(|member| &member.devices) {
-            for stream in &device.streams {
-                stream.news.notify_one();
-            }
+    pub(super) fn tell_party(&self, number: u64) {
+        for stream in self.streams_of(number) {
+            stream.news.notify_one();
         }
     }
 }

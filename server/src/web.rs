@@ -93,6 +93,17 @@ const HERE_NETWORK: Rate = Rate {
     burst: 960.0,
     per_second: 32.0,
 };
+/// An app that shares how its player is doing asks once a second. This is enough
+/// for four full parties at one address, or behind a proxy that doesn't say who
+/// is who. Each request is cheap, and has an allowance for its account as well.
+const VITALS_CLIENT: Rate = Rate {
+    burst: 1000.0,
+    per_second: 200.0,
+};
+const VITALS_NETWORK: Rate = Rate {
+    burst: 2000.0,
+    per_second: 400.0,
+};
 /// Discord limits how often this server may ask it who somebody is.
 const DISCORD: Rate = Rate {
     burst: 60.0,
@@ -108,6 +119,7 @@ pub struct App {
     other_limit: Limiter,
     here_limit: Limiter,
     status_limit: Limiter,
+    vitals_limit: Limiter,
     discord_limit: Shared,
     guesses: Guesses,
     hashing: Hashing,
@@ -133,8 +145,10 @@ impl App {
             other_limit: Limiter::new(OTHER_CLIENT, OTHER_NETWORK),
             here_limit: Limiter::new(HERE_CLIENT, HERE_NETWORK),
             // The same apps, just as many, and again apart: one may tell of a new
-            // place every few seconds. What an account may do is limited too.
+            // place or a new card every few seconds. What an account may do is
+            // limited too.
             status_limit: Limiter::new(HERE_CLIENT, HERE_NETWORK),
+            vitals_limit: Limiter::new(VITALS_CLIENT, VITALS_NETWORK),
             discord_limit: Shared::new(DISCORD),
             guesses: Guesses::new(),
             hashing: Hashing::new(),
@@ -168,6 +182,7 @@ impl App {
             &self.other_limit,
             &self.here_limit,
             &self.status_limit,
+            &self.vitals_limit,
         ] {
             limit.tidy(Instant::now());
         }
@@ -325,8 +340,10 @@ async fn guard(
         &app.sign_in_limit
     } else if still_here {
         &app.here_limit
-    } else if path == live::STATUS {
+    } else if matches!(path, live::STATUS | live::CARD) {
         &app.status_limit
+    } else if path == live::VITALS && live::SHARED_TELEMETRY {
+        &app.vitals_limit
     } else {
         &app.other_limit
     };

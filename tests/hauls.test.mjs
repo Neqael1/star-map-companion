@@ -4,7 +4,7 @@ import test from "node:test";
 import { earningId, recordCompleted } from "../web/earnings.js";
 import {
   answerWhole, coveredContracts, coversTracked, divideDraft, draftProblem, dropPart, enterLoad, fitProblem, followLog, followNews, hasCargoAboard, haulNews, haulRequest, haulsToClose,
-  isAsSent, isPaidByGame, joinDraft, loadAmount, missingParts, partFits, partNote, partOf, partProgress, payDelivered, payEnded, payFinished, postKey, postReason, putParts, restoreWhole, rewardText, sameContractHauls,
+  isAsSent, isPaidByGame, joinDraft, loadAmount, loggedDefinition, missingParts, partFits, partNote, partOf, partProgress, payDelivered, payEnded, payFinished, postKey, postReason, putParts, restoreWhole, rewardText, sameContractHauls,
   stopsFromPart, strayCargo, suggestParts, takePart, tidyHauls, wholeQuestion, wrongTotals,
 } from "../web/hauls.js";
 import { cargoLots } from "../web/mission-cargo.js";
@@ -68,6 +68,23 @@ test("a contract from the log becomes one part for each pickup, with what is kno
     pickups: [{ place: place("everus"), cargo: [{ commodity: "Copper", amount: null }], boxes: [], done: false }],
     deliveries: [{ place: place("levski"), cargo: [{ commodity: "Copper", amount: null }], boxes: [], done: false }], mine: false,
   });
+});
+
+test("what only telemetry knows of a contract isn't posted", () => {
+  const telemetry = { key: "secret key", definition: "secret definition", title: "secret title", objective: "secret objective", completed: 77, total: 88 };
+  const mission = freeze({ ...imported(), telemetry });
+  const logged = [loggedHaul({ id: "contract-2", definition: "def-2" }), loggedHaul()];
+  assert.equal(loggedDefinition(mission, logged), "def-1");
+  assert.equal(loggedDefinition(mission, []), null, "a log that doesn't have it any more");
+  assert.equal(loggedDefinition(mission, [loggedHaul({ definition: "" })]), null);
+  assert.equal(loggedDefinition({ ...mission, log: undefined }, logged), null);
+  for (const definition of [undefined, null, loggedDefinition(mission, [])]) {
+    const sent = request(mission, suggestParts(mission), { definition });
+    assert.deepEqual(sent.contract, { id: "contract-1", definition: null });
+    assert.doesNotMatch(JSON.stringify(sent), /secret|telemetry|77|88/);
+  }
+  // One that was never in the log has no ID of the game either.
+  assert.equal(request({ ...mission, log: undefined }, suggestParts(mission)).contract, null);
 });
 
 test("a contract that says nothing of its cargo can be posted all the same", () => {
@@ -420,6 +437,7 @@ test("a contract with another ID is asked about, not guessed", () => {
   const whole = bo.plan.missions.find((mission) => !partOf(mission));
   assert.deepEqual(wholeQuestion(bo.plan, whole, "def-1"), { haul: haul.id, title: haul.title, stray: [] });
   assert.equal(wholeQuestion(bo.plan, whole, "def-9"), null, "another definition");
+  assert.equal(wholeQuestion(bo.plan, { ...whole, telemetry: { definition: "def-9" } }), null, "telemetry may tell it here, as nothing is sent");
   assert.equal(wholeQuestion(bo.plan, { ...whole, title: "Junior" }, "def-1"), null);
   assert.equal(wholeQuestion(bo.plan, { ...whole, pickups: whole.pickups.slice(1) }, "def-1"), null);
 
@@ -622,6 +640,19 @@ test("only missions that can still be flown are offered for posting", () => {
   for (const extra of [{ log: { ended: "fail" } }, { log: { needsReview: true } }, { haul: {} }, { kept: {} }, { pickups: [], deliveries: [] }, { pickups: [], deliveries: [stop("levski", { completed: true })] }]) {
     assert.equal(postReason({ ...imported(), ...extra }), null);
   }
+});
+
+test("a mission that only telemetry knows of can only be posted where that may be shared", () => {
+  const telemetry = { key: "k", definition: "def-1", title: "Haul" };
+  const { log, ...unlogged } = imported();
+  const tracked = { ...unlogged, telemetry };
+  assert.match(postReason(tracked), /^This contract only came from the game's telemetry, which can't be shared for now\. /);
+  assert.match(postReason({ ...tracked, followObjective: false }), /telemetry/, "also with stops that the player saved");
+  assert.equal(postReason(tracked, false), postReason(tracked, undefined));
+  assert.equal(postReason(tracked, true), "");
+  assert.equal(postReason({ ...tracked, log }), "", "the log has it too");
+  assert.equal(postReason(unlogged), "", "the player added it");
+  assert.equal(postReason({ ...tracked, pickups: [], deliveries: [] }), null);
 });
 
 test("what the community would refuse is left out or asked for first", () => {

@@ -323,6 +323,7 @@ async fn a_party_whose_only_member_is_gone_after_a_new_password_is_over() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "shared-telemetry"), ignore = "sharing is off")]
 async fn a_new_password_ends_at_once_what_the_app_has_shared() {
     let mut scene = scene().await;
     let Scene {
@@ -336,6 +337,10 @@ async fn a_new_password_ends_at_once_what_the_app_has_shared() {
     community.share(&people[1], status.clone()).await;
     let shares = |party: &Value| party["members"][1]["status"] == status;
     watcher.party_until(shares).await;
+    let vitals = json!({ "player": { "health": 50 } });
+    community.tell_vitals(&people[1], vitals.clone()).await;
+    let id = &*people[1].id;
+    assert_eq!(watcher.vitals().await, json!({ id: vitals }));
     // Hashing takes real time, in which the clock would run away.
     tokio::time::resume();
     let body = json!({ "current": SECRET, "new": OTHER });
@@ -343,8 +348,17 @@ async fn a_new_password_ends_at_once_what_the_app_has_shared() {
     assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text);
     tokio::time::pause();
     let started = Clock::now();
-    let party = watcher.party_until(|party| !shares(party)).await;
-    assert!(started.elapsed() < SECOND);
+    let (mut party, mut vitals) = (Value::Null, Value::Null);
+    while party.is_null() || shares(&party) || vitals.is_null() {
+        let mut line = watcher.line().await.unwrap();
+        match line["type"].as_str() {
+            Some("state") => party = line["party"].take(),
+            Some("vitals") => vitals = line["members"].take(),
+            _ => {}
+        }
+        assert!(started.elapsed() < SECOND);
+    }
+    assert_eq!(vitals, json!({ id: null }));
     // Only that: they still have their place, and the grace to come back.
     assert_eq!(party["members"][1]["status"], Value::Null);
     assert_eq!(party["members"][1]["online"], true);

@@ -6,6 +6,9 @@
 //! offline must not be given away, not even by a stream that says something at
 //! that moment. So a stream only speaks when what its own reader may see has
 //! changed, and only then starts to wait for more to tell together.
+//!
+//! How the members of a party are doing would change every line, so it has lines
+//! of its own. They neither hold up the others nor are held up by them.
 
 mod hub;
 
@@ -35,7 +38,9 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 
-use self::hub::{Expected, Hub, Opened, ShownParty, State as Told, Status, Who};
+use self::hub::{
+    Card, Expected, Hub, Known, Opened, ShownParty, State as Told, Status, ToldVitals, Vitals, Who,
+};
 use crate::{
     caller::Caller,
     problem::Problem,
@@ -43,6 +48,10 @@ use crate::{
     store::{Account, Database},
     web::{App, Id, body, body_if_any},
 };
+
+/// Whether members of a party may share what the game says about them. While this
+/// is off, nothing of that is taken from any app, so there is nothing to show.
+pub const SHARED_TELEMETRY: bool = cfg!(feature = "shared-telemetry");
 
 /// Streams at once, of everyone together. With the other connections this stays
 /// below the 1024 files that a program may often have open.
@@ -55,6 +64,15 @@ const TOGETHER: Duration = Duration::from_millis(300);
 /// whoever is concerned is told everything, over a connection that may be
 /// somebody's home.
 const MOST_TOGETHER: Duration = Duration::from_secs(2);
+/// How often a reader is told how their party is doing.
+const VITALS_EVERY: Duration = Duration::from_secs(1);
+/// What this may send to all members of one party together, in bytes per second.
+/// The server may be at somebody's home, where 2 Mbit/s are a good part of what
+/// can be sent. A party that needs more is told less often. It counts by party,
+/// or one could notice from the delay that another is sharing something.
+const VITALS_UPLOAD: usize = 250_000;
+/// However much there is to tell.
+const VITALS_LATEST: Duration = Duration::from_secs(10);
 /// How often to see for certain that the session hasn't ended.
 const RECHECK: Duration = Duration::from_secs(5 * 60);
 /// For a reader to take the next line. Nothing piles up meanwhile.
@@ -65,6 +83,9 @@ pub struct Live {
     /// Told after every change, whoever it concerns. Only what members share with
     /// their party is told to the streams of that party alone.
     changed: watch::Sender<()>,
+    /// Told when time alone may change something sooner than before, although
+    /// there is nothing that every stream would have to look at.
+    sooner: Notify,
     seats: Arc<Semaphore>,
 }
 
@@ -73,6 +94,7 @@ impl Default for Live {
         Self {
             hub: Mutex::default(),
             changed: watch::Sender::new(()),
+            sooner: Notify::new(),
             seats: Arc::new(Semaphore::new(STREAMS)),
         }
     }
@@ -147,6 +169,7 @@ impl Live {
             };
             select! {
                 _ = changed.changed() => {}
+                () = self.sooner.notified() => {}
                 () = due => {
                     // An app may have said meanwhile that it is still there.
                     let is_due = self.hub().next().is_some_and(|next| next <= Instant::now());
@@ -202,6 +225,10 @@ impl Live {
 pub const HERE: &str = "/v1/live/here";
 /// Where an app says which ship the player controls and where they are.
 pub const STATUS: &str = "/v1/live/status";
+/// Where an app says what the player wants their party to know.
+pub const CARD: &str = "/v1/live/card";
+/// Where an app says how the player and their ship are doing.
+pub const VITALS: &str = "/v1/live/vitals";
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -209,6 +236,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/v1/live", get(watch_live).head(async || Problem::NotFound))
         .route(HERE, post(still_here))
         .route(STATUS, put(set_status))
+        .route(CARD, put(set_card))
+        .route(VITALS, put(set_vitals))
         .route("/v1/live/visible", put(set_visible))
         .route("/v1/party", post(make_party).delete(leave_party))
         .route("/v1/party/join", post(join_party))
@@ -312,10 +341,13 @@ async fn watch_live(
 async fn follow(app: Arc<App>, caller: Caller, mut watching: Watching, lines: mpsc::Sender<Bytes>) {
     let (live, who) = (watching.live.clone(), watching.who.clone());
     let news = watching.stream.news.clone();
+    let vitals = watching.stream.vitals.clone();
+    let known = watch::Sender::default();
     select! {
         _ = &mut watching.stream.ended => {}
         () = lines.closed() => {}
-        () = write(&app, caller, &live, &who, &news, &lines) => {}
+        () = write(&app, caller, &live, &who, &news, &known, &lines) => {}
+        () = write_vitals(&live, &who, &vitals, known.subscribe(), &lines) => {}
     }
 }
 
@@ -343,12 +375,84 @@ async fn gather(
     sleep(TOGETHER).await;
 }
 
+/// Write how the members of the party are doing, as far as the reader already
+/// knows who is in it. Ends when nobody reads any more.
+async fn write_vitals(
+    live: &Live,
+    who: &Who,
+    news: &Notify,
+    mut known: watch::Receiver<Known>,
+    lines: &mpsc::Sender<Bytes>,
+) {
+    if !SHARED_TELEMETRY || who.web {
+        return std::future::pending().await;
+    }
+    let account = &*who.account;
+    let mut changed = live.changed.subscribe();
+    let mut told = ToldVitals::default();
+    let (mut last, mut pause) = (None, VITALS_EVERY);
+    loop {
+        if let Some(last) = last {
+            sleep_until(last + VITALS_EVERY).await;
+        }
+        changed.borrow_and_update();
+        let now = {
+            let known = known.borrow_and_update();
+            live.hub().vitals_for(account, &told, &known)
+        };
+        // Whoever wants to be seen no longer doesn't wait for the others.
+        let due = now.map(|now| match last {
+            Some(last) if !now.takes_back() => last + pause,
+            _ => Instant::now(),
+        });
+        let is_due = due.is_some_and(|due| due <= Instant::now());
+        if !is_due {
+            let due = async {
+                match due {
+                    Some(due) => sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            };
+            select! {
+                _ = changed.changed() => {}
+                _ = known.changed() => {}
+                () = news.notified() => {}
+                () = due => {}
+            }
+            continue;
+        }
+        let Ok(Ok(place)) = timeout(STALLED, lines.reserve()).await else {
+            return;
+        };
+        // There may be something newer by now.
+        let (now, readers) = {
+            let known = known.borrow();
+            let hub = live.hub();
+            let now = hub.vitals_for(account, &told, &known);
+            if let Some(now) = &now {
+                told.add(now, &known);
+            }
+            (now, hub.readers(account))
+        };
+        let Some(now) = now else {
+            continue;
+        };
+        let mut line = serde_json::to_vec(&now).expect("vitals are always JSON");
+        line.push(b'\n');
+        let cost = Duration::from_secs(1) * (line.len() * readers) as u32 / VITALS_UPLOAD as u32;
+        pause = cost.clamp(VITALS_EVERY, VITALS_LATEST);
+        last = Some(Instant::now());
+        place.send(line.into());
+    }
+}
+
 async fn write(
     app: &App,
     caller: Caller,
     live: &Live,
     who: &Who,
     news: &Notify,
+    known: &watch::Sender<Known>,
     lines: &mpsc::Sender<Bytes>,
 ) {
     let (account, session) = (&*who.account, who.session);
@@ -378,6 +482,7 @@ async fn write(
                 return;
             }
             told = state;
+            known.send_replace(told.as_ref().map(hub::State::known).unwrap_or_default());
             ping = Instant::now() + PING;
         }
         select! {
@@ -467,6 +572,9 @@ async fn set_status(
         return Err(NOT_FOR_BROWSERS);
     };
     let NewStatus { status } = body(request).await?;
+    if status.is_some() && !SHARED_TELEMETRY {
+        return Err(Problem::SharingOff);
+    }
     let status = status.map(Status::checked).transpose()?;
     // If the session has ended meanwhile, the hub doesn't know it any more.
     let mut hub = app.store().live().hub();
@@ -474,6 +582,70 @@ async fn set_status(
         Some(status) => hub.share(&account, &session, status, Instant::now())?,
         None => hub.stop_sharing(&account, &session),
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct NewVitals {
+    #[serde(deserialize_with = "given")]
+    vitals: Option<Vitals>,
+}
+
+/// Never written down anywhere either.
+async fn set_vitals(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    request: Request,
+) -> Result<StatusCode, Problem> {
+    let live = app.store().live();
+    // This comes once a second from everyone, so the database is only asked about
+    // those without a stream.
+    let is_connected = match &caller {
+        Caller::App(session) => live.hub().is_connected(session),
+        _ => false,
+    };
+    if !is_connected {
+        app.may_ask(caller, |_| Ok(())).await?;
+    }
+    let Caller::App(session) = caller else {
+        return Err(NOT_FOR_BROWSERS);
+    };
+    let NewVitals { vitals } = body(request).await?;
+    if vitals.is_some() && !SHARED_TELEMETRY {
+        return Err(Problem::SharingOff);
+    }
+    let is_sooner = live.hub().share_vitals(&session, vitals, Instant::now())?;
+    if is_sooner {
+        live.sooner.notify_one();
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct NewCard {
+    #[serde(deserialize_with = "given")]
+    card: Option<Card>,
+}
+
+/// Never written down either.
+async fn set_card(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    request: Request,
+) -> Result<StatusCode, Problem> {
+    app.may_ask(caller, |_| Ok(())).await?;
+    if matches!(caller, Caller::Web(_)) {
+        return Err(NOT_FOR_BROWSERS);
+    }
+    let NewCard { card } = body(request).await?;
+    let card = card.map(Card::checked).transpose()?.flatten();
+    let (live, at) = (app.store().live().clone(), app.now() / 1000);
+    // The database is held meanwhile, so the session can't end before this.
+    app.signed_in(caller, move |_, account, _| {
+        let mut hub = live.hub();
+        hub.show_card(&account.id, card, at, Instant::now())
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -13,15 +13,17 @@ const DATA = new URL("../data/cargo-ships.json", import.meta.url);
 const SKIPPED = {
   arrastra: "concept", auxilia: "concept", hull_d: "concept", hull_e: "concept",
   merchantman: "concept", pioneer: "concept", zues_mr: "concept",
-  galaxy_cargo: "sources disagree on the module's capacity",
-  galaxy_medical: "module, left out with the cargo module",
+  galaxy_medical: "4 SCU more than the base ship, all in the medical module",
   f7c_hornet: "no cargo grid in the live game data",
 };
 
 const NAMES = {
-  aurora_2: "Aurora Mk II", aurora_2_cargo: "Aurora Mk II (cargo module)",
+  aurora_2: "Aurora Mk II", aurora_2_cargo: "Aurora Mk II (cargo module)", galaxy_cargo: "Galaxy (cargo module)",
   greycat_mfc: "MFC", mule: "Mule", raft: "RAFT", retaliator: "Retaliator (cargo modules)",
 };
+
+// The same ship as another one, with a module in it. The game may report the ship without saying so.
+const MODULE_OF = { aurora_2_cargo: "aurora-2", galaxy_cargo: "galaxy-base" };
 
 // Corrections where the live game data and UEX both disagree with the source.
 const smallCube = ({ width, height, length, maxSize }) => width * height * length === 8 && !maxSize;
@@ -81,6 +83,7 @@ function buildShip({ file, manufacturer, name, source, grids }) {
     id: file.replace("zues", "zeus").replaceAll("_", "-"),
     name: manufacturer + " " + shipName(file, name),
     manufacturer,
+    ...(MODULE_OF[file] && { module_of: MODULE_OF[file] }),
     source,
     capacity: sum(grids.map(volume)),
     orientation: grids.some(({ group }) => group) ? "Bays run from the nose to the aft, port side on the left." :

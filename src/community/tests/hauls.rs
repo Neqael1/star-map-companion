@@ -550,7 +550,8 @@ async fn what_the_server_lists_reaches_the_page() {
     app.community.start();
     let pilot = Pilot::with(app);
     let nothing = json!({"state": "signed_out", "server": null, "me": null, "manage": false,
-        "revision": null, "open": [], "closed": [], "mine": [], "unsent": 0});
+        "revision": null, "open": [], "closed": [], "mine": [], "unsent": 0,
+        "shared_telemetry": crate::telemetry::SHARED_TELEMETRY});
     assert_eq!(pilot.hauls().await, nothing);
     pilot.app.sign_in(&fake).await;
     let claim = fake.give(0, 1, Some("a1"));
@@ -1140,7 +1141,8 @@ async fn a_stop_ticked_anywhere_is_sent_once_with_nothing_else() {
     let catalog = Arc::new(Catalog::load().unwrap());
     let telemetry = TelemetryService::disconnected();
     let feedback = Feedback::with(catalog.clone(), &pilot.plan, &pilot.app.community, || None);
-    let phone = crate::mobile_app(catalog, telemetry, &pilot.plan, &feedback);
+    let board = Board::new(&telemetry, &pilot.app.community);
+    let phone = crate::mobile_app(catalog, telemetry, &pilot.plan, &board, &feedback);
     pilot
         .plans_on(&phone, json!([mission(&claim, &["everus"])]))
         .await;

@@ -4,13 +4,13 @@
 //! neither it nor signing out has to wait for the stream.
 //!
 //! That the companion is connected at all is what tells the others that the
-//! player is online. Nothing about the game is sent from here. The ship and the
-//! place are sent to the party by `share`, and only if the player wants that.
+//! player is online. Nothing about the game is sent from here. That is up to
+//! `share`, and only for a player who wants that.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
-        Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -29,18 +29,22 @@ use hyper::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, watch},
-    time::{Instant, sleep, timeout},
+    sync::{Mutex as AsyncMutex, Notify, watch},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
 use super::{
     ANSWER_LIMIT, Community, Key, NAME_LIMIT, RECHECK, REFRESH_EVERY, Trouble, WHOLE,
-    asked_to_wait, finish, finish_or_trouble, hauls, is_id, known, plain, refusal, refused,
-    request,
+    asked_to_wait,
+    card::{self, Card},
+    finish, finish_or_trouble, hauls, is_id, known, plain, refusal, refused, request,
     share::{self, Whereabouts},
     unexpected,
 };
-use crate::{ApiError, feedback::words::Community as Private, https};
+use crate::{
+    ApiError, feedback::words::Community as Private, https, telemetry::SHARED_TELEMETRY,
+    vitals::Vitals,
+};
 
 /// While there is no connection: at least this long until the next try. The
 /// longest wait doubles each time, and how long it really is comes down to
@@ -54,6 +58,14 @@ pub const HEALTHY: Duration = Duration::from_millis(if cfg!(test) { 100 } else {
 /// The server closes a stream after 150 seconds without a word from us, because a
 /// reverse proxy can keep it open long after a PC has lost its power.
 pub const HERE_EVERY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 60_000 });
+/// In a party, somebody's call for help may depend on the connection. So the server
+/// is asked whether it is there once it has said nothing for so long. It pings every
+/// 25 seconds, so that is about as often.
+pub const QUIET: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 15_000 });
+/// If nothing has come by then, the connection is taken for lost.
+pub const ANSWERED_BY: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
+/// A request can get lost, so another one follows it, on a connection of its own.
+const ASKED_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 2_000 });
 /// How often to look whether the PC has been asleep.
 pub const LOOK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2_000 });
 /// This much more than that has passed if it has.
@@ -66,6 +78,8 @@ const WAKING: Duration = Duration::from_secs(60);
 pub const KEPT: Duration = Duration::from_secs(30);
 /// After each line, so that a server that never stops can't keep us busy.
 const PACE: Duration = Duration::from_millis(10);
+/// The server tells everybody of a changed card well within this.
+pub const SAID_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 2_000 });
 pub const LINE_LIMIT: usize = 256 * 1024;
 /// Several times as many as can be connected to a server.
 pub const ONLINE_LIMIT: usize = 2_000;
@@ -85,6 +99,16 @@ struct PartyMember {
     squad: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status: Option<Whereabouts>,
+    /// What they say about themselves.
+    #[serde(
+        default,
+        deserialize_with = "card::read",
+        skip_serializing_if = "Option::is_none"
+    )]
+    card: Option<Card>,
+    /// The server shows something of them, even if it isn't kept here.
+    #[serde(skip)]
+    is_shown: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -105,6 +129,66 @@ struct Party {
     /// The hauls it is for. `None` if the server knows no parties for hauls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hauls: Option<Vec<String>>,
+    /// The server takes cards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cards: bool,
+    /// It takes vitals too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    vitals: bool,
+}
+
+/// What the status board shows of a party.
+#[derive(Serialize)]
+pub struct BoardParty {
+    cards: bool,
+    members: Vec<BoardMember>,
+    squads: Vec<BoardSquad>,
+}
+
+/// Whether the companion hears from the community.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Contact {
+    /// Nobody is signed in.
+    None,
+    /// There hasn't been any news since the start or the sign-in.
+    Connecting,
+    Connected,
+    /// There was news, but the connection is gone.
+    Lost,
+}
+
+#[derive(Serialize)]
+struct BoardMember {
+    id: String,
+    name: String,
+    online: bool,
+    me: bool,
+    leader: bool,
+    squad: Option<String>,
+    card: Option<Card>,
+    /// From the game, as they have agreed to.
+    vitals: Option<Vitals>,
+}
+
+#[derive(Serialize)]
+struct BoardSquad {
+    id: String,
+    name: String,
+}
+
+impl BoardParty {
+    /// What the game here says of the player is newer than what the server does.
+    pub fn know_better(&mut self, own: &Vitals) {
+        let own = SHARED_TELEMETRY.then_some(own);
+        if let Some(member) = self.members.iter_mut().find(|member| member.me) {
+            member.vitals = own.cloned();
+        }
+    }
+
+    pub fn own_card(&self) -> Option<Card> {
+        self.members.iter().find(|member| member.me)?.card.clone()
+    }
 }
 
 /// There is a party for a haul that the player has to do with.
@@ -143,7 +227,10 @@ impl Party {
         for member in &mut self.members {
             member.squad = member.squad.take().filter(|id| ids.contains(id));
             let status = member.status.take().filter(|_| known);
-            member.status = status.and_then(Whereabouts::checked);
+            let status = status.and_then(Whereabouts::checked);
+            member.is_shown = status.is_some();
+            // Older apps may still share it.
+            member.status = status.filter(|_| SHARED_TELEMETRY);
         }
         for squad in self.squads.iter_mut().flatten() {
             squad.name = plain(&squad.name, 64);
@@ -233,6 +320,9 @@ pub struct Told {
     share: share::Shown,
 }
 
+/// By account.
+type AllVitals = HashMap<String, Arc<Vitals>>;
+
 pub struct Last {
     /// Whom the news was for, so that nobody else is ever shown it.
     key: Key,
@@ -242,7 +332,30 @@ pub struct Last {
     /// What the server itself last said about the player, while `news` already
     /// has what it accepted since.
     said: Option<Option<Whereabouts>>,
+    /// All that the server has said over this connection. They come apart from
+    /// the news, and only what has changed, also for somebody who leaves the party
+    /// and is back before the server has taken theirs back.
+    vitals: AllVitals,
     pub lost: Option<Instant>,
+}
+
+impl Last {
+    fn view(
+        &self,
+        me: &str,
+        takes_it: impl FnOnce(&Party) -> bool,
+        is_shown: impl FnOnce(&PartyMember) -> bool,
+    ) -> View {
+        let party = self.news.party.as_ref().filter(|party| takes_it(party));
+        let member = party.and_then(|party| party.members.iter().find(|it| it.id == me));
+        View {
+            stream: self.stream,
+            connected: self.lost.is_none(),
+            lost: self.lost.map(|at| at.elapsed()).unwrap_or_default(),
+            party: member.is_some(),
+            shown: member.is_some_and(is_shown),
+        }
+    }
 }
 
 /// What sharing has to know.
@@ -251,7 +364,7 @@ pub struct View {
     pub connected: bool,
     /// For how long there has been no connection.
     pub lost: Duration,
-    /// The player is in a party on a server that knows squads.
+    /// The player is in a party on a server that takes what there is to share.
     pub party: bool,
     /// The party sees something of the player.
     pub shown: bool,
@@ -265,12 +378,26 @@ pub struct Heard {
     pub hauls: Option<u64>,
 }
 
+/// A card of the player that the server has accepted.
+struct Accepted {
+    key: Key,
+    card: Option<Card>,
+    /// Until then, news that says something else may be older than this.
+    until: Instant,
+}
+
 pub struct Live {
     /// Told when the sign-in is another one, or gone.
     wake: Notify,
     /// Told when the player would like to see something now.
     hurry: watch::Sender<()>,
     last: Mutex<Option<Last>>,
+    /// Whom there has been news for. Only used while `last` is held.
+    heard: Mutex<Option<Key>>,
+    /// Held while the player's card is changed.
+    pub card_turn: AsyncMutex<()>,
+    /// The last one that wasn't in the news yet. Only used while `last` is held.
+    accepted: Mutex<Option<Accepted>>,
     /// Told when `last` is another one.
     changed: watch::Sender<()>,
     /// How many states have come. Only changed while `last` is held.
@@ -288,6 +415,9 @@ impl Default for Live {
             wake: Notify::new(),
             hurry: watch::Sender::new(()),
             last: Mutex::default(),
+            heard: Mutex::default(),
+            card_turn: AsyncMutex::default(),
+            accepted: Mutex::default(),
             changed: watch::Sender::new(()),
             states: AtomicU64::new(0),
             streams: AtomicU64::new(0),
@@ -344,16 +474,85 @@ impl Live {
     pub fn view(&self, key: &Key, me: &str) -> Option<View> {
         let last = self.last();
         let last = last.as_ref().filter(|last| last.key == *key)?;
-        let party = last.news.party.as_ref();
-        let party = party.filter(|party| party.squads.is_some());
-        let member = party.and_then(|party| party.members.iter().find(|it| it.id == me));
-        Some(View {
-            stream: last.stream,
-            connected: last.lost.is_none(),
-            lost: last.lost.map(|at| at.elapsed()).unwrap_or_default(),
-            party: member.is_some(),
-            shown: member.is_some_and(|it| it.status.is_some()),
-        })
+        Some(last.view(me, |party| party.squads.is_some(), |it| it.is_shown))
+    }
+
+    /// The same for the vitals, which only some servers take.
+    pub fn view_vitals(&self, key: &Key, me: &str) -> Option<View> {
+        let last = self.last();
+        let last = last.as_ref().filter(|last| last.key == *key)?;
+        let is_shown = |it: &PartyMember| last.vitals.contains_key(&it.id);
+        Some(last.view(me, |party| party.vitals, is_shown))
+    }
+
+    /// The server has said more about how the members of the party are doing.
+    fn put_vitals(&self, key: &Key, stream: u64, vitals: &AllVitals) {
+        let mut last = self.last();
+        if let Some(last) = (last.as_mut()).filter(|it| it.key == *key && it.stream == stream) {
+            last.vitals.clone_from(vitals);
+            self.changed.send_replace(());
+        }
+    }
+
+    fn has_party(&self, key: &Key) -> bool {
+        let last = self.last();
+        let last = last.as_ref().filter(|last| last.key == *key);
+        last.is_some_and(|last| last.news.party.is_some())
+    }
+
+    /// Whether the server takes cards. `None` without a party, as far as is known.
+    pub fn takes_cards(&self, key: &Key) -> Option<bool> {
+        let last = self.last();
+        let last = last.as_ref().filter(|last| last.key == *key)?;
+        Some(last.news.party.as_ref()?.cards)
+    }
+
+    /// The server has accepted another card of `me`. What has come since it was
+    /// asked may be older than that, and if not, says the same.
+    pub fn change_card(
+        &self,
+        key: &Key,
+        me: &str,
+        after: impl FnOnce(Option<&Card>) -> Option<Card>,
+    ) {
+        let mut last = self.last();
+        if let Some(last) = last.as_mut().filter(|last| last.key == *key)
+            && let Some(member) = last.news.member_mut(me)
+        {
+            member.card = after(member.card.as_ref());
+            *self.accepted() = Some(Accepted {
+                key: key.clone(),
+                card: member.card.clone(),
+                until: Instant::now() + SAID_WITHIN,
+            });
+            self.changed.send_replace(());
+        }
+    }
+
+    fn accepted(&self) -> MutexGuard<'_, Option<Accepted>> {
+        self.accepted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The newest card of `me`, if there is one. `None` without any news.
+    pub fn own_card(&self, key: &Key, me: &str) -> Option<Option<Card>> {
+        let last = self.last();
+        let last = last.as_ref().filter(|last| last.key == *key)?;
+        let said = last.news.member(me).and_then(|member| member.card.clone());
+        let accepted = self.accepted();
+        let is_newer = |it: &&Accepted| it.key == *key && Instant::now() < it.until;
+        let accepted = accepted.as_ref().filter(is_newer);
+        Some(accepted.map_or(said, |it| it.card.clone()))
+    }
+
+    /// The server has said which card `me` has. Once that is the accepted one,
+    /// all that follows is newer. Without a party there is none.
+    fn hear_card(&self, news: &News, me: &str) {
+        let said = news.member(me).map(|member| member.card.as_ref());
+        self.accepted().take_if(|it| match (said, &it.card) {
+            (None, _) | (Some(None), None) => true,
+            (Some(Some(said)), Some(card)) => said.is_same(card),
+            _ => false,
+        });
     }
 
     /// What the last news for this key says about that, if there was any.
@@ -379,6 +578,7 @@ impl Live {
     pub fn show_status(&self, key: &Key, asked: u64, me: &str, status: Whereabouts) {
         self.correct(key, asked, |last| {
             if let Some(member) = last.news.member_mut(me) {
+                member.is_shown = true;
                 let before = member.status.replace(status);
                 last.said.get_or_insert(before);
             }
@@ -394,6 +594,7 @@ impl Live {
             && let Some(said) = last.said.take()
             && let Some(member) = last.news.member_mut(me)
         {
+            member.is_shown = said.is_some();
             member.status = said;
             self.changed.send_replace(());
         }
@@ -412,7 +613,10 @@ impl Live {
     }
 
     fn forget(&self) {
-        *self.last() = None;
+        let mut last = self.last();
+        *last = None;
+        *self.accepted() = None;
+        drop(last);
         self.changed.send_replace(());
     }
 
@@ -427,8 +631,10 @@ impl Live {
         self.states.load(Ordering::Relaxed)
     }
 
-    fn put(&self, last: Last) {
+    fn put(&self, me: &str, last: Last) {
         let mut place = self.last();
+        self.hear_card(&last.news, me);
+        *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Some(last.key.clone());
         self.states.fetch_add(1, Ordering::Relaxed);
         *place = Some(last);
         self.changed.send_replace(());
@@ -511,7 +717,9 @@ pub fn wait_after(failures: u32) -> Duration {
 pub async fn follow(community: Community) {
     let live = &community.0.live;
     loop {
-        community.0.share.mend();
+        community.mend_stream();
+        // Whoever signs in next, there or elsewhere, gets a connection of their own.
+        community.0.line.hang_up();
         let Some(key) = community.current_key() else {
             live.forget();
             live.wake.notified().await;
@@ -535,20 +743,24 @@ async fn stay_connected(community: &Community, key: &Key) {
     let mut failures = 0;
     let mut woken: Option<Instant> = None;
     let mut looked = live.clock();
+    // Whether the server was taken for gone, and hasn't answered quickly since.
+    let is_slow = AtomicBool::new(false);
     loop {
         let started = Instant::now();
         // After a sleep the server has long given up on the stream, which the
         // stream itself might not show for a minute.
         let end = tokio::select! {
             biased;
-            () = community.0.share.cut_off() => End::Cut,
-            end = connect(community, key) => end,
+            () = community.stream_cut_off() => End::Cut,
+            end = connect(community, key, &is_slow) => end,
             () = live.woken(&mut looked) => {
                 woken = Some(Instant::now());
                 End::Broken
             }
         };
         live.lose();
+        // Whatever has happened to the stream may have happened to this too.
+        community.0.line.hang_up();
         failures = if started.elapsed() >= HEALTHY {
             1
         } else {
@@ -561,7 +773,7 @@ async fn stay_connected(community: &Community, key: &Key) {
         match end {
             End::SignedOut => return,
             End::Cut => {
-                community.0.share.mended().await;
+                community.stream_mended().await;
                 looked = live.clock();
             }
             End::Missing => {
@@ -601,7 +813,7 @@ async fn note(community: &Community, key: &Key, trouble: Trouble) {
 }
 
 /// Hold one connection until it ends.
-async fn connect(community: &Community, key: &Key) -> End {
+async fn connect(community: &Community, key: &Key, is_slow: &AtomicBool) -> End {
     let patience = community.0.patience;
     let path = "/v1/live";
     let Some((url, request)) = request(&key.address, Method::GET, path, Some(key), None) else {
@@ -639,9 +851,10 @@ async fn connect(community: &Community, key: &Key) -> End {
         body: response.into_body(),
         read: Vec::new(),
     };
+    let heard = watch::Sender::new(Instant::now());
     tokio::select! {
-        () = pass_on(community, key, stream, lines) => {}
-        () = stay_known(community, key) => {}
+        () = pass_on(community, key, stream, lines, &heard) => {}
+        () = stay_known(community, key, &heard, is_slow) => {}
     }
     End::Broken
 }
@@ -657,13 +870,38 @@ async fn read(response: Response<Incoming>, patience: Duration) -> Option<Value>
     Some(serde_json::from_slice(&answer).unwrap_or(Value::Null))
 }
 
-/// Say now and then that we are still here, for as long as the stream is open.
-/// Whatever goes wrong with that is no trouble: the stream itself shows whether
-/// the server is there. Returns when the server has no stream of ours any more.
-async fn stay_known(community: &Community, key: &Key) {
+/// Say now and then that we are still here, for as long as the stream is open, and
+/// ask in a party whether the server is, once that is in doubt. Otherwise it is no
+/// trouble if something goes wrong with that. Returns when the server has no stream
+/// of ours any more, or seems to be gone.
+async fn stay_known(
+    community: &Community,
+    key: &Key,
+    heard: &watch::Sender<Instant>,
+    is_slow: &AtomicBool,
+) {
     loop {
-        sleep(HERE_EVERY).await;
-        let Some((status, answer)) = say_here(community, key).await else {
+        let saying = async {
+            sleep(HERE_EVERY).await;
+            say_here(community, key, true, is_slow).await
+        };
+        let response = tokio::select! {
+            response = saying => response,
+            () = quiet_in_party(community, key, heard) => {
+                match is_there(community, key, heard, is_slow).await {
+                    Sign::Answer(response) => Some(response),
+                    Sign::Line => continue,
+                    Sign::None => return,
+                }
+            }
+        };
+        let Some(response) = response else {
+            continue;
+        };
+        // Whatever it says, somebody is there.
+        heard.send_replace(Instant::now());
+        let status = response.status();
+        let Some(answer) = read(response, community.0.patience).await else {
             continue;
         };
         if status == StatusCode::OK && answer["open"] == false {
@@ -676,17 +914,106 @@ async fn stay_known(community: &Community, key: &Key) {
     }
 }
 
-async fn say_here(community: &Community, key: &Key) -> Option<(StatusCode, Value)> {
+/// Wait until the server has said nothing for too long to somebody in a party.
+async fn quiet_in_party(community: &Community, key: &Key, heard: &watch::Sender<Instant>) {
+    let mut lines = heard.subscribe();
+    loop {
+        let last = *lines.borrow_and_update();
+        // Whether there is a party only changes with a line.
+        let quiet = async {
+            if !community.0.live.has_party(key) {
+                std::future::pending::<()>().await;
+            }
+            sleep_until(last + QUIET).await;
+        };
+        tokio::select! {
+            () = quiet => return,
+            _ = lines.changed() => {}
+        }
+    }
+}
+
+/// What shows that the server is there.
+enum Sign {
+    Answer(Response<Incoming>),
+    /// The stream has said something after all.
+    Line,
+    None,
+}
+
+async fn is_there(
+    community: &Community,
+    key: &Key,
+    heard: &watch::Sender<Instant>,
+    is_slow: &AtomicBool,
+) -> Sign {
+    let mut lines = heard.subscribe();
+    // What fails at once may work a moment later.
+    let ask = async |is_kept: bool| loop {
+        if let Some(response) = say_here(community, key, is_kept, is_slow).await {
+            return response;
+        }
+        sleep(ASKED_AGAIN).await;
+    };
+    let again = async {
+        sleep(ASKED_AGAIN).await;
+        ask(false).await
+    };
+    // If the server was there after all when it was taken for gone, it is only
+    // slow. Then it gets as long as for anything else, or this would go on and on.
+    let patience = if is_slow.load(Ordering::Relaxed) {
+        community.0.patience.max(ANSWERED_BY)
+    } else {
+        ANSWERED_BY
+    };
+    let sign = async {
+        tokio::select! {
+            response = ask(true) => Sign::Answer(response),
+            response = again => Sign::Answer(response),
+            _ = lines.changed() => Sign::Line,
+        }
+    };
+    timeout(patience, sign).await.unwrap_or_else(|_| {
+        is_slow.store(true, Ordering::Relaxed);
+        Sign::None
+    })
+}
+
+/// Returns as soon as there is an answer, whatever it is. `is_kept` tells whether
+/// that may come over the connection that is kept for such requests.
+async fn say_here(
+    community: &Community,
+    key: &Key,
+    is_kept: bool,
+    is_slow: &AtomicBool,
+) -> Option<Response<Incoming>> {
     let patience = community.0.patience;
     let path = "/v1/live/here";
     let (url, request) = request(&key.address, Method::POST, path, Some(key), None)?;
-    let sending = timeout(patience, https::send(&url, request));
-    let response = sending.await.ok()?.ok()?;
-    Some((response.status(), read(response, patience).await?))
+    let sending = async {
+        if is_kept {
+            community.0.line.send_within(&url, request, patience).await
+        } else {
+            https::send_within(&url, request, patience).await
+        }
+    };
+    let asked = Instant::now();
+    let response = timeout(patience, sending).await.ok()?.ok()?;
+    if asked.elapsed() < ANSWERED_BY {
+        is_slow.store(false, Ordering::Relaxed);
+    }
+    Some(response)
 }
 
 /// Pass on what the stream says until it ends.
-async fn pass_on(community: &Community, key: &Key, stream: u64, mut lines: Lines) {
+async fn pass_on(
+    community: &Community,
+    key: &Key,
+    stream: u64,
+    mut lines: Lines,
+    heard: &watch::Sender<Instant>,
+) {
+    let mut vitals = AllVitals::new();
     while let Ok(Some(line)) = timeout(SILENCE, lines.next()).await {
         let Ok(line) = serde_json::from_slice::<Value>(&line) else {
             break;
@@ -698,19 +1025,49 @@ async fn pass_on(community: &Community, key: &Key, stream: u64, mut lines: Lines
                 if json!(news).to_string().contains(&*key.token) {
                     break;
                 }
-                community.0.live.put(Last {
-                    key: key.clone(),
-                    stream,
-                    news,
-                    said: None,
-                    lost: None,
-                });
+                let me = community.signed_in_as().map(|(_, me)| me);
+                community.0.live.put(
+                    &me.unwrap_or_default(),
+                    Last {
+                        key: key.clone(),
+                        stream,
+                        news,
+                        said: None,
+                        vitals: vitals.clone(),
+                        lost: None,
+                    },
+                );
+            }
+            Some("vitals") if SHARED_TELEMETRY => {
+                if line.to_string().contains(&*key.token) {
+                    break;
+                }
+                note_vitals(&mut vitals, line);
+                community.0.live.put_vitals(key, stream, &vitals);
             }
             // A sign of life, or something that later versions understand.
             Some(_) => {}
             None => break,
         }
+        // Only now is it known whether there is a party.
+        heard.send_replace(Instant::now());
         sleep(PACE).await;
+    }
+}
+
+/// Take over what has changed. What can't be used isn't known.
+fn note_vitals(vitals: &mut AllVitals, mut line: Value) {
+    let members = line["members"].as_object_mut().map(std::mem::take);
+    for (id, member) in members.into_iter().flatten() {
+        let member = serde_json::from_value::<Option<Vitals>>(member);
+        match member.ok().flatten().and_then(Vitals::checked) {
+            Some(member) if vitals.len() < PARTY_LIMIT || vitals.contains_key(&id) => {
+                vitals.insert(id, Arc::new(member));
+            }
+            _ => {
+                vitals.remove(&id);
+            }
+        }
     }
 }
 
@@ -724,6 +1081,76 @@ impl Community {
     /// their ship can always see that, and stop it.
     pub fn news(&self) -> Option<Told> {
         self.news_with(None)
+    }
+
+    /// Told whenever `board_party` may be another one.
+    pub fn watch_party(&self) -> watch::Receiver<()> {
+        self.0.live.watch()
+    }
+
+    /// The party of whoever is signed in now, for the status board. Only while
+    /// that is `Connected` does no party mean that they are in none.
+    pub fn board_party(&self) -> (Contact, Option<BoardParty>) {
+        // Both are from the same news, or a party could be missing without a reason.
+        match self.news() {
+            Some(told) if told.news.connected => (Contact::Connected, self.shown_party(told)),
+            Some(told) if told.news.visible.is_some() => (Contact::Lost, self.shown_party(told)),
+            _ => (self.without_news(), None),
+        }
+    }
+
+    /// Why there is no news to show.
+    fn without_news(&self) -> Contact {
+        let key = {
+            let state = self.state();
+            let session = state.session.as_ref().filter(|_| state.attempt.is_none());
+            match session {
+                Some(session) => session.key.clone(),
+                None => return Contact::None,
+            }
+        };
+        let live = &self.0.live;
+        // If some has come just now, the next look shows it.
+        let last = live.last();
+        let heard = live.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_none() && heard.is_some() && *heard == key {
+            Contact::Lost
+        } else {
+            Contact::Connecting
+        }
+    }
+
+    fn shown_party(&self, told: Told) -> Option<BoardParty> {
+        let Told { news, me, .. } = told;
+        let party = news.party?;
+        let mut vitals = self.party_vitals();
+        let members = party.members.into_iter().map(|member| BoardMember {
+            me: member.id == me,
+            leader: member.id == party.leader,
+            vitals: vitals.remove(&member.id).map(Arc::unwrap_or_clone),
+            id: member.id,
+            name: member.name,
+            online: member.online,
+            squad: member.squad,
+            card: member.card,
+        });
+        let squads = party.squads.unwrap_or_default().into_iter();
+        Some(BoardParty {
+            cards: party.cards,
+            members: members.collect(),
+            squads: squads
+                .map(|Squad { id, name, .. }| BoardSquad { id, name })
+                .collect(),
+        })
+    }
+
+    /// What the party is shown now. Without a connection that is over.
+    fn party_vitals(&self) -> AllVitals {
+        let key = self.current_key();
+        let last = self.0.live.last();
+        let last = last.as_ref().filter(|last| Some(&last.key) == key.as_ref());
+        let last = last.filter(|last| last.lost.is_none());
+        last.map(|last| last.vitals.clone()).unwrap_or_default()
     }
 
     /// The same with the party that the server has just answered this key with,
@@ -757,7 +1184,7 @@ impl Community {
             news.party = party;
         }
         let squads = news.party.as_ref().map(|party| party.squads.is_some());
-        let seen = news.member(&me).is_some_and(|it| it.status.is_some());
+        let seen = news.member(&me).is_some_and(|it| it.is_shown);
         let connection = Some((last.stream, last.lost.map(|at| at.elapsed())));
         let share = self.0.share.shown(&account, connection, squads, seen);
         Some(Told { news, me, share })
@@ -850,6 +1277,11 @@ async fn ask_about_party(
             }
         };
         live.correct(&key, asked, |last| {
+            let code = |party: &Option<Party>| party.as_ref().map(|party| party.code.clone());
+            if code(&party) != code(&last.news.party) {
+                // A card is only for the party that the player is in.
+                *live.accepted() = None;
+            }
             last.news.party.clone_from(&party);
             last.said = None;
         });

@@ -1,6 +1,6 @@
 [package]
 name = "star-map-companion"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 publish = false
 
@@ -8,6 +8,9 @@ publish = false
 # Lets a test build look for updates on this computer: STAR_MAP_UPDATE_URL may
 # then be an http://127.0.0.1 address. Never enable it in a release.
 test-update-server = []
+# Lets members of a party see what the game says of each other. Off until RSI has
+# said whether players may share telemetry. To switch it on, add it to `default`.
+shared-telemetry = []
 
 [dependencies]
 axum = "0.8"

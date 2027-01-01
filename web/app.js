@@ -7,7 +7,7 @@ import { cargoForStop, cargoLots } from "/mission-cargo.js";
 import { buildLoadingPlan, loadingForAction, loadingLayoutForAction, pinOptions } from "/loading-plan.js";
 import { activeRun, assignRuns, clearRuns, followContract, joinParts, routeLoads, runGroups, splitMission, verifyRuns } from "/runs.js";
 import { formatAmount, parseAmount, removeEntry, setAmount, summarize } from "/earnings.js";
-import { followShip } from "/flown-ship.js";
+import { flownShip, followShip } from "/flown-ship.js";
 import { createCrateEditor, describeBoxes } from "/crate-editor.js";
 import { containerLimit, createCargoDiagram, shipGroups } from "/cargo-diagram.js";
 import { createCargoScenePanel, nameList } from "/cargo-scene-panel.js";
@@ -17,10 +17,11 @@ import { bindPhoneSharing, pairedView, planStorageKey } from "/mobile-share.js";
 import { browserStorage, createPlanSync } from "/plan-sync.js";
 import { bindCommunity } from "/community.js";
 import { createNewsQueue, ignoreHeldKeys } from "/community-hauls.js";
+import { changePage, createAside, createBoard } from "/board.js";
 import { describePlanner, rememberError, reportProblem, updateProblem } from "/feedback.js";
 import { updateNews } from "/update-news.js";
 import {
-  answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, partNote, partOf, payDelivered, payEnded, payFinished, payMarked, postKey, postReason, rewardText, tidyHauls, wholeQuestion,
+  answerWhole, coveredContracts, coversTracked, dropPart, fitProblem, followLog, loggedDefinition, partNote, partOf, payDelivered, payEnded, payFinished, payMarked, postKey, postReason, rewardText, tidyHauls, wholeQuestion,
 } from "/hauls.js";
 
 const $ = (id) => document.getElementById(id);
@@ -36,6 +37,8 @@ const state = {
   pins: {},
   // Whether to use the ship being flown, and the last one that was applied.
   autoShip: true, boarded: null,
+  // The start and the ship, if the player chose them by hand and not the game. Only those may be in a report.
+  chosenStart: null, chosenShip: null,
   earnings: [],
   // Contracts divided over several trips, as they were before, by mission id.
   splits: {},
@@ -66,6 +69,8 @@ let planProblem = "";
 let waypointToCopy = "";
 // The hauls of the community, where this page has them.
 let hauls = null;
+// The status board, once the page has started.
+let board = null;
 // The claims of parts with a stop that was marked as done on another device.
 const markedElsewhere = new Set();
 // The mission whose removal is being asked about, since it is a part that others wait for.
@@ -155,14 +160,22 @@ document.addEventListener("pointerdown", ({ target }) => {
 // A dialog returns the focus to the button that opened it, which may have been drawn again since.
 document.addEventListener("close", returnFocus, true);
 
-const VIEWS = ["plan", "map", "cargo", "missions", "earnings"];
+const VIEWS = ["plan", "map", "cargo", "missions", "earnings", "status"];
 const wideLayout = matchMedia("(min-width: 1200px)");
 
-/** Show the view named in the address. The flight plan is always open beside the others on wide screens. */
+// The view that is shown or about to be, and when that is done.
+let shownView;
+let viewChanged = Promise.resolve();
+
+/**
+ * Show the view named in the address. The flight plan is always open beside the others on wide screens. Resolves once
+ * it is on the page, which an animation does later.
+ */
 function showView() {
   const requested = VIEWS.find((view) => "#" + view === location.hash);
   const view = wideLayout.matches && (!requested || requested === "plan") ? "map" : requested ?? "plan";
-  if (document.body.dataset.view === view) return;
+  if (shownView === view) return viewChanged;
+  shownView = view;
   const apply = () => {
     document.body.dataset.view = view;
     for (const link of document.querySelectorAll("[data-nav]")) {
@@ -170,11 +183,9 @@ function showView() {
       else link.removeAttribute("aria-current");
     }
   };
-  const animate = document.body.dataset.view && document.startViewTransition &&
-    !matchMedia("(prefers-reduced-motion: reduce)").matches;
-  // A quick second switch cancels the first animation, which is fine.
-  if (animate) document.startViewTransition(apply).ready.catch(() => {});
-  else apply();
+  viewChanged = changePage(apply, document.body.dataset.view && !matchMedia("(prefers-reduced-motion: reduce)").matches);
+  board?.show(view === "status");
+  return viewChanged;
 }
 
 let toastTimer;
@@ -184,6 +195,7 @@ let toastUndo = null;
 const communityNews = createNewsQueue({
   free: () => $("toast").hidden && !document.querySelector("dialog[open]"),
   show: showToast,
+  hide: hideToast,
 });
 
 function hideToast() {
@@ -255,6 +267,8 @@ function restore(saved) {
     state.earnings = Array.isArray(saved.earnings) ? saved.earnings : [];
     state.autoShip = saved.autoShip !== false;
     state.boarded = saved.boarded ?? null;
+    state.chosenStart = saved.chosenStart ?? null;
+    state.chosenShip = saved.chosenShip ?? null;
     state.missions = saved.missions.filter((mission) => mission && typeof mission.title === "string")
       .map(({ pickup, picked_up, delivery, delivered, ...mission }) => ({
         ...mission,
@@ -271,9 +285,9 @@ function restore(saved) {
 
 /** Everything about the plan that is saved and shared between devices. */
 function planData() {
-  const { start, end, ship, placements, missions, followGame, dismissedContract, pins, autoShip, boarded, earnings, splits, hauls } = state;
+  const { start, end, ship, placements, missions, followGame, dismissedContract, pins, autoShip, boarded, chosenStart, chosenShip, earnings, splits, hauls } = state;
   return {
-    start, end, ship, placements, missions, followGame, dismissedContract, pins, autoShip, boarded, earnings, splits,
+    start, end, ship, placements, missions, followGame, dismissedContract, pins, autoShip, boarded, chosenStart, chosenShip, earnings, splits,
     ...(hauls && { hauls }),
     dismissedHauls: [...state.dismissedHauls].slice(-MAX_DISMISSED),
   };
@@ -367,10 +381,8 @@ function changeHaulPlan(next) {
   replan();
 }
 
-/** The game's ID for this kind of contract. */
-function definitionOf(mission) {
-  return loggedHauls.find(({ id }) => id === mission.log?.id)?.definition ?? mission.telemetry?.definition ?? null;
-}
+/** The game's ID for this kind of contract, as far as its log has it. */
+const definitionOf = (mission) => loggedDefinition(mission, loggedHauls);
 
 /** What has to be answered first about a mission that may be the whole of a haul the plan has parts of. */
 function haulQuestion(mission) {
@@ -457,6 +469,22 @@ function placeOnMap(names) {
     knownPlaces.set(key, locations.get(resolveGameLocation(names, catalog.locations)) ?? null);
   }
   return knownPlaces.get(key);
+}
+
+/** Ask the app for something, and throw what to say if it refuses. */
+async function askApp(path, { method = "GET", body, signal } = {}) {
+  const response = await fetch(path, { method, signal, ...body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } });
+  const answer = response.status === 204 ? null : await response.json().catch(() => null);
+  signal?.throwIfAborted(); // It may have been given up in the middle of the answer.
+  if (!response.ok) throw Object.assign(new Error(answer?.error || "That didn't work. Try again."), { code: answer?.code, status: response.status });
+  return answer;
+}
+
+/** How many of the party need the others, beside the way to the board. */
+function showTrouble(number) {
+  $("board-badge").hidden = !number;
+  $("board-badge").textContent = number || "";
+  $("board-badge").setAttribute("aria-label", number + (number === 1 ? " member needs" : " members need") + " the party");
 }
 
 function showPartyMembers(members) {
@@ -956,7 +984,9 @@ function renderTask(visit, action, loading, canFinish) {
   }
   // What the player typed in themselves isn't the app's mistake.
   if (unlisted && fromGame(mission)) {
-    controls.append(reportButton(mission, "cargo", "The cargo isn't listed. " + (isPickup ? "Pick up at " : "Deliver to ") + name(action.location) + "."));
+    // The place may only be known from telemetry, which isn't filled in for others.
+    const place = mission.telemetry ? "" : " " + (isPickup ? "Pick up at " : "Deliver to ") + name(action.location) + ".";
+    controls.append(reportButton(mission, "cargo", "The cargo isn't listed." + place));
   }
   if (controls.childElementCount) body.append(controls);
   task.append(body);
@@ -1407,9 +1437,10 @@ function renderMissions() {
   renderSelection();
 }
 
-function setStart(id) {
+function setStart(id, byHand = false) {
   if (!locations.has(id)) return;
   state.start = id;
+  state.chosenStart = byHand ? id : null;
   $("start").value = id;
   replan();
 }
@@ -1418,7 +1449,7 @@ function setManualStart(id) {
   if (!locations.has(id)) return;
   state.followGame = false;
   renderLocationFollow();
-  setStart(id);
+  setStart(id, true);
 }
 
 function followGameLocation() {
@@ -1785,8 +1816,9 @@ function editMission(mission) {
 }
 
 /** Plan with another ship. The space it has decides which order of stops works. */
-function setShip(id) {
+function setShip(id, byHand = false) {
   state.ship = $("cargo-ship").value = id;
+  state.chosenShip = byHand ? id : null;
   renderSelection();
   replan();
 }
@@ -1807,9 +1839,9 @@ function useFlownShip(vehicle) {
     toast("You're flying the " + ship.name + ", but your cargo is aboard the " + (ships.get(state.ship)?.name ?? "other ship") + ".",
       () => setShip(ship.id), "Use the " + ship.name);
   } else if (action === "switch") {
-    const before = state.ship;
+    const { ship: before, chosenShip } = state;
     setShip(ship.id);
-    toast("Now planning for the " + ship.name, before && (() => setShip(before)));
+    toast("Now planning for the " + ship.name, before && (() => setShip(before, before === chosenShip)));
   } else persist();
 }
 
@@ -2405,7 +2437,7 @@ function bind() {
     state.end = $("end-location").value;
     replan();
   });
-  $("cargo-ship").addEventListener("change", () => setShip($("cargo-ship").value));
+  $("cargo-ship").addEventListener("change", () => setShip($("cargo-ship").value, true));
   $("auto-ship").addEventListener("change", () => {
     state.autoShip = $("auto-ship").checked;
     state.boarded = null;
@@ -2423,6 +2455,29 @@ function bind() {
   bindMoves();
   bindRuns();
   bindUpdates();
+  board = createBoard({
+    root: $("status-board"),
+    ask: askApp,
+    loadStage: async () => (await import("/hologram.js")).createHologramStage({ reducedMotion: matchMedia("(prefers-reduced-motion: reduce)").matches }),
+    storage: browserStorage(),
+    paired: pairedView,
+    announce: communityNews.add,
+    recheck: communityNews.check,
+    aside: createAside(() => [...document.querySelectorAll("dialog[open]")].at(-1) ?? null),
+    open() {
+      location.hash = "status";
+      return showView();
+    },
+    trouble: showTrouble,
+    cargoShip: (vehicle, chosen = state.ship) => ships ? flownShip([...ships.values()], { class_name: vehicle.class, name: vehicle.name }, chosen)?.id : null,
+    connectGame: () => $("telemetry-dialog").showModal(),
+    openCommunity: () => $("open-community").click(),
+    aloneChanged: (alone) => document.body.classList.toggle("board-alone", alone),
+    sharedChanged(on) {
+      for (const node of document.querySelectorAll("[data-when-shared]")) node.hidden = !on;
+    },
+  });
+  board.show(shownView === "status");
   hauls = bindCommunity({
     hidden: pairedView || replayView,
     locate: placeOnMap,

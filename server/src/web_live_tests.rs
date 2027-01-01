@@ -11,7 +11,7 @@ use tokio::{
 };
 
 use super::*;
-use crate::{discord::Player, fake_discord::listen, serve};
+use crate::{discord::Player, fake_discord::listen, live::SHARED_TELEMETRY, serve};
 
 pub const SECOND: Duration = Duration::from_secs(1);
 pub const GRACE: Duration = Duration::from_secs(30);
@@ -28,7 +28,7 @@ pub struct Stream {
 
 impl Stream {
     /// The next line, or `None` when the stream is over.
-    async fn line(&mut self) -> Option<Value> {
+    pub async fn line(&mut self) -> Option<Value> {
         let frame = self.body.frame().await?.unwrap();
         let line = frame.into_data().unwrap();
         assert_eq!(line.last(), Some(&b'\n'));
@@ -44,6 +44,18 @@ impl Stream {
             }
             assert_eq!(line, json!({ "type": "ping" }));
         }
+    }
+
+    /// How the party is doing, as far as that is new, whatever comes before it.
+    pub async fn vitals(&mut self) -> Value {
+        for _ in 0..50 {
+            let mut line = self.line().await.expect("the stream ended");
+            if line["type"] == "vitals" {
+                assert_eq!(line.as_object().unwrap().len(), 2, "{line}");
+                return line["members"].take();
+            }
+        }
+        panic!("nothing was told of how the party is doing");
     }
 
     pub async fn online(&mut self) -> Vec<String> {
@@ -63,6 +75,14 @@ impl Stream {
         let ending = async { while self.line().await.is_some() {} };
         timeout(time, ending).await.expect("still open");
     }
+}
+
+/// The party as it is told, by whether how its members are doing can be shared.
+pub fn agreed(mut party: Value) -> Value {
+    if SHARED_TELEMETRY {
+        party["vitals"] = json!(true);
+    }
+    party
 }
 
 /// Somebody whose app is connected and reads along, until this is dropped.
@@ -149,7 +169,7 @@ impl Community {
     }
 
     /// The keys of so many more members, each with an app.
-    fn many(&self, count: usize) -> Vec<String> {
+    pub fn many(&self, count: usize) -> Vec<String> {
         let path = self.folder.0.join("community.db");
         let other = rusqlite::Connection::open(path).unwrap();
         let add = |number: usize| {
@@ -168,7 +188,7 @@ impl Community {
         (0..count).map(add).collect()
     }
 
-    async fn watch_with(&self, token: &str) -> Stream {
+    pub async fn watch_with(&self, token: &str) -> Stream {
         let bearer = format!("Bearer {token}");
         let answer = self.stream_with(("authorization", &bearer)).await;
         assert_eq!(answer.status(), StatusCode::OK);
@@ -390,13 +410,13 @@ async fn a_party_is_told_to_its_members_with_names_that_can_be_told_apart() {
     let mut stranger = community.watch(cy).await;
     let code = community.new_party(ada).await;
     let party = community.join(bo, &code.to_lowercase()).await.json();
-    let expected = json!({
-        "code": code, "leader": ada.id, "hauls": [], "squads": [], "members": [
+    let expected = agreed(json!({
+        "code": code, "leader": ada.id, "hauls": [], "squads": [], "cards": true, "members": [
             { "id": ada.id, "name": "player0", "online": true, "squad": null, "status": null },
             // Without a stream.
             { "id": bo.id, "name": "player1", "online": false, "squad": null, "status": null },
         ],
-    });
+    }));
     assert_eq!(party, expected);
     let mut state = stream.state().await;
     while state["party"] != expected {
@@ -449,6 +469,8 @@ async fn the_live_connection_and_parties_are_for_members_only() {
         ("DELETE", "/v1/party/members/x"),
         ("PUT", "/v1/party/leader"),
         ("PUT", "/v1/live/status"),
+        ("PUT", "/v1/live/card"),
+        ("PUT", "/v1/live/vitals"),
         ("POST", "/v1/party/squads"),
         ("PUT", "/v1/party/squads/x"),
         ("DELETE", "/v1/party/squads/x"),
@@ -525,9 +547,11 @@ async fn a_browser_only_watches() {
     for (method, path) in [
         ("POST", "/v1/party"),
         ("PUT", "/v1/live/status"),
+        ("PUT", "/v1/live/card"),
+        ("PUT", "/v1/live/vitals"),
         ("POST", "/v1/party/squads"),
     ] {
-        let body = Some(json!({ "status": null, "name": "Red" }));
+        let body = Some(json!({ "status": null, "card": null, "vitals": null, "name": "Red" }));
         let answer = community.send(method, path, &headers, body).await;
         answer.is_error(403, "not_allowed");
     }

@@ -1,7 +1,7 @@
 //! The live connection against a small server that says what a test wants.
 
 use super::*;
-use crate::community::live::*;
+use crate::{community::live::*, telemetry::SHARED_TELEMETRY};
 use tokio::sync::mpsc;
 
 /// What the server has for the live connection.
@@ -16,8 +16,16 @@ pub struct Script {
     opened: usize,
     /// What it says to an app that is still there, instead of that all is well.
     here: Option<(u16, Value)>,
+    /// So many of these get no answer at all.
+    here_lost: usize,
+    /// How long it takes to answer the others.
+    here_takes: Duration,
     /// What it answers to a ship and a place, instead of accepting them.
     pub status: Option<Fault>,
+    /// The same for how the player is doing.
+    pub vitals: Option<Fault>,
+    /// The same for a card.
+    pub card: Option<(u16, &'static str)>,
 }
 
 struct Lines(mpsc::UnboundedReceiver<Bytes>);
@@ -62,6 +70,7 @@ pub fn squads(status: Value) -> Value {
 
 /// What the page is told of sharing while it is off.
 pub fn off(state: &str) -> Value {
+    let state = if SHARED_TELEMETRY { state } else { "paused" };
     json!({"on": false, "state": state, "lingering": false, "elsewhere": false})
 }
 
@@ -76,6 +85,15 @@ fn state(online: &[&str]) -> String {
 }
 
 impl Script {
+    /// `None` if this one is never answered.
+    pub fn here_time(&mut self) -> Option<Duration> {
+        let Some(left) = self.here_lost.checked_sub(1) else {
+            return Some(self.here_takes);
+        };
+        self.here_lost = left;
+        None
+    }
+
     pub fn answer(&mut self, line: &str, token: &str) -> Option<Response> {
         let answer = match line {
             _ if !self.known => {
@@ -96,7 +114,11 @@ impl Script {
                 let (status, answer) = self.here.clone().unwrap_or((200, json!({"open": true})));
                 json_answer(status, answer)
             }
-            "PUT /v1/live/status" => match &self.status {
+            "PUT /v1/live/status" | "PUT /v1/live/vitals" => match if line.ends_with("vitals") {
+                &self.vitals
+            } else {
+                &self.status
+            } {
                 None => StatusCode::NO_CONTENT.into_response(),
                 Some(Fault::Busy(seconds)) => {
                     let wait = [(header::RETRY_AFTER, seconds.to_string())];
@@ -108,6 +130,10 @@ impl Script {
                 }
                 Some(_) => unreachable!("not scripted"),
             },
+            "PUT /v1/live/card" => {
+                let (status, body) = self.card.unwrap_or((204, ""));
+                (StatusCode::from_u16(status).unwrap(), body).into_response()
+            }
             "POST /v1/party/squads" | "DELETE /v1/party/squads/s1" => {
                 json_answer(200, squads(json!(null)))
             }
@@ -760,6 +786,96 @@ async fn nothing_that_goes_wrong_with_saying_here_matters() {
     later(&app).await;
     refresh(&app).await;
     assert_eq!(fake.seen("GET /v1/me"), asked + 1);
+}
+
+/// What a party is told of a server that has gone silent.
+const NOTICED: Duration = QUIET.saturating_add(ANSWERED_BY);
+
+#[tokio::test]
+async fn a_party_soon_notices_a_silent_server() {
+    let fake = Fake::live(&state_with(party("a1"))).await;
+    let app = App::signed_in_live("live-gone", &fake).await;
+    let connected = async |is: bool| {
+        let what = format!("connected: {is}");
+        eventually(&what, async || app.live().await["connected"] == is).await;
+    };
+    connected(true).await;
+    fake.fault(Some(Fault::Silent));
+    let started = Instant::now();
+    connected(false).await;
+    let took = started.elapsed();
+    let least = NOTICED - HERE_EVERY * 2;
+    assert!(took >= least && took < SILENCE - HERE_EVERY * 5, "{took:?}");
+    // The last news stays for a while, and it is tried again as ever.
+    assert!(app.live().await["party"].is_object());
+    fake.fault(None);
+    connected(true).await;
+}
+
+#[tokio::test]
+async fn without_a_party_silence_takes_as_long_as_ever() {
+    let fake = Fake::live(&state(&["a1"])).await;
+    let app = App::signed_in_live("live-gone-alone", &fake).await;
+    app.sees(&["a1"]).await;
+    fake.fault(Some(Fault::Silent));
+    sleep(NOTICED + HERE_EVERY * 5).await;
+    assert_eq!(app.live().await["connected"], true);
+}
+
+#[tokio::test]
+async fn any_sign_of_life_keeps_the_connection_of_a_party() {
+    let fake = Fake::live(&state_with(party("a1"))).await;
+    let app = App::signed_in_live("live-signs", &fake).await;
+    eventually("party", async || app.live().await["party"].is_object()).await;
+    // Whatever the answer is.
+    let busy = json!({"error": "rate_limited", "message": "No."});
+    fake.script().live.here = Some((429, busy));
+    sleep(NOTICED + HERE_EVERY * 5).await;
+    assert_eq!(fake.opened(), 1);
+    // One request that gets lost, after the one that is sent now and then.
+    fake.say("{\"type\":\"ping\"}\n");
+    fake.script().live.here_lost = 2;
+    sleep(NOTICED + HERE_EVERY * 5).await;
+    assert_eq!(fake.script().live.here_lost, 0);
+    assert_eq!(fake.opened(), 1);
+    // Or no answer, but the stream goes on.
+    fake.script().live.here_lost = usize::MAX;
+    let started = Instant::now();
+    while started.elapsed() < SILENCE {
+        fake.say("{\"type\":\"ping\"}\n");
+        // It comes while the server is being asked.
+        sleep(QUIET + ANSWERED_BY / 2).await;
+    }
+    assert_eq!(fake.opened(), 1);
+    assert_eq!(app.live().await["connected"], true);
+}
+
+#[tokio::test]
+async fn a_slow_server_is_not_taken_for_gone_again_and_again() {
+    let fake = Fake::live(&state_with(party("a1"))).await;
+    fake.script().live.here_takes = ANSWERED_BY * 2;
+    let app = App::signed_in_live("live-slow", &fake).await;
+    eventually("again", async || fake.opened() == 2).await;
+    for _ in 0..3 {
+        // It is asked in between, and answers late.
+        sleep(NOTICED + ANSWERED_BY * 2).await;
+        fake.say("{\"type\":\"ping\"}\n");
+    }
+    assert_eq!(fake.opened(), 2);
+
+    // Once it is quick again, it is soon noticed again if it is gone.
+    fake.script().live.here_takes = Duration::ZERO;
+    let (started, asked) = (Instant::now(), fake.seen(HERE));
+    sleep(QUIET * 2).await;
+    // But it isn't asked any more often because nothing comes by itself.
+    let most = started.elapsed().as_millis() / HERE_EVERY.as_millis() + 2;
+    assert!(fake.seen(HERE) - asked <= most as usize);
+    fake.say("{\"type\":\"ping\"}\n");
+    fake.fault(Some(Fault::Silent));
+    let started = Instant::now();
+    eventually("gone", async || app.live().await["connected"] == false).await;
+    let took = started.elapsed();
+    assert!(took < NOTICED + ANSWERED_BY, "{took:?}");
 }
 
 #[tokio::test]

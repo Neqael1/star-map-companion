@@ -376,14 +376,20 @@ export function draftProblem(draft) {
   return "";
 }
 
-/** The whole request for a new haul, and nothing but what it is about. */
+/** What the game's log calls this kind of contract. `logged` are the hauls in it. */
+export const loggedDefinition = (mission, logged) => logged.find(({ id }) => id === mission.log?.id)?.definition || null;
+
+/**
+ * The whole request for a new haul, and nothing but what it is about. `definition` is from the game's log: what only
+ * telemetry says, and the player doesn't see here, isn't for others.
+ */
 export function haulRequest(mission, draft, { key, note, definition = null, place }) {
   // The community refuses what is too long, and an ID that was cut would be another one.
   const short = (id, length) => typeof id === "string" && id && id.length <= length ? id : null;
   const contract = short(mission.log?.id, 100);
   return {
     key, title: postTitle(mission), note: plain(note, MAX_NOTE) || null,
-    contract: contract ? { id: contract, definition: short(definition ?? mission.telemetry?.definition, 200) } : null,
+    contract: contract ? { id: contract, definition: short(definition, 200) } : null,
     parts: draft.parts.map((part) => ({ ...partStops(draft, part, place), mine: part.mine })),
   };
 }
@@ -405,10 +411,15 @@ export function isAsSent(haul, request) {
   return words(haul.note) === words(request.note) && parts(haul.parts) === parts(request.parts);
 }
 
-/** Whether a mission can be posted: null if there is nothing to offer, else why not yet, or "". */
-export function postReason(mission) {
+/**
+ * Whether a mission can be posted: null if there is nothing to offer, else why not yet, or "". `sharesTelemetry` tells
+ * whether one that only the game's telemetry knows of is for others too. That stays so if the player edits its stops,
+ * since nobody can tell then which of them are theirs.
+ */
+export function postReason(mission, sharesTelemetry = false) {
   if (partOf(mission) || mission.log?.ended || mission.log?.needsReview || !stopsOf(mission).length || allDone(mission)) return null;
-  return mission.part ? "This is one trip of a split mission. Join the trips first, then post it." : "";
+  if (mission.part) return "This is one trip of a split mission. Join the trips first, then post it.";
+  return mission.telemetry && !mission.log?.id && !sharesTelemetry ? "This contract only came from the game's telemetry, which can't be shared for now. Contracts from Game.log and missions you add yourself can be posted." : "";
 }
 
 /* Parts in the plan.

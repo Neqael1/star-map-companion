@@ -33,6 +33,10 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+      - name: Lint and test what is not switched on yet
+        run: |
+          cargo clippy --locked --all-targets --features shared-telemetry -- -D warnings
+          cargo test --locked --features shared-telemetry
 
   windows:
     runs-on: windows-latest
@@ -95,8 +99,10 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --all-targets --features test-discord -- -D warnings
+          cargo clippy --locked --all-targets --features shared-telemetry -- -D warnings
           cargo test --locked
           cargo test --locked --features test-discord
+          cargo test --locked --features shared-telemetry
 
   server-image:
     runs-on: ubuntu-latest

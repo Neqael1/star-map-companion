@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod board;
 mod community;
 mod feedback;
 mod game_log;
@@ -11,11 +12,13 @@ mod routing;
 mod runs;
 mod settings;
 mod shared_plan;
+mod ship_models;
 mod telemetry;
 mod telemetry_service;
 mod tray;
 mod update;
 mod vault;
+mod vitals;
 
 use std::{
     collections::BTreeSet,
@@ -30,6 +33,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use board::Board;
 use feedback::{Feedback, Side};
 use mission::{Action, Mission};
 use mobile_share::{MobileShare, ShareInvite};
@@ -790,122 +794,6 @@ mod host_tests {
 
 const PAGE: &str = include_str!("../web/index.html");
 
-/// The hull model a ship's `scene.model` in `data/cargo-ships.json` points to.
-fn ship_model(file: &str) -> Option<&'static [u8]> {
-    macro_rules! models {
-        ($($file:literal)*) => {
-            match file {
-                $($file => Some(include_bytes!(concat!("../web/models/", $file))),)*
-                _ => None,
-            }
-        };
-    }
-    models!(
-        "100i.glb"
-        "125a.glb"
-        "135c.glb"
-        "300i.glb"
-        "315p.glb"
-        "325a.glb"
-        "350r.glb"
-        "400i.glb"
-        "600i.glb"
-        "600i-touring.glb"
-        "890.glb"
-        "a2-herc.glb"
-        "andromeda.glb"
-        "apollo-medivac.glb"
-        "apollo-triage.glb"
-        "aquila.glb"
-        "asgard.glb"
-        "aurora-2.glb"
-        "aurora-2-cargo.glb"
-        "aurora-cl.glb"
-        "aurora-es.glb"
-        "aurora-ln.glb"
-        "aurora-lx.glb"
-        "aurora-mr.glb"
-        "aurora-se.glb"
-        "avenger-titan.glb"
-        "c1-spirit.glb"
-        "c2-herc.glb"
-        "c8-pisces.glb"
-        "c8x-pisces.glb"
-        "carrack.glb"
-        "caterpillar.glb"
-        "centaurus.glb"
-        "clipper.glb"
-        "corsair.glb"
-        "csv-sm.glb"
-        "cutlass-black.glb"
-        "cutlass-blue.glb"
-        "cutlass-red.glb"
-        "cutter.glb"
-        "cutter-rambler.glb"
-        "cutter-scout.glb"
-        "cyclone.glb"
-        "f7c-hornet-2.glb"
-        "fortune.glb"
-        "freelancer.glb"
-        "freelancer-dur.glb"
-        "freelancer-max.glb"
-        "freelancer-mis.glb"
-        "galaxy-base.glb"
-        "golem-ox.glb"
-        "greycat-mfc.glb"
-        "hammerhead.glb"
-        "hermes.glb"
-        "hull-a.glb"
-        "hull-b.glb"
-        "hull-c.glb"
-        "hyun.glb"
-        "idris-m.glb"
-        "idris-p.glb"
-        "intrepid.glb"
-        "ironclad.glb"
-        "ironclad-assault.glb"
-        "liberator.glb"
-        "m2-herc.glb"
-        "m80.glb"
-        "mole.glb"
-        "moth.glb"
-        "mpuv-c.glb"
-        "mpuv-t.glb"
-        "msr.glb"
-        "mule.glb"
-        "mustang-alpha.glb"
-        "nomad.glb"
-        "paladin.glb"
-        "perseus.glb"
-        "phoenix.glb"
-        "polaris.glb"
-        "prowler-utility.glb"
-        "raft.glb"
-        "railen.glb"
-        "reclaimer.glb"
-        "redeemer.glb"
-        "reliant-kore.glb"
-        "reliant-tana.glb"
-        "retaliator.glb"
-        "salvation.glb"
-        "shiv.glb"
-        "srv.glb"
-        "starfarer.glb"
-        "starfarer-gemini.glb"
-        "starlancer-max.glb"
-        "starlancer-tac.glb"
-        "syulen.glb"
-        "taurus.glb"
-        "tiburon.glb"
-        "tyilui.glb"
-        "utv.glb"
-        "valkyrie.glb"
-        "vulture.glb"
-        "zeus-cl.glb"
-        "zeus-es.glb"
-    )
-}
-
 fn font(file: &str) -> Option<&'static [u8]> {
     macro_rules! fonts {
         ($($file:literal)*) => {
@@ -1108,7 +996,7 @@ fn common_routes() -> Router<Arc<Catalog>> {
         .route(
             "/models/{file}",
             get(|Path(file): Path<String>| async move {
-                ship_model(&file)
+                ship_models::ship_model(&file)
                     .map(|model| ([(header::CONTENT_TYPE, "model/gltf-binary")], model))
                     .ok_or(StatusCode::NOT_FOUND)
             }),
@@ -1221,6 +1109,42 @@ fn common_routes() -> Router<Arc<Catalog>> {
             }),
         )
         .route(
+            "/board.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/board.js"),
+                )
+            }),
+        )
+        .route(
+            "/board-text.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/board-text.js"),
+                )
+            }),
+        )
+        .route(
+            "/hulls.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/hulls.js"),
+                )
+            }),
+        )
+        .route(
+            "/hologram.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/hologram.js"),
+                )
+            }),
+        )
+        .route(
             "/map.js",
             get(|| async {
                 (
@@ -1263,6 +1187,7 @@ fn mobile_app(
     catalog: Arc<Catalog>,
     telemetry: TelemetryService,
     shared_plan: &SharedPlan,
+    board: &Board,
     feedback: &Feedback,
 ) -> Router {
     common_routes()
@@ -1273,6 +1198,7 @@ fn mobile_app(
         .route("/api/mobile-telemetry", get(telemetry_status))
         .layer(Extension(telemetry))
         .merge(shared_plan.routes())
+        .merge(board.routes(Side::Paired))
         .merge(feedback.routes(Side::Paired))
         .with_state(catalog)
 }
@@ -1280,6 +1206,7 @@ fn mobile_app(
 /// What brings its own routes along.
 struct Services<'a> {
     shared_plan: &'a SharedPlan,
+    board: &'a Board,
     updater: &'a update::Updater,
     community: &'a community::Community,
     feedback: &'a Feedback,
@@ -1322,6 +1249,7 @@ fn desktop_app(
         .layer(Extension(telemetry))
         .layer(Extension(sharing))
         .merge(services.shared_plan.routes())
+        .merge(services.board.routes(Side::Computer))
         .merge(services.feedback.routes(Side::Computer))
         .with_state(catalog)
         .layer(middleware::from_fn_with_state(host, check_host))
@@ -1363,7 +1291,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shared_plan = SharedPlan::open(address.port());
     let community = community::Community::new(address.port());
     let feedback = Feedback::new(catalog.clone(), &shared_plan, &community);
-    let mobile_app = mobile_app(catalog.clone(), telemetry.clone(), &shared_plan, &feedback);
+    let board = Board::new(&telemetry, &community);
+    let mobile_app = mobile_app(
+        catalog.clone(),
+        telemetry.clone(),
+        &shared_plan,
+        &board,
+        &feedback,
+    );
     let sharing = PhoneSharing {
         share: MobileShare::default(),
         mobile_app,
@@ -1377,6 +1312,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sharing,
         &Services {
             shared_plan: &shared_plan,
+            board: &board,
             updater: &updater,
             community: &community,
             feedback: &feedback,
@@ -1399,10 +1335,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             () = quit => false,
             () = updater.restart_requested() => true,
         };
-        // The party shouldn't see for longer where the player was.
+        // The party shouldn't see for longer where and how the player was.
         community.close().await;
-        // Answer the devices that wait for a change to the plan.
+        // Answer the devices that wait for a change to the plan or the board.
         shared_plan.close();
+        board.close();
         restart
     })
     .await?;
@@ -1425,22 +1362,6 @@ mod tests {
         }))
         .unwrap();
         serde_json::from_str(&make_plan(catalog, &request).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn serves_every_ship_model_the_cargo_data_names() {
-        let data: Value = serde_json::from_str(include_str!("../data/cargo-ships.json")).unwrap();
-        let ships = data["ships"].as_array().unwrap();
-        let models: Vec<_> = ships
-            .iter()
-            .filter_map(|ship| ship["scene"]["model"].as_str())
-            .collect();
-        assert_eq!(models.len(), ships.len());
-        for model in models {
-            let file = model.strip_prefix("/models/").unwrap();
-            assert!(ship_model(file).unwrap().starts_with(b"glTF"), "{file}");
-        }
-        assert!(ship_model("../main.rs").is_none());
     }
 
     #[tokio::test]

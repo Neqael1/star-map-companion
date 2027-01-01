@@ -2,6 +2,8 @@
 
 A local Rust flight planner for Star Citizen hauling and delivery contracts. It opens in a browser and supports a schematic overview and individual charts of Stanton, Pyro, and Nyx.
 
+This is an independent project. It is neither endorsed nor supported by Roberts Space Industries (RSI) or Cloud Imperium Games.
+
 ## Install
 
 Download the archive for your operating system from [GitHub Releases](https://github.com/Neqael1/star-map-companion/releases).
@@ -19,7 +21,7 @@ If the app can't write to its own folder, it links to the release page instead. 
 
 ## Find your way around
 
-The **flight plan** shows your next stop and the whole route. In a wide window it stays open on the left, beside one of four views: **Map**, **Cargo**, **Missions**, and **Earnings**. In a narrower window it is a tab of its own, and on a phone the tabs are along the bottom. In the flight plan and on box outlines, green means loading and orange means unloading.
+The **flight plan** shows your next stop and the whole route. In a wide window it stays open on the left, beside one of five views: **Map**, **Cargo**, **Missions**, **Earnings**, and **Status**. In a narrower window it is a tab of its own, and on a phone the tabs are along the bottom. In the flight plan and on box outlines, green means loading and orange means unloading.
 
 ## Plan a route
 
@@ -62,13 +64,15 @@ The flight plan lists the mission, commodity, and quantity for each pickup or de
 
 ## Plan cargo loading
 
-Select your ship in **Cargo**, or leave **Use the ship I'm flying** on and let the game connection choose it when you take the controls. If cargo is recorded aboard another ship, the app asks before switching. A ship you choose yourself stays chosen until you fly a different one.
+Select your ship in **Cargo**, or leave **Use the ship I'm flying** on and let the game connection choose it when you take the controls. If cargo is recorded aboard another ship, the app asks before switching. A ship you choose yourself stays chosen until you fly a different one. The game may not say which module a ship has: choose the RSI Galaxy or the Aurora Mk II with its cargo module yourself, and it stays chosen for that ship, also as its hologram under **Status**. If the game does say that there is another module, the app doesn't keep yours.
 
 With a ship selected, the route never collects more than it can carry when an order that manages this can be found. Follow each pickup's suggested bay assignments in the flight plan. Each assignment includes the commodity, SCU, and delivery stop, and the delivery shows which bays to unload. The bay list shows assigned cargo currently aboard and what the next stop changes. The plan frees space after each delivery and flags cargo whose destination, amount, or capacity needs review. Mark a pickup complete to keep its bay assignments as the route updates.
 
-Choose from 102 flyable ships and ground vehicles with a cargo grid. Assignments use the known SCU volumes of selected missions and respect each grid's size and container limits. Check actual container sizes, grid fit, and other cargo aboard before loading.
+Choose from 103 flyable ships and ground vehicles with a cargo grid. Assignments use the known SCU volumes of selected missions and respect each grid's size and container limits. Check actual container sizes, grid fit, and other cargo aboard before loading.
 
-Grid data comes from [sc-cargo.space](https://github.com/sccargospace/sc-cargo.space) (MIT), checked against Star Citizen 4.10.3 game data. `scripts/import-cargo-ships.mjs` rebuilds `data/cargo-ships.json` and lists every correction and every ship left out: concepts, the Galaxy's modules, and the F7C Hornet Mk I. Every ship has a hull model and named bays, with each grid at its real mount point. The Hull series is shown with its cargo arms extended, the Constellation Mk V Centaurus with its cargo deck lowered, and the Retaliator, MPUV-T, and one of the two Aurora Mk II entries with their cargo modules fitted. `scripts/import-ship-model.py` builds these from an installed copy of the game (5.0) and writes a simplified GLB with a `cargogrid_*` node per grid. Box limits come from the game files too. Where those leave a grid at the 1 SCU placeholder, the limit comes from sc-cargo.space.
+Grid data comes from [sc-cargo.space](https://github.com/sccargospace/sc-cargo.space) (MIT), checked against Star Citizen 4.10.3 game data. `scripts/import-cargo-ships.mjs` rebuilds `data/cargo-ships.json` and lists every correction and every ship left out: concepts, the Galaxy with its medical module, and the F7C Hornet Mk I. Every ship has a hull model and named bays, with each grid at its real mount point. The Hull series is shown with its cargo arms extended, the Constellation Mk V Centaurus with its cargo deck lowered, and the Retaliator, MPUV-T, and one of the two entries each for the Aurora Mk II and the Galaxy with their cargo modules fitted. The Galaxy's 792 SCU with the cargo module include the 216 SCU on its cargo lift. `scripts/import-ship-model.py` builds these from an installed copy of the game (5.0) and writes a simplified GLB with a `cargogrid_*` node per grid. Box limits come from the game files too. Where those leave a grid at the 1 SCU placeholder, the limit comes from sc-cargo.space.
+
+`data/hulls.json` lists every flyable and drivable vehicle, with or without a cargo grid: its name, maker, game classes, hull model, shield sides, and size. Editions that only differ in paint or fitted parts are classes of one hull, and variants whose shapes are nearly the same share a model file. Shield sides come from the game's own data. The size is measured on the model in the pose it's shown in, because the game's stated dimensions are often far off. To add a vehicle, write its entry, then run `scripts/import-ship-model.py` with its id and once more with `--facts`. The app embeds every file in `web/models` on its own. All hulls are simplified from the game's models, which belong to Cloud Imperium Games.
 
 If you put cargo somewhere else, choose **Move** beside it in the bay list, or **Change bay** in the flight plan. Pick the bay, or enter how much is in each when it is spread out. The rest of the plan is arranged around it. **Let the planner choose** goes back to the suggestion. The game doesn't report which bay cargo is in, so the app relies on what you tell it.
 
@@ -87,6 +91,21 @@ The flight plan shows one run at a time and moves on when it is finished. **Fly 
 ## Earnings
 
 **Earnings** lists the missions you complete with totals for this session, today, and everything listed. The game's log doesn't say what a contract paid, so the amount comes from the change in your aUEC balance while the game connection is on. When two contracts finish together, or your balance changes more than once around that time, the amount is left for you to enter. Buying or selling within seconds of finishing can still make it wrong, so check it then. You can correct any amount, or enter the reward when you add or edit a mission, and what you enter is kept. An hourly rate appears once a session covers enough time.
+
+## Status board
+
+**Status** shows how your ship and your party are doing, on the computer and on a paired phone or tablet. **Full screen** leaves only the board, for a second screen, and keeps that screen on where the browser allows it.
+
+**Your ship** is a hologram with its shields around it, next to the numbers: each side of the shield, the hull, weapons that are ready, decoys and noise, and warnings such as an incoming missile. It also says whether you're landed and how long a quantum travel still takes. Beside it are your own health and oxygen, and food and water once they run low. All of it comes from [game telemetry](#connect-game-telemetry) on your computer and stays with you: only your own paired devices get it. The game only tells whoever flies a ship how it is doing, so gunners and passengers don't see it. At the moment, the game doesn't seem to tell how ground vehicles are doing.
+
+If the app or your computer stops answering, a bar at the top says after 8 seconds at most from when the values are, and they turn gray. It also says when there is no connection to the community, and the party is shown as it was last.
+
+**Tell your party** is for the members of your [party](#community). Pick the ship you're flying and press how it goes: **Ready**, **Need help**, **Under attack**, **Badly damaged** and so on. Press the same one again to take it back, which takes a second, so that pressing twice in a hurry doesn't. **Your party sees** is what it has for certain. If it couldn't be told, a red box says so, with **Try again**. The buttons are large enough for a tablet beside your keyboard. Everybody in the party sees it at once under **Party**, with a hologram of the ship and since when. Those in trouble come first, and **Need help**, **Under attack** and **Downed** are also announced in every other view of the app.
+
+- **What is sent:** only the ship you picked and the state you pressed, to your community's server, which passes them on to your party. It doesn't store them, and forgets them when you leave the party. The app never fills them in from the game.
+- **What isn't sent:** anything that the game tells about your ship or you. The shields and numbers of other members are therefore not on the board. The app is prepared to show them live, for members who agree to share theirs, but that is switched off until RSI confirms that players may share game telemetry with each other.
+
+The party's part needs a community server with version 0.10.0 or newer.
 
 ## Community
 
@@ -108,9 +127,9 @@ Older servers only offer Discord.
 
 **Online**, in the app, shows which members have the app running right now. Start a **party** there and give its code to those you play with, or join theirs. Whoever leads the party can remove members or make somebody else the leader. If you'd rather not be seen, switch on **Appear offline**: then only the members of your party see that you're online. This needs a community server that has it. The section is missing on older ones. The server doesn't store who is online or in a party.
 
-In a party, you can switch on **Share my ship and location with my party**. Its members then see which ship you control and where you are, in the list and on their map. Nobody else in the community does. Sharing sends nothing else from the game, such as your contracts or money, and the server never saves your ship or location. It's off until you switch it on. That counts for your next parties too, but only in that community and with that account, also after signing out and in again. If you then switch it on for another one, it's off again for the first. Sharing goes on while the browser window is closed, and ends when you quit the app. When you switch it off, your party stops seeing it at once. If the server can't be reached just then, or your computer loses its connection while you share, your party may still see it for up to 3 more minutes. The app says so. If you also share from another computer, switch it off there too. It needs [game telemetry](#connect-game-telemetry).
+Members of a party could share their ship and location with each other in earlier versions. That is switched off for now, until RSI confirms that players may share game telemetry with each other. The app sends neither to a community, also if you had it on before, and doesn't show what somebody with an older version still shares. If it comes back, it's off until you switch it on again.
 
-The leader can divide the party into up to 10 **squads**, choose who leads each and move members between them. Everybody else can choose their own squad. Sharing and squads need a community server with version 0.5.0 or newer.
+The leader can divide the party into up to 10 **squads**, choose who leads each and move members between them. Everybody else can choose their own squad. Squads need a community server with version 0.5.0 or newer.
 
 ### Hauls
 
@@ -127,6 +146,7 @@ If you hold a part that isn't in your plan, such as one you claimed on the web p
 Whoever posted a haul, and everybody with a part of it, can choose **Start a party for this haul** on it, or join the one that has started, without a code. If you lead a party already, it becomes the one for the haul as well, and its members are told. The others with a part are told that there is a party and how many are in it, but not who. That's so even if you appear offline, and the app asks before you start one then. This needs a community server with version 0.9.0 or newer.
 
 - **What is sent when you post:** the mission's title, your note, the places, cargo and boxes of each part, which parts are yours, which stops of those are done, and the game's IDs of the contract, so that apps recognize it. Afterwards, the app sends which parts you claim and which of their stops you complete. All members see it, with your name.
+- **Contracts that can't be posted for now:** those that only came from [game telemetry](#connect-game-telemetry), and not from `Game.log`, until RSI confirms that players may share it with each other. That's so even if you have edited their stops. You can add such a mission yourself instead.
 - **What is never sent:** what the mission pays, your balance and earnings, your ship, where you are, and the rest of your plan.
 - **How long it is kept:** the server stores hauls, and deletes them 30 days after they are closed at the latest. Closed ones go earlier when there are many: it keeps the newest 50 of each member who posts, and 1,000 in all. The activity log keeps for 90 days who posted a haul, and who closed one or freed a part of somebody else, with the haul's title. If you delete your account, your parts are free again, your open hauls are closed and your name is gone from all of them. The title and note you wrote stay until the haul is deleted.
 
@@ -134,7 +154,7 @@ This needs a community server with version 0.6.0 or newer; on older ones, nothin
 
 ### What a community knows
 
-The server keeps your Discord ID and display name, or your username and a hash of your password. It also keeps your rank, the days you joined and were last seen, and what kind of device you use. Other members see your name, rank and when you joined. Owners, and members who may remove others, also see on which day you were last there, once that day is over. That's so even if you appear offline. An activity log keeps for 90 days who joined, was removed or changed something. The server gets nothing from the game, unless you share your ship and location with a party, post or claim a [haul](#hauls), or send a [problem report](#report-a-problem). **Delete account** removes it all, also your name from the log, except the title and note of hauls you posted. Copies can stay in the server's backups for about 14 days.
+The server keeps your Discord ID and display name, or your username and a hash of your password. It also keeps your rank, the days you joined and were last seen, and what kind of device you use. Other members see your name, rank and when you joined. Owners, and members who may remove others, also see on which day you were last there, once that day is over. That's so even if you appear offline. An activity log keeps for 90 days who joined, was removed or changed something. The server gets nothing from the game, unless you post or claim a [haul](#hauls), or send a [problem report](#report-a-problem). What you tell your party on the [status board](#status-board) is only passed on, and not stored. **Delete account** removes it all, also your name from the log, except the title and note of hauls you posted. Copies can stay in the server's backups for about 14 days.
 
 The app keeps your sign-in in the system keyring. If the server is down, you stay signed in and the rest of the app works as usual. A browser stays signed in for 7 days.
 
@@ -154,8 +174,9 @@ The window shows the whole report before it goes anywhere, in words and word for
 
 If a report can't be sent, for example because your community can't be reached, it stays in the window and you can try again without it arriving twice. Only if you load the page again in between can it be a second report; the window tells you. What you wrote and ticked is kept until it is sent, you start again, or you close the page. If the page is only loaded again, add the screenshot again.
 
-- **What is in a report:** what you wrote, the app's version, your operating system and browser, and which screen was open. Unless you untick them, also your ship and plan, the page's last errors, and, for a mission, what `Game.log` says about that one contract. A screenshot goes along only if you add one. The app makes it smaller and writes it anew, so nothing hidden in the file is left, but names and chat in the picture stay visible.
+- **What is in a report:** what you wrote, the app's version, your operating system and browser, and which screen was open. Unless you untick them, also your ship and plan, as far as you chose or entered them or they come from `Game.log`, the page's last errors, and, for a mission, what `Game.log` says about that one contract. A screenshot goes along only if you add one. The app makes it smaller and writes it anew, so nothing hidden in the file is left, but names and chat in the picture stay visible.
 - **What the app leaves out:** names and account numbers of players in the game, your balance, earnings and rewards, your community's address and members, party codes, invite links, keys, and the user name in file paths. What you write yourself is sent as you wrote it, except that your community's address, party codes, invite and password links, and the user name in file paths are replaced.
+- **Game telemetry** isn't in a report for now, until RSI confirms that it may be passed on. That means the contract you track, its objective and counts, your ship and where you are. The app can't always tell where something in your plan comes from. When in doubt it leaves it out: a stop of a contract you tracked is only in the report if `Game.log` has it too, and your ship and start only if you picked them yourself. The window says so when something is missing, so you can write it down if it matters.
 - **Your name** in the community goes along only if you tick **Tell the developer who I am**. No answer comes back through the app, but then they know whom to ask.
 
 ## Game log imports

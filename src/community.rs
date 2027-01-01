@@ -6,10 +6,16 @@
 //! The key goes to the address that issued it and nowhere else: never to the
 //! page, a paired phone, a log or an error. It is kept in the system keyring.
 //! Everything else in the companion works without any of this.
+mod card;
 mod hauls;
 mod live;
 pub mod reports;
 mod share;
+
+pub use self::{
+    card::Card,
+    live::{BoardParty, Contact},
+};
 
 use std::{
     collections::VecDeque,
@@ -40,6 +46,7 @@ use crate::{
     ApiError, api_error, https,
     settings::{self, Account},
     vault::{self, Operation, Vault},
+    vitals::Vitals,
 };
 
 /// The version of the server's API that this companion speaks.
@@ -284,7 +291,10 @@ struct Inner {
     /// Told when the background check has something new to wait for.
     wake: Notify,
     live: live::Live,
-    share: share::Share,
+    /// For what the server is told every few seconds.
+    line: https::Line,
+    share: share::Share<share::Whereabouts>,
+    vitals: share::Share<Vitals>,
     hauls: hauls::Hauls,
     reports: reports::Reports,
     tried: Mutex<Tried>,
@@ -410,6 +420,15 @@ fn request(
     Some((url, request.body(Full::new(Bytes::from(body))).ok()?))
 }
 
+/// How to send a request, and how long to wait for the answer.
+#[derive(Clone, Copy)]
+enum How {
+    /// Over a connection of its own.
+    Once(Duration),
+    /// Over one that is kept for the next one like this. It may be sent twice.
+    Again(Duration),
+}
+
 /// For how long the server asked to be left alone.
 fn asked_to_wait(headers: &HeaderMap) -> Option<Duration> {
     let seconds = headers
@@ -438,7 +457,7 @@ fn too_large() -> Trouble {
 }
 
 /// Text from the server, without anything that could garble the page.
-fn plain(text: &str, limit: usize) -> String {
+pub fn plain(text: &str, limit: usize) -> String {
     let garbles = |c: &char| {
         c.is_control()
             || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
@@ -599,6 +618,7 @@ impl Community {
             });
         }
         let share = share::Share::new(settings.as_deref());
+        let vitals = share::Share::new(settings.as_deref());
         let mut tried = Tried::default();
         if let Some(server) = &state.server {
             tried.add_server(server);
@@ -613,7 +633,9 @@ impl Community {
             asked: AsyncMutex::new(None),
             wake: Notify::new(),
             live: live::Live::default(),
+            line: https::Line::default(),
             share,
+            vitals,
             hauls: hauls::Hauls::default(),
             reports: reports::Reports::default(),
             tried: Mutex::new(tried),
@@ -767,8 +789,8 @@ impl Community {
         request: Option<(Uri, Request<Full<Bytes>>)>,
         limit: u64,
     ) -> Result<Value, Trouble> {
-        self.send_within(address, key, request, limit, self.0.patience)
-            .await
+        let how = How::Once(self.0.patience);
+        self.send_within(address, key, request, limit, how).await
     }
 
     /// The same for a request that takes longer than others.
@@ -778,8 +800,9 @@ impl Community {
         key: Option<&Key>,
         request: Option<(Uri, Request<Full<Bytes>>)>,
         limit: u64,
-        patience: Duration,
+        how: How,
     ) -> Result<Value, Trouble> {
+        let (How::Once(patience) | How::Again(patience)) = how;
         let unreachable = || {
             Trouble::Unreachable(format!(
                 "Could not reach the community server at {}. Check the internet connection or try again later.",
@@ -788,9 +811,11 @@ impl Community {
         };
         let asking = async {
             let (url, request) = request.ok_or_else(|| unexpected(address))?;
-            let response = https::send_within(&url, request, patience)
-                .await
-                .map_err(|_| unreachable())?;
+            let response = match how {
+                How::Once(patience) => https::send_within(&url, request, patience).await,
+                How::Again(patience) => self.0.line.send_within(&url, request, patience).await,
+            };
+            let response = response.map_err(|_| unreachable())?;
             let status = response.status();
             if status.is_redirection() {
                 return Err(Trouble::Unreachable(format!(
@@ -1359,7 +1384,10 @@ impl Community {
     async fn sign_out(&self, everywhere: bool) {
         // Just after the start, the key to tell it with may be moments away.
         let _ = self.key().await;
-        let seen = self.0.share.may_be_seen();
+        let seen = [
+            (self.0.share.may_be_seen(), share::STILL_SEEN),
+            (self.0.vitals.may_be_seen(), share::VITALS_STILL_SEEN),
+        ];
         let (session, turn) = {
             let mut state = self.state();
             let Some(session) = state.session.take() else {
@@ -1399,11 +1427,10 @@ impl Community {
             ),
         };
         let mut message = message.map(str::to_owned);
-        if unheard
-            && seen
-            && let Some(message) = &mut message
-        {
-            *message = format!("{message} {}", share::STILL_SEEN);
+        if unheard && let Some(message) = &mut message {
+            for (_, still_seen) in seen.iter().filter(|(may_be, _)| *may_be) {
+                *message = format!("{message} {still_seen}");
+            }
         }
         let mut state = self.state();
         if state.turn == turn {
@@ -1978,22 +2005,28 @@ async fn read_log(
 
 #[cfg(test)]
 mod tests {
+    mod board;
     mod hauls;
     mod live;
     mod reports;
+    #[cfg(feature = "shared-telemetry")]
     mod share;
+    mod squads;
+    #[cfg(feature = "shared-telemetry")]
+    mod vitals;
 
     use super::*;
     use crate::{
         Catalog, Feedback, MobileShare, PhoneSharing, Services, SharedPlan, TelemetryService,
-        update::Updater,
+        board::Board, update::Updater,
     };
-    use axum::body::Body;
+    use axum::{body::Body, serve::ListenerExt};
     use http_body_util::BodyExt;
     use std::{
         collections::HashMap,
         fs,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
     };
     use tokio::net::TcpListener;
     use tower::ServiceExt;
@@ -2049,6 +2082,8 @@ mod tests {
     struct Script {
         api: Option<(u32, u32)>,
         fault: Option<Fault>,
+        /// How many there have been.
+        connections: usize,
         /// Challenges of the codes that can still be used.
         codes: HashMap<String, String>,
         /// Tokens that are signed in.
@@ -2097,6 +2132,8 @@ mod tests {
                 let fake = answering.clone();
                 async move { fake.answer(request).await }
             });
+            let counting = fake.clone();
+            let listener = listener.tap_io(move |_| counting.script().connections += 1);
             tokio::spawn(axum::serve(listener, app).into_future());
             fake
         }
@@ -2150,6 +2187,14 @@ mod tests {
             };
             if let Some(hold) = hold {
                 hold.notified().await;
+            }
+            if line == "POST /v1/live/here" {
+                let takes = self.script().live.here_time();
+                match takes {
+                    Some(Duration::ZERO) => {}
+                    Some(takes) => sleep(takes).await,
+                    None => std::future::pending().await,
+                }
             }
             match fault {
                 None => {}
@@ -2314,11 +2359,16 @@ mod tests {
     }
 
     fn phone_and_desktop(community: &Community) -> (Router, Router) {
+        in_front_of(community, TelemetryService::disconnected())
+    }
+
+    /// The same with a game.
+    fn in_front_of(community: &Community, telemetry: TelemetryService) -> (Router, Router) {
         let catalog = Arc::new(Catalog::load().unwrap());
-        let telemetry = TelemetryService::disconnected();
+        let board = Board::new(&telemetry, community);
         let plan = SharedPlan::load(None);
         let feedback = Feedback::with(catalog.clone(), &plan, community, || None);
-        let phone = crate::mobile_app(catalog.clone(), telemetry.clone(), &plan, &feedback);
+        let phone = crate::mobile_app(catalog.clone(), telemetry.clone(), &plan, &board, &feedback);
         let sharing = PhoneSharing {
             share: MobileShare::default(),
             mobile_app: phone.clone(),
@@ -2331,6 +2381,7 @@ mod tests {
             sharing,
             &Services {
                 shared_plan: &plan,
+                board: &board,
                 updater: &Updater::new(),
                 community,
                 feedback: &feedback,

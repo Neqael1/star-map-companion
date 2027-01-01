@@ -996,6 +996,8 @@ test("somebody out of the crew keeps the mission with a note, and decides about 
   bo.done(0);
   for (let again = 0; again < 2; again++) bo.hear();
   assert.equal(partNote(bo.plan.missions[0]), "");
+  const late = { ...community.news("b2"), mine: [] };
+  assert.equal(followNews(bo.plan, late, bo.newId, late), bo.plan, "the list says that they are in it, so the rest is still to come");
   community.unseat("a1", haul.id, "q1", "b2");
   for (let again = 0; again < 2; again++) bo.hear();
   const out = "You aren't in the crew of this part any more. You marked cargo of it as picked up. Keep it in your plan if you still fly it.";
@@ -1109,6 +1111,11 @@ test("who joins or leaves a crew is told to whoever has the part, and who is out
   assert.deepEqual(told("b2", () => join(community, "c3", haul)), [], "others in the crew don't hear of it");
   assert.deepEqual(told("a1", () => community.join("c3", haul.id, "q1", { role: "escort", holder: "a1" })), [], "nor is a new role news");
   assert.deepEqual(told("a1", () => community.unseat("c3", haul.id, "q1", "c3")), ["Cy isn't in your crew for part 1 of " + title + " any more."]);
+  // Claimed anew on another device, the part has a crew of its own.
+  const held = community.news("a1");
+  const anew = structuredClone(held);
+  Object.assign(anew.mine[0].parts[0], { claim: "another", crew: [] });
+  assert.deepEqual(haulNews(held, anew), []);
   const before = community.news("b2");
   assert.deepEqual(told("b2", () => community.unseat("a1", haul.id, "q1", "b2"), look("b2")), ["You aren't in the crew of part 1 of " + title + " any more."]);
   assert.deepEqual(lostCrews(before, community.news("b2")), [haul.id]);

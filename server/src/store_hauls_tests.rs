@@ -132,7 +132,7 @@ fn officers_look_after_hauls_from_the_update_on() {
 
         let mut database = open(&folder);
         let made = backups(&folder);
-        assert_eq!(made, ["community-2026-12-27-120000-before-v6.db"]);
+        assert_eq!(made, ["community-2026-12-27-120000-before-v7.db"]);
         let ranks = database.ranks("a0").unwrap();
         let permissions = |id: &str| {
             let rank = ranks.iter().find(|rank| rank.id == id)?;
@@ -897,3 +897,6 @@ fn an_open_haul_concerns_its_poster_and_whoever_has_a_part() {
     assert_eq!(gone, Err(Problem::NotFound));
     assert_eq!(database.concerned_by_open_haul(&claim), Ok(None));
 }
+
+#[path = "store_crew_tests.rs"]
+mod crew;

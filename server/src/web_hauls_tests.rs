@@ -1,6 +1,8 @@
 //! Hauls as apps and browsers see them, and what the live connection tells of
 //! them. Limits, deleted accounts and restores have tests at the database.
 
+#[path = "web_haul_crew_tests.rs"]
+mod crew;
 #[path = "web_haul_party_tests.rs"]
 mod party;
 
@@ -149,9 +151,9 @@ async fn a_haul_is_posted_flown_and_closed_as_agreed() {
         "outcome": null,
         "parts": [
             { "id": haul["parts"][0]["id"], "holder": person(ada, "player0"), "claim": claim,
-              "pickups": [clean(true)], "deliveries": [lorville] },
+              "pickups": [clean(true)], "deliveries": [lorville], "seats": 0, "crew": [] },
             { "id": haul["parts"][1]["id"], "holder": null, "claim": null,
-              "pickups": [clean(false)], "deliveries": [lorville] },
+              "pickups": [clean(false)], "deliveries": [lorville], "seats": 0, "crew": [] },
         ],
     });
     assert_eq!(haul, expected);
@@ -170,7 +172,7 @@ async fn a_haul_is_posted_flown_and_closed_as_agreed() {
             "from": [{ "id": "area18", "name": "Area18" }],
             "to": [{ "id": "lorville", "name": "Lorville" }],
             "parts": 2, "free": free, "picked_up": picked_up, "delivered": delivered,
-            "mine": mine,
+            "mine": mine, "seats": 0, "crewed": 0,
         })
     };
     let board = community.board(ada).await;

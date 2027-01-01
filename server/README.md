@@ -356,13 +356,32 @@ the [page for browsers](#7-the-page-for-browsers), so also on a phone.
   changed any more and are deleted after 30 days. The oldest go earlier if there are more than
   50 from the same member, 100 from members who are gone, or 1,000 in all. The app lists the
   newest 50.
-- Everybody can post 10 hauls in a row and then one a minute, and change something about hauls
-  60 times in a row and then once every two seconds. What members post, and free or close for others,
+- Everybody can post 10 hauls in a row and then one a minute, and change something about hauls,
+  crews included, 60 times in a row and then once every two seconds. What members post, and free or close for others,
   also counts towards the 300 entries a day in the activity log.
 - Apps are told after about two seconds that some haul has changed, and then ask for the list.
 - When somebody deletes their account or is removed, the parts they had of open hauls are free
   again, the open hauls they posted are closed, and their name disappears from all others. The
   title and note they wrote stay until the haul is deleted.
+
+#### Crews
+
+From version 0.11.0 on, whoever has a part can offer up to 7 seats for others to come along, and
+any member can take an open one and say what they do: flying, loading or escort. That works on the
+[page for browsers](#7-the-page-for-browsers) and in the app, which needs version 0.15.0 or newer.
+
+- The crew of a part can mark its stops, just as whoever has it. Only the holder gives the part
+  back or offers seats.
+- A member of the crew can leave. The holder can remove them, and they can't take a seat again
+  until the holder gives the part back or it is freed.
+- When the part is given back or freed, or its holder's account is deleted or removed, its seats,
+  its crew and who was removed from it are forgotten. A delivered haul keeps its crew until it is
+  deleted.
+- Who is in a crew and what they do there **is stored** like the rest of a haul, and every member
+  sees it. Nothing of it goes into the activity log.
+- For the party of a haul, being in the crew of a part counts like having one.
+- The app can also list the free parts of all open hauls, to suggest some to a player. The server
+  is not told what the player has planned or which ship they fly.
 
 #### A party for a haul
 
@@ -373,7 +392,7 @@ newer, or enter the one there is. They need no code for that. A browser can't do
 - A haul has one party at most. If it has none yet, whoever leads a party brings that along, so
   a party can be for several hauls, up to 10. Otherwise they leave the one they were in, as with
   a code.
-- Whoever posted the haul and those who have a part of it are told that there is a party and
+- Whoever posted the haul and those who have a part of it or are in a crew of it are told that there is a party and
   **how many are in it, but not who**. That number also counts members who are offline or
   **appear offline**. So when such a member starts or enters it, the others can tell that
   somebody did. Members of the party see each other as in every party, and which hauls it is for.
@@ -391,8 +410,8 @@ At the address of your server, members can sign in with any browser and do what 
 rank allows, without the app:
 
 - everyone: see the members and ranks, look at the [hauls](#hauls), claim parts of them and
-  mark stops as done, sign out, and delete their own account. With a private account also
-  change the password
+  mark stops as done, offer seats in a [crew](#crews) or take one, sign out, and delete their
+  own account. With a private account also change the password
 - everyone, for hauls they posted: close them and free their parts
 - with the permission for it: make invites, remove members, give ranks, read the
   activity, close hauls of others and free parts of them
@@ -636,6 +655,9 @@ With version 0.10.0, the members of a party can show each other a
 [card](#who-is-online-and-parties), and can't share their ship and location from the game any
 more, at least for now. It changes nothing in the database either.
 
+With version 0.11.0, members can form [crews](#crews) for parts of hauls. It changes the database,
+so the update makes a backup first, and an older version needs that backup to go back.
+
 ## Backups
 
 The server makes a backup every night (after midnight UTC, or later if it was
@@ -652,14 +674,14 @@ incomplete. The files in `backups` are always whole.
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.10.0 restore
+     ghcr.io/neqael1/star-map-server:0.11.0 restore
    ```
 
 3. Run the same command again with the name of the one you want at the end:
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.10.0 restore community-2026-12-27-001500.db
+     ghcr.io/neqael1/star-map-server:0.11.0 restore community-2026-12-27-001500.db
    ```
 
 4. **Start** the app.
@@ -722,17 +744,18 @@ After a restore:
 | Per signed-in app: a hash of its key, what kind of device it is (such as "Windows PC") and the day it was last used | to keep it signed in | signing out, or 90 days without use |
 | Invites: the code, how many uses are left, when it ends and who made it | shown to owners and to who made it | it is used up, deleted or has ended, or whoever made it is gone or may no longer invite people |
 | For removed players: the Discord ID if they had one, the name, the random account ID and the day they were removed | to keep them from joining again, and to list them for owners and members who may remove others | they are let back in |
-| Hauls: what the player who posted it wrote and chose to share (title, note, places, cargo, boxes, the game's ID of the contract), when it was posted and closed, the random account IDs of who posted it and who has which part, and which stops are done | shown with names to all members | 30 days after it is closed, or until there are 50 newer closed ones from the same player, 100 from players who are gone, or 1,000 in all. The ID of a player who deletes their account or is removed is wiped at once |
+| Hauls: what the player who posted it wrote and chose to share (title, note, places, cargo, boxes, the game's ID of the contract), when it was posted and closed, the random account IDs of who posted it and who has which part, how many seats a part has, and which stops are done | shown with names to all members | 30 days after it is closed, or until there are 50 newer closed ones from the same player, 100 from players who are gone, or 1,000 in all. The ID of a player who deletes their account or is removed is wiped at once |
+| Crews: the random account IDs of who took a seat in a part of a haul, what they do there, when they joined and whether the holder removed them | shown with names to all members, but who was removed to nobody | they leave, the part is given back or freed, the haul is deleted, or their account or the holder's is deleted or removed |
 | Activity log: what was done and when, with the random account IDs of who did it and to whom, and the titles of hauls | shown with names to owners and to members who may see the log | 90 days, or 20,000 newer entries. The ID of a player who deletes their account or is let back in is wiped at once |
 | Feedback reports: the random ID of each, the random account ID of who sent it, when, and whether it arrived. Nothing of what is in it | to pass none on twice, and for the limit of each member | 30 days, or the account is deleted. If a report is still on its way then, its ID and times stay without the account until it has arrived, for 30 days at most |
 | When feedback reports came, without whose they were | for the limit of all together | a day |
 | For deleted accounts: the random account ID, whether the player was removed and whether they were let back in | to delete them again after a restore | you delete `removed-accounts.txt` |
 
 All members see each other's name, rank and when they joined, who is an owner, and all
-[hauls](#hauls) with the names of who posted them and who has their parts. In the app they
+[hauls](#hauls) with the names of who posted them, who has their parts and who is in their crews. In the app they
 also see who is online, except for members who chose to appear offline. The
 members of one party see each other's squad and card.
-Whoever posted a haul or has a part of it sees whether it has a party and how many are in it.
+Whoever posted a haul, has a part of it or is in the crew of one sees whether it has a party and how many are in it.
 
 The pages for browsers set three cookies, all only for signing in: one for the way to
 Discord and back, which lasts 10 minutes, one that keeps the browser signed in for 7 days,

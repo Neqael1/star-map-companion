@@ -75,7 +75,7 @@
       <button type="button" id="paste-create" class="button wide" hidden>Create a private account</button>
     </form>
 
-    <p id="privacy" class="note">This community's server stores your Discord name and ID. It gets no email address or password, and nothing from the game unless you share it in the app. Other members see your name, rank, when you joined and the hauls you post or fly parts of, and the activity log keeps what was done for 90 days. Signing in here keeps this browser signed in for 7 days with a cookie.</p>
+    <p id="privacy" class="note">This community's server stores your Discord name and ID. It gets no email address or password, and nothing from the game unless you share it in the app. Other members see your name, rank, when you joined and the hauls you post, fly parts of or join the crew of, and the activity log keeps what was done for 90 days. Signing in here keeps this browser signed in for 7 days with a cookie.</p>
 
     <div id="have-app" class="view divided" hidden>
       <p class="note">Have Star Map Companion already? You can also paste this link there, under Community.</p>
@@ -189,7 +189,10 @@
           <button type="button" id="hauls-yours-all" class="button" hidden>Show all</button>
         </div>
         <div class="view">
-          <h3 id="hauls-open-title">Open</h3>
+          <div class="hauls-head">
+            <h3 id="hauls-open-title">Open</h3>
+            <button type="button" id="hauls-crew" class="button" aria-pressed="false" hidden>Crew wanted</button>
+          </div>
           <ul id="hauls-open" class="community-list" aria-labelledby="hauls-open-title"></ul>
           <button type="button" id="hauls-open-all" class="button" hidden>Show all</button>
         </div>

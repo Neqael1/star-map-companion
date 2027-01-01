@@ -38,7 +38,7 @@ use self::{
 pub use self::{
     activity::Page,
     feedback::Entry,
-    hauls::{Board, Haul, NewHaul, Outcome, Progress},
+    hauls::{Board, FreeParts, Haul, NewHaul, Outcome, Progress},
     private::{KNOWN_DAYS, Login, Reset},
     ranks::{Permission, Permissions, ShownRank},
 };
@@ -58,6 +58,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema-4.sql"),
     include_str!("schema-5.sql"),
     include_str!("schema-6.sql"),
+    include_str!("schema-7.sql"),
 ];
 
 /// The version since which members can appear offline.
@@ -226,6 +227,9 @@ pub struct Database {
     /// Their sessions have ended, but they are expected back.
     new_password: Option<String>,
     allowances: hauls::Allowances,
+    /// What listing free parts has cost SQLite.
+    #[cfg(test)]
+    free_steps: hauls::Steps,
 }
 
 impl Database {
@@ -249,6 +253,8 @@ impl Database {
             folder: folder.to_owned(),
             new_password: None,
             allowances: hauls::Allowances::new(),
+            #[cfg(test)]
+            free_steps: hauls::Steps::default(),
         };
         database.migrate(now, migrations)?;
         database

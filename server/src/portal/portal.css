@@ -104,6 +104,12 @@ nav { display: flex; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 8px
 .haul-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem .75rem; > div:first-child { flex: 1 1 10rem; } }
 .legs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap: .8rem 1.5rem; li { padding-left: .8rem; border-left: 3px solid var(--load); } .delivery { border-color: var(--unload); } .done { border-color: var(--edge); color: var(--muted); } .button { margin-top: .4rem; } .community-confirm { margin-top: .6rem; } }
 .leg-kind { display: block; color: var(--muted); font-size: .9rem; }
+.hauls-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem .75rem; .button[aria-pressed=true] { background: var(--ink); color: var(--ground); } }
+.crew-wanted { font-weight: 600; }
+.haul-crew { display: grid; gap: .5rem; }
+.crew-seats { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; select { width: auto; } }
+.crew-list { display: grid; gap: .25rem; li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .25rem .75rem; } .community-confirm { flex: 1 1 100%; } }
+.haul-part .button[aria-pressed=true] { outline: 2px solid var(--ink); outline-offset: -2px; font-weight: 600; }
 [tabindex="-1"]:focus:not(:focus-visible) { outline: none; }
 #hauls-section[aria-busy=true] .button { opacity: .6; }
 

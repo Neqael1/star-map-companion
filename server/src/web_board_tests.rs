@@ -278,6 +278,8 @@ async fn whoever_changes_their_card_on_and_on_is_told_to_wait() {
 }
 
 const VITALS: &str = "/v1/live/vitals";
+/// Without a word for so long nobody is shown it any more.
+const STALE: Duration = Duration::from_secs(20);
 
 /// All that there is, as the app sends it.
 fn flying(health: u32) -> Value {
@@ -536,16 +538,16 @@ async fn how_somebody_is_doing_ends_with_their_part_in_the_party() {
     let mut code = community.new_party(ada).await;
     let is = |person: &Person, vitals: Value| json!({ &*person.id: vitals });
 
-    // With the connection it came over, after the grace for a short break.
+    // With the connection it came over, although a short break doesn't show.
     let connected = community.connect(bo).await;
     community.join(bo, &code).await;
+    let started = Clock::now();
     community.tell_vitals(bo, walking(50)).await;
     assert_eq!(stream.vitals().await, is(bo, walking(50)));
-    let started = Clock::now();
     drop(connected);
     assert_eq!(stream.vitals().await, is(bo, Value::Null));
     let waited = started.elapsed();
-    assert!((GRACE..GRACE + SOON).contains(&waited), "{waited:?}");
+    assert!((STALE..STALE + SOON).contains(&waited), "{waited:?}");
     let refused = community.send_vitals(bo, walking(40)).await;
     refused.is_error(400, "bad_request");
     community.tell_vitals(bo, Value::Null).await;
@@ -624,8 +626,46 @@ async fn only_the_computer_that_shares_how_somebody_is_doing_ends_it() {
     let started = Clock::now();
     drop(connected);
     assert_eq!(stream.vitals().await, json!({ &*bo.id: null }));
+    assert!(started.elapsed() < STALE, "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+#[cfg_attr(not(feature = "shared-telemetry"), ignore = "sharing is off")]
+async fn what_stops_coming_does_not_go_on_looking_live() {
+    let mut community = Community::new().await;
+    community.nothing_comes_back();
+    let people = community.people(3).await;
+    let [ada, bo, cy] = &people[..] else { panic!() };
+    let _here = community.say_here(&[ada, bo, cy]);
+    let (_connected, _) = community.all_in_a_party(&[ada, bo]).await;
+    let (mut stream, mut outside) = (community.watch(ada).await, community.watch(cy).await);
+    settled(&mut stream).await;
+    settled(&mut outside).await;
+    community.show(bo, card(json!("ready"))).await;
+    assert_eq!(second(&stream.next().await["party"])["state"], "ready");
+    // Nothing else happens that would make the server look.
+    community.tell_vitals(bo, walking(50)).await;
+    let started = Clock::now();
+    assert_eq!(stream.only_vitals().await, json!({ &*bo.id: walking(50) }));
+    assert_eq!(stream.only_vitals().await, json!({ &*bo.id: null }));
     let waited = started.elapsed();
-    assert!((GRACE..GRACE + SOON).contains(&waited), "{waited:?}");
+    assert!((STALE..STALE + SOON).contains(&waited), "{waited:?}");
+
+    // The same again tells nobody anything, but that it is still so.
+    community.tell_vitals(bo, walking(50)).await;
+    assert_eq!(stream.only_vitals().await, json!({ &*bo.id: walking(50) }));
+    for _ in 0..20 {
+        let while_lost = Duration::from_secs(13);
+        tokio::join!(stream.is_quiet(while_lost), outside.is_quiet(while_lost));
+        community.tell_vitals(bo, walking(50)).await;
+    }
+    let last = Clock::now();
+    assert_eq!(stream.only_vitals().await, json!({ &*bo.id: null }));
+    let waited = last.elapsed();
+    assert!((STALE..STALE + SOON).contains(&waited), "{waited:?}");
+    // The card is what somebody chose, so it stays.
+    assert_eq!(second(&community.party_of(ada).await)["state"], "ready");
+    outside.is_quiet(SECOND).await;
 }
 
 #[tokio::test]
@@ -704,8 +744,8 @@ async fn once_a_second_is_enough_for_a_player_and_not_too_much_for_an_address() 
     let people = community.people(2).await;
     let [ada, bo] = &people[..] else { panic!() };
     let (_connected, _) = community.all_in_a_party(&[ada, bo]).await;
-    for _ in 0..10 {
-        community.tell_vitals(ada, walking(50)).await;
+    for health in 50..60 {
+        community.tell_vitals(ada, walking(health)).await;
     }
     let limited = community.send_vitals(ada, walking(60)).await;
     limited.is_error(429, "rate_limited");
@@ -794,7 +834,7 @@ async fn a_party_that_is_much_to_tell_is_told_less_often() {
     let waited = second - first;
     assert!((SECOND * 4..SECOND * 10).contains(&waited), "{waited:?}");
     // That somebody wants to be seen no longer doesn't wait so long.
-    sleep(SECOND * 20).await;
+    sleep(SECOND * 12).await;
     let quiet_until = Clock::now();
     tell(50).await;
     while all_at_once().await.1 < quiet_until {}

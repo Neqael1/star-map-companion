@@ -21,10 +21,10 @@ const memory = (kept = new Map()) => ({ kept, getItem: (key) => kept.get(key) ??
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
 /** The board as the page has it, with an app that answers a question once there is something new, and timers that only run when told. */
-async function board(first, { paired = false, storage = memory(), shown = true, stageFails = false, cargoShip = () => null, loads = async () => {} } = {}) {
+async function board(first, { paired = false, storage = memory(), shown = true, stageFails = false, hullsFail = false, cargoShip = () => null, loads = async () => {} } = {}) {
   const root = pageWith("status-board");
   const page = {
-    root, storage, gap: shown ? 150 : 2000, revision: 1, now: { revision: 1, game: "live", me: null, party: null, card: null, shared_telemetry: false, ...first }, waiting: [], asked: [], puts: [], said: [], trouble: null, opened: 0, alone: false, shared: null, tiles: [], paused: null, down: false, silent: false, locks: 0, rechecks: 0, aside: "",
+    root, storage, gap: shown ? 150 : 2000, revision: 1, now: { revision: 1, game: "live", me: null, party: null, card: null, shared_telemetry: false, ...first }, waiting: [], asked: [], puts: [], said: [], trouble: null, opened: 0, alone: false, shared: null, tiles: [], paused: null, down: false, silent: false, hullsFail, locks: 0, rechecks: 0, aside: "",
     $: (id) => root.querySelector("#" + id),
     text: (id) => root.querySelector("#" + id).textContent,
     visible: (id) => root.querySelector("#" + id).getClientRects().length > 0,
@@ -72,7 +72,7 @@ async function board(first, { paired = false, storage = memory(), shown = true, 
   page.board = createBoard({
     root, storage, paired, cargoShip,
     ask(path, { method = "GET", body, signal } = {}) {
-      if (path === "/api/hulls") return Promise.resolve({ hulls });
+      if (path === "/api/hulls") return page.hullsFail ? Promise.reject(new Error("gone")) : Promise.resolve({ hulls });
       if (method === "PUT") {
         const { promise, resolve, reject } = Promise.withResolvers();
         page.puts.push({ path, body, async answer(board = null) { resolve(board); await settled(); }, async fail(text, status = 409) { reject(Object.assign(new Error(text), { status })); await settled(); } });
@@ -98,8 +98,8 @@ async function board(first, { paired = false, storage = memory(), shown = true, 
       });
     },
     loadStage: async () => { if (stageFails) throw new Error("no hologram"); return stage; },
-    announce: (news) => page.said.push({ ...news, text: typeof news.text === "function" ? news.text() : news.text }), recheck: () => page.rechecks++, aside: (text) => page.aside = text,
-    open: async () => { page.opened++; }, trouble: (number) => page.trouble = number,
+    announce: (news) => page.said.push({ ...news, now: news.text, text: typeof news.text === "function" ? news.text() : news.text }), recheck: () => page.rechecks++, aside: (text) => page.aside = text,
+    open: async () => { page.opened++; await page.opening; }, trouble: (number) => page.trouble = number,
     connectGame: () => page.opened = "game", openCommunity: () => page.opened = "community",
     aloneChanged: (on) => page.alone = on, sharedChanged: (on) => page.shared = on,
   });
@@ -285,6 +285,64 @@ screen("who needs the party is said once for each time they press it, also after
   assert.equal(later.said[0].holds(), false);
 });
 
+screen("what was said is looked at again with all that is new, and names only who still needs help", async () => {
+  const page = await board({ party: party(member("a", "need-help"), member("b", "downed")) }, { shown: false });
+  const [news] = page.said, before = page.rechecks;
+  assert.match(news.text, /A.*B/);
+  await page.see({ party: party(member("a", "ready"), member("b", "downed")) });
+  assert.ok(page.rechecks > before);
+  assert.equal(news.now(), "B is downed.");
+});
+
+screen("what is said leads to its place only once the view is there", async () => {
+  const page = await board({ party: party(member("a", "need-help")) }, { shown: false });
+  await page.press("ready");
+  await page.puts[0].fail("No.");
+  for (const [news, place, focused] of [[page.said[0], "board-party-title", "board-party-title"], [page.said[1], "board-failed", "board-again"]]) {
+    const { promise, resolve } = Promise.withResolvers();
+    page.opening = promise;
+    page.board.show(true);
+    let scrolled = 0;
+    page.$(place).scrollIntoView = () => scrolled++;
+    const done = news.work();
+    await settled();
+    assert.deepEqual([scrolled, document.activeElement === page.$(focused)], [0, false], "nothing hidden gets the focus");
+    resolve();
+    await done;
+    assert.deepEqual([scrolled, document.activeElement === page.$(focused)], [1, true]);
+  }
+});
+
+screen("a failure is told in another view, wherever its box would be, and one after the app was lost isn't sent", async () => {
+  const page = await board({ party: party() }, { shown: false });
+  page.root.rect = { top: 56, bottom: 580 };
+  page.$("board-failed").rect = { top: 120, bottom: 200 };
+  await page.press("ready");
+  await page.puts[0].fail("No.");
+  assert.equal(page.said.length, 1);
+
+  const gone = await board({ party: party() });
+  gone.down = true;
+  await gone.wait(150);
+  await gone.wait(8000);
+  await gone.press("need-help");
+  assert.equal(gone.puts.length, 0);
+  assert.equal(gone.text("board-card-status"), "Your party wasn't told that you need help. The app can't be reached.");
+});
+
+screen("ships that couldn't be read are asked for when the app is back", async () => {
+  const page = await board({ me: flying() }, { hullsFail: true });
+  assert.equal(page.tiles.length, 0);
+  page.hullsFail = false;
+  page.down = true;
+  await page.wait(150);
+  await page.wait(5000);
+  page.down = false;
+  await page.wait(10_000);
+  await page.loaded();
+  assert.equal(page.tiles[0]?.options.model, "/models/hammerhead.glb");
+});
+
 screen("the player isn't told of their own trouble", async () => {
   const page = await board({ party: { ...party(), members: [member("me", "need-help")] } });
   assert.deepEqual([page.said, page.trouble], [[], 0]);
@@ -422,7 +480,9 @@ screen("whoever presses twice, again and again or for long still calls for help"
 
 screen("a call that doesn't get there can't be missed, and is sent again", async () => {
   const page = await board({ party: party() });
-  page.$("board-failed").rect = { top: 100, bottom: 200 };
+  page.root.rect = { top: 56, bottom: 580 };
+  page.$("board-alone").rect = { top: 64, bottom: 108 };
+  page.$("board-failed").rect = { top: 120, bottom: 200 };
   await page.press("need-help");
   await page.wait(9999);
   assert.equal(page.visible("board-failed"), false);
@@ -440,10 +500,14 @@ screen("a call that doesn't get there can't be missed, and is sent again", async
   await page.see({ card: { ship: null, state: "need-help", at: 5 } });
   assert.deepEqual([page.visible("board-failed"), page.pressed()], [false, ["need-help"]]);
 
-  page.$("board-failed").rect = { top: 900, bottom: 1000 };
-  await page.press("downed");
-  await page.puts[2].fail("fetch failed", undefined);
-  assert.equal(page.said.at(-1).text, "Your party wasn't told that you're downed. fetch failed");
+  for (const rect of [{ top: 570, bottom: 660 }, { top: 90, bottom: 180 }, { top: 900, bottom: 1000 }]) {
+    page.said = [];
+    page.$("board-failed").rect = rect;
+    await page.press("downed");
+    await page.puts.at(-1).fail("fetch failed", null);
+    assert.deepEqual(page.said.map(({ text }) => text), ["Your party wasn't told that you're downed. The app can't be reached."], "it can't be read there, or not all of it");
+    await page.wait(1000);
+  }
   assert.equal(page.said.at(-1).holds(), true);
   await page.said.at(-1).work();
   assert.equal(document.activeElement, page.$("board-again"));
@@ -507,7 +571,7 @@ screen("the ship is found by typing, remembered, and can be taken off", async ()
   await settled();
   assert.deepEqual(page.puts[1].body, { ship: null });
   assert.equal(document.activeElement, page.$("board-card-title"), "not the field, whose list would open");
-  await page.puts[1].answer();
+  await page.puts[1].answer({ card: null });
   await page.press("ready");
   await page.puts[2].answer();
   assert.deepEqual(page.puts.slice(2).map(({ body }) => body), [{ state: "ready" }], "it doesn't come back with a state");
@@ -621,6 +685,10 @@ screen("a phone says that sharing has ended, and doesn't pretend to try", async 
   page.down = false;
   await page.wait(2000);
   assert.equal(page.text("board-old").trim(), "");
+  page.down = true;
+  await page.wait(150);
+  await page.wait(5000);
+  assert.match(page.text("board-old"), /Your computer can't be reached\. Trying again…$/, "shared again, so it says what is so now");
 
   const computer = await board({ me: flying() });
   Object.assign(computer, { down: true, status: 403 });

@@ -286,7 +286,7 @@ body > main { grid-row: 3; }
 .unseen { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .badge.urgent { background: var(--danger); color: var(--ground); font-weight: 600; }
 .board-view {
-  --calm: #8ecdf0; container-type: inline-size; overflow-y: auto; scroll-padding-top: 76px; scrollbar-color: var(--edge) transparent;
+  --calm: #8ecdf0; position: relative; container-type: inline-size; overflow-y: auto; scroll-padding-top: 76px; scrollbar-color: var(--edge) transparent;
   [data-tone=ok] { --tone: var(--calm); } [data-tone=warning] { --tone: var(--unload); } [data-tone=danger] { --tone: var(--danger); } :is([data-tone=unknown], [data-tone=calm], [data-tone=offline]) { --tone: var(--muted); }
 }
 .board { width: 100%; max-width: 1760px; margin: 0 auto; padding: 0 24px 40px; }
@@ -389,9 +389,10 @@ body > main { grid-row: 3; }
   button { &:focus-visible { outline-color: var(--ground); outline-offset: -2px; } min-height: 36px; margin-right: -10px; padding: 0 10px; border: 0; border-radius: 6px; background: none; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; &:hover { background: #0002; } }
 }
 
-/* On the status board, it leaves the buttons at the top free that somebody in trouble needs. */
+/* On the status board, it covers only the title, not the buttons that somebody in trouble needs, nor why values are old. */
+[data-view=status]:not(:has(.board-old strong:not(:empty))) .toast { top: 64px; bottom: auto; }
+.board-alone:not(:has(.board-old strong:not(:empty))) .toast { top: 8px; }
 .board-alone .toast { bottom: 12px; }
-@media (max-height: 480px) { [data-view=status] .toast { top: 64px; bottom: auto; } .board-alone .toast { top: 12px; } }
 
 /* Dialogs */
 dialog { width: min(calc(100% - 32px), 560px); max-height: min(calc(100dvh - 32px), 860px); padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: inherit; overflow: hidden auto; overscroll-behavior: contain; scrollbar-color: var(--edge) transparent; }

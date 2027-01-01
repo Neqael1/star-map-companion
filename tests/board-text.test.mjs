@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { STATES, alertsOf, bodyOf, conditionOf, facesOf, flightText, hullTone, layoutOf, memberState, percent, shipMissing, sidesOf, sinceText, stateOf, storesOf, tileOrder, troubleKey, troubleText, untold, warningsOf } from "../web/board-text.js";
+import { STATES, alertsOf, bodyOf, conditionOf, facesOf, flightText, hullTone, layoutOf, memberState, oldText, percent, shipMissing, sidesOf, sinceText, stateOf, storesOf, tileOrder, troubleKey, troubleText, untold, warningsOf } from "../web/board-text.js";
 
 const member = (id, state, extra) => ({ id, name: id.toUpperCase(), online: true, me: false, card: state ? { ship: null, state, at: 1000 } : null, vitals: null, ...extra });
 const ship = (extra) => ({ name: "Gladius", class: "AEGS_Gladius", kind: "ship", health: 100, shields: { level: 100, faces: [100] }, warnings: [], ...extra });
@@ -9,6 +9,14 @@ test("the states are those that were agreed on, and an unknown one is none", () 
   assert.deepEqual(STATES.map(({ id }) => id), ["ready", "not-ready", "need-help", "under-attack", "shields-down", "damaged", "out-of-ammo", "repairing", "retreating", "downed"]);
   assert.equal(stateOf({ state: "damaged" }).name, "Badly damaged");
   for (const card of [null, undefined, { state: null }, { state: "dancing" }]) assert.equal(stateOf(card), null);
+});
+
+test("without any news yet, it says what is wrong only if something is", () => {
+  const nothing = { from: "", old: false, failed: 0, ended: false, news: null };
+  assert.equal(oldText(nothing, true), null);
+  assert.equal(oldText({ ...nothing, failed: 1 }, false), null, "it may just be starting");
+  assert.equal(oldText({ ...nothing, failed: 2 }, false).title, "The app can't be reached");
+  assert.deepEqual(oldText({ ...nothing, failed: 1, ended: true }, true), { title: "Phone sharing ended", text: "Open a new code from your computer." });
 });
 
 test("what the game doesn't tell is never shown as nothing left", () => {

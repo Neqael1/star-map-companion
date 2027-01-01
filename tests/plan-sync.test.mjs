@@ -655,6 +655,26 @@ test("of several windows only one waits, and all of them follow", async () => {
   assert.equal(server.waiting(), 1, "the one that is left waits now");
 });
 
+test("a window that was hidden or changed while it took its turn doesn't wait for news", async () => {
+  const { clock, server, page } = setup();
+  let slow = false;
+  const locks = { async request(name, options, run) {
+    if (slow) await new Promise((done) => clock.setTimeout(done, 300));
+    return run({ name });
+  } };
+  const window = page({ initial: plan([mission("a")]), locks });
+  void window.sync.start();
+  await clock.run(500);
+  slow = true;
+  window.change(({ missions }) => { missions[0].title = "One"; });
+  await clock.run(1000);
+  window.change(({ missions }) => { missions[0].title = "Two"; });
+  while (server.waiting()) await clock.run(10);
+  window.sync.hide();
+  await clock.run(1000);
+  assert.equal(server.waiting(), 0);
+});
+
 test("a hidden page sends its last change, holds no connection and catches up when shown", async () => {
   const { clock, server, network, page } = setup();
   const [desktop, phone] = [page({ initial: plan([mission("a")]) }), page({ paired: true })];

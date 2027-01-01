@@ -574,13 +574,19 @@ export function createBoard({ root, ask, loadStage, storage, paired, announce, r
     else cardChoice.choose(change);
   }
 
+  /** Whether all of it is in sight, below the title that stays on top. */
+  function canRead(node) {
+    const { top, bottom } = node.getBoundingClientRect();
+    return top >= $("board-alone").getBoundingClientRect().bottom && bottom <= root.getBoundingClientRect().bottom;
+  }
+
   /** Somebody may count on it, so they have to hear of it wherever they are. */
   function fail(change, reason) {
     const mine = failure = { change, reason };
     drawnShip = null; // The field may show what was chosen.
     draw();
     tellTrouble();
-    if (shown && onScreen($("board-failed"))) return;
+    if (shown && canRead($("board-failed"))) return;
     announce({
       group: "party-trouble", text: untoldText(change, reason), holds: () => failure === mine, label: "Show",
       async work() {

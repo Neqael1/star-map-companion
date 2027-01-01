@@ -392,6 +392,18 @@ test("models that no tile shows any more are dropped, but not those that were th
   for (const number of [9, 4]) assert.equal(await isLoadedAgain(number), false);
   for (const number of [1, 3]) assert.equal(await isLoadedAgain(number), true);
   stage.destroy();
+
+  // The one that was used last goes last.
+  const other = createHologramStage({ renderer: "2d" });
+  const use = async (number) => {
+    const before = page.fetched.length, tile = other.add(page.canvas(), { model: model(number) });
+    await tile.ready;
+    tile.remove();
+    return page.fetched.length > before;
+  };
+  for (const number of [1, 2, 3, 4, 5, 6, 1, 7]) await use(number);
+  assert.deepEqual([await use(1), await use(2)], [false, true]);
+  other.destroy();
 });
 
 test("a ship without a model has the plain shape, and nothing is asked for", async (t) => {

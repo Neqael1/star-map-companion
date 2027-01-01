@@ -417,7 +417,7 @@ export function createHaulBoard({ root, call, recheck, toList }) {
     }
     row.append(head, ...crewBox(haul, part, index, question));
     if (haul.parts.find((it) => partChoices(haul, it, { me, manage }).includes("mark")) === part) {
-      row.append(element("p", "Stops you mark here show on the board, but the plan in your app doesn't change with them.", "note"));
+      row.append(element("p", "Stops you mark here are marked in the plan of your app too, from version 0.13.", "note"));
     }
     const stops = element("ul", undefined, "legs");
     stops.append(...ROLES.flatMap((role) => part[role[0]].map((_, at) => stopLine(haul, part, index + 1, role, at, question))));

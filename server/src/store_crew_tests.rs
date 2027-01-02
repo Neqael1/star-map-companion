@@ -70,7 +70,7 @@ fn a_database_from_0_10_0_gets_crews_and_keeps_its_hauls() {
 
     let mut database = open(&folder);
     let made = backups(&folder);
-    assert_eq!(made, ["community-2026-12-27-120000-before-v7.db"]);
+    assert_eq!(made, ["community-2026-12-27-120000-before-v8.db"]);
     assert_eq!(revision(&database), 9);
     let open_now = seen(&mut database, &bo, "open");
     assert_eq!(open_now["version"], 3);
@@ -106,7 +106,7 @@ fn a_database_from_0_10_0_gets_crews_and_keeps_its_hauls() {
     drop(database);
     restore(&folder.0, &made[0], NOW + SECOND).unwrap();
     let mut database = open(&folder);
-    assert_eq!(version(&database.connection).unwrap(), 7);
+    assert_eq!(version(&database.connection).unwrap(), MIGRATIONS.len());
     assert_eq!(rows(&database), 0);
     assert_eq!(seen(&mut database, &bo, "open")["parts"][0]["seats"], 0);
 }

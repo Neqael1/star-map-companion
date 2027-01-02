@@ -18,6 +18,8 @@ pub enum Problem {
     PartTaken,
     HaulClosed,
     HaulChanged,
+    OperationOver,
+    OperationChanged,
     SeatsTaken,
     NoSeat,
     OwnPart,
@@ -96,6 +98,16 @@ impl Problem {
                 StatusCode::CONFLICT,
                 "haul_changed",
                 "This haul has just been changed. Look at it again first.",
+            ),
+            Self::OperationOver => (
+                StatusCode::CONFLICT,
+                "operation_over",
+                "This operation is over or cancelled, so it can't be changed any more.",
+            ),
+            Self::OperationChanged => (
+                StatusCode::CONFLICT,
+                "operation_changed",
+                "This operation has just been changed. Look at it again first.",
             ),
             Self::SeatsTaken => (
                 StatusCode::CONFLICT,

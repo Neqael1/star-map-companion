@@ -29,17 +29,19 @@ pub enum Permission {
     AssignRanks,
     ViewLog,
     ManageHauls,
+    ManageOperations,
 }
 
 pub type Permissions = BTreeSet<Permission>;
 
 impl Permission {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Invite,
         Self::RemoveMembers,
         Self::AssignRanks,
         Self::ViewLog,
         Self::ManageHauls,
+        Self::ManageOperations,
     ];
 
     /// Those that every app and page with ranks knows, also from before they
@@ -63,6 +65,9 @@ impl Permission {
             Self::AssignRanks => "Your rank doesn't let you give ranks to members.",
             Self::ViewLog => "Your rank doesn't let you see the activity log.",
             Self::ManageHauls => "Your rank doesn't let you close or change the hauls of others.",
+            Self::ManageOperations => {
+                "Your rank doesn't let you plan operations or change those of others."
+            }
         })
     }
 }

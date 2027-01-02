@@ -1,6 +1,6 @@
 //! Accounts, sessions and invites in one SQLite file, and its backups. Ranks,
-//! hauls, the activity log and feedback reports, in the same file, have modules
-//! of their own.
+//! hauls, operations, the activity log and feedback reports, in the same file,
+//! have modules of their own.
 //!
 //! `DATA_DIR` holds `community.db`, a folder `backups`, and
 //! `removed-accounts.txt`. The last one stays out of the backups on purpose: it
@@ -9,8 +9,10 @@
 //! players were let back in, so that such a database doesn't block them again.
 
 mod activity;
+mod allowances;
 mod feedback;
 mod hauls;
+mod operations;
 mod presence;
 mod private;
 mod ranks;
@@ -33,12 +35,14 @@ use serde::{Deserialize, Serialize};
 
 use self::{
     activity::Event,
+    allowances::Allowances,
     ranks::{ACCOUNTS, Act, DEFAULT_RANK, RankName, account, check, find, reader},
 };
 pub use self::{
     activity::Page,
     feedback::Entry,
     hauls::{Board, FreeParts, Haul, NewHaul, Outcome, Progress},
+    operations::{Edit, NewOperation, Operation, OperationList, Signup},
     private::{KNOWN_DAYS, Login, Reset},
     ranks::{Permission, Permissions, ShownRank},
 };
@@ -59,14 +63,18 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema-5.sql"),
     include_str!("schema-6.sql"),
     include_str!("schema-7.sql"),
+    include_str!("schema-8.sql"),
 ];
 
 /// The version since which members can appear offline.
 const CHOICES_SINCE: usize = 4;
 /// The same for hauls.
 const HAULS_SINCE: usize = 5;
-/// Added to the number that counts changes of hauls when the one to go on from
-/// can't be read. More changes than there are between two backups.
+/// And for operations.
+const OPERATIONS_SINCE: usize = 8;
+/// Added to the number that counts changes of hauls, or of operations, when the
+/// one to go on from can't be read. More changes than there are between two
+/// backups.
 const FAR_AHEAD: u64 = 1_000_000;
 
 const DATABASE: &str = "community.db";
@@ -187,6 +195,7 @@ impl Store {
     pub fn new(database: Database) -> Self {
         let live = Live::default();
         live.follow_hauls(&database);
+        live.follow_operations(&database);
         Self {
             database: Arc::new(Mutex::new(database)),
             live: Arc::new(live),
@@ -226,7 +235,9 @@ pub struct Database {
     /// Who has just got a new password, until the live connection has heard.
     /// Their sessions have ended, but they are expected back.
     new_password: Option<String>,
-    allowances: hauls::Allowances,
+    /// For hauls, and apart from them for operations.
+    allowances: Allowances,
+    operation_allowances: Allowances,
     /// What listing free parts has cost SQLite.
     #[cfg(test)]
     free_steps: hauls::Steps,
@@ -252,7 +263,8 @@ impl Database {
             connection: connect(&path).map_err(|error| unusable(&error))?,
             folder: folder.to_owned(),
             new_password: None,
-            allowances: hauls::Allowances::new(),
+            allowances: Allowances::new(),
+            operation_allowances: Allowances::new(),
             #[cfg(test)]
             free_steps: hauls::Steps::default(),
         };
@@ -756,8 +768,8 @@ impl Database {
         Ok(change.commit()?)
     }
 
-    /// Forget sessions, invites, closed hauls, what was done and which reports
-    /// were sent, once they have run out.
+    /// Forget sessions, invites, closed hauls, past operations, what was done and
+    /// which reports were sent, once they have run out.
     pub fn tidy(&mut self, now: u64) -> Result<(), Problem> {
         self.connection.execute(
             "DELETE FROM sessions WHERE last_used_at < ?1 OR web_until <= ?2",
@@ -768,6 +780,7 @@ impl Database {
         private::tidy(&self.connection, now)?;
         activity::tidy(&self.connection, now)?;
         hauls::tidy(self, now)?;
+        operations::tidy(self, now)?;
         feedback::tidy(&self.connection, now)?;
         // What was deleted can still be read in SQLite's log until it is emptied.
         let empty_log = "PRAGMA wal_checkpoint(TRUNCATE)";
@@ -907,10 +920,12 @@ fn block(change: &Transaction, id: &str, by_owner: bool, now: u64) -> rusqlite::
     Ok(())
 }
 
-/// Delete an account and all that belongs to it. Hauls outlast it, without its
-/// name, and so do feedback reports until they have arrived. Returns how many there were.
+/// Delete an account and all that belongs to it. Hauls and operations outlast
+/// it, without its name, and so do feedback reports until they have arrived.
+/// Returns how many there were.
 fn delete_account(connection: &Connection, id: &str, now: u64) -> rusqlite::Result<usize> {
     hauls::forget_account(connection, id, now)?;
+    operations::forget_account(connection, id)?;
     feedback::forget_account(connection, id)?;
     connection.execute("DELETE FROM accounts WHERE id = ?1", [id])
 }
@@ -1176,12 +1191,13 @@ pub fn restore(folder: &Path, name: &str, now: u64) -> Result<String, String> {
     let blocks = read_blocks(&current);
     let choices = read_choices(&current);
     let revision = read_haul_revision(&current);
+    let operations = read_operation_revision(&current);
     prepare_restored(
         &folder.join(BACKUPS).join(name),
         &restored,
         blocks.as_deref().unwrap_or_default(),
         choices.as_deref().unwrap_or_default(),
-        revision.ok(),
+        [revision.ok(), operations.ok()],
         now,
     )
     .map_err(failed)?;
@@ -1267,16 +1283,25 @@ fn read_haul_revision(database: &Path) -> rusqlite::Result<u64> {
     hauls::revision(&connection)
 }
 
+/// The same for operations.
+fn read_operation_revision(database: &Path) -> rusqlite::Result<u64> {
+    let connection = open_replaced(database)?;
+    if version(&connection)? < OPERATIONS_SINCE {
+        return Ok(0);
+    }
+    operations::revision(&connection)
+}
+
 /// Copy a backup, check it and add `blocks` and `choices`. Sessions and invites
 /// are left out: some of them may have been ended since because they fell into
-/// the wrong hands. Changes of hauls are counted on from `revision`, if that is
-/// known.
+/// the wrong hands. Changes of hauls and of operations are counted on from
+/// `revisions`, as far as those are known.
 fn prepare_restored(
     backup: &Path,
     restored: &Path,
     blocks: &[Block],
     choices: &[(String, bool)],
-    revision: Option<u64>,
+    revisions: [Option<u64>; 2],
     now: u64,
 ) -> Result<(), Failure> {
     remove_if_there(restored)?;
@@ -1312,12 +1337,19 @@ fn prepare_restored(
             delete_account(&connection, &account, now)?;
         }
     }
-    // An app that saw the replaced hauls must notice that these are others.
-    let reached = match revision {
+    // An app that saw the replaced hauls or operations must notice that these
+    // are others.
+    let [hauls, operations] = revisions;
+    let reached = match hauls {
         Some(revision) => revision,
         None => hauls::revision(&connection)? + FAR_AHEAD,
     };
     hauls::go_on_from(&connection, reached)?;
+    let reached = match operations {
+        Some(revision) => revision,
+        None => operations::revision(&connection)? + FAR_AHEAD,
+    };
+    operations::go_on_from(&connection, reached)?;
     // Nobody who chose to appear offline since the backup may be shown again
     // without knowing.
     for (id, visible) in choices {

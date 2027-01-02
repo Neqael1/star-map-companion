@@ -943,13 +943,15 @@ async fn a_rank_saved_by_an_older_app_keeps_what_that_does_not_know() {
         "assign_ranks",
         "view_log",
         "manage_hauls",
+        "manage_operations",
     ];
     let old = json!({ "permissions": ["invite"] });
-    assert_eq!(save(old).await, json!(["invite", "manage_hauls"]));
+    let later = ["manage_hauls", "manage_operations"];
+    assert_eq!(save(old).await, json!(["invite", later[0], later[1]]));
     let none = json!({ "permissions": [], "knows": null });
-    assert_eq!(save(none).await, json!(["manage_hauls"]));
+    assert_eq!(save(none).await, json!(later));
     let me = community.done(officer, "GET", "/v1/me", Value::Null).await;
-    assert_eq!(me["permissions"], json!(["manage_hauls"]));
+    assert_eq!(me["permissions"], json!(later));
     // Also from an app that knows of more than this server does.
     let newer = [&all[..], &["fly_ships"]].concat();
     let taken = json!({ "permissions": first, "knows": newer });

@@ -307,17 +307,20 @@ pub struct State {
     party: Option<ShownParty>,
     /// Another number means that some haul has changed.
     hauls: u64,
+    /// The same for operations and who signed up for them.
+    operations: u64,
     /// Only of hauls that the reader posted or has a part of.
     haul_parties: Vec<HaulParty>,
 }
 
 impl State {
-    /// Whether all that is new since `told` is about hauls, or where members of
-    /// the party are and in which ship. That somebody shares it no longer can't
+    /// Whether all that is new since `told` is about hauls or operations, or
+    /// where members of the party are and in which ship. That somebody shares it no longer can't
     /// wait.
     pub fn may_wait(&self, told: &Self) -> bool {
         let mut expected = Self {
             hauls: self.hauls,
+            operations: self.operations,
             ..told.clone()
         };
         if let (Some(old), Some(new)) = (&mut expected.party, &self.party) {
@@ -347,6 +350,8 @@ pub struct Hub {
     count: u64,
     /// The revision of all hauls.
     hauls: u64,
+    /// And of all operations.
+    operations: u64,
     closed: bool,
 }
 
@@ -586,6 +591,7 @@ impl Hub {
             visible: member.visible,
             party: party.map(|party| self.show(party)),
             hauls: self.hauls,
+            operations: self.operations,
             haul_parties: self.haul_parties(account),
         })
     }
@@ -593,6 +599,15 @@ impl Hub {
     /// Up to which change of them all is told here.
     pub fn hauls(&self) -> u64 {
         self.hauls
+    }
+
+    /// The same for operations.
+    pub fn operations(&self) -> u64 {
+        self.operations
+    }
+
+    pub fn tell_operations(&mut self, revision: u64) {
+        self.operations = revision;
     }
 
     // Parties. Who isn't in one is told nothing about it, not even whether

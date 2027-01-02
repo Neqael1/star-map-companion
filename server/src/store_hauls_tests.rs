@@ -103,16 +103,16 @@ fn officers_look_after_hauls_from_the_update_on() {
     let all = r#"["invite","remove_members","assign_ranks","view_log"]"#;
     for (change, expected) in [
         // As it was made.
-        ("", Some(5)),
+        ("", Some(6)),
         // Another name and other permissions, but still the same rank.
         (
             "UPDATE ranks SET name = 'Quartermaster', permissions = '[\"invite\"]'
              WHERE id = 'officer'",
-            Some(2),
+            Some(3),
         ),
         (
             "UPDATE ranks SET permissions = '[]' WHERE id = 'officer'",
-            Some(1),
+            Some(2),
         ),
         ("DELETE FROM ranks WHERE id = 'officer'", None),
     ] {
@@ -132,7 +132,7 @@ fn officers_look_after_hauls_from_the_update_on() {
 
         let mut database = open(&folder);
         let made = backups(&folder);
-        assert_eq!(made, ["community-2026-12-27-120000-before-v7.db"]);
+        assert_eq!(made, ["community-2026-12-27-120000-before-v8.db"]);
         let ranks = database.ranks("a0").unwrap();
         let permissions = |id: &str| {
             let rank = ranks.iter().find(|rank| rank.id == id)?;
@@ -164,24 +164,30 @@ fn officers_look_after_hauls_from_the_update_on() {
 
 #[test]
 fn an_older_app_takes_nothing_away_that_it_does_not_know() {
-    use Permission::{Invite, ManageHauls, ViewLog};
+    use Permission::{Invite, ManageHauls, ManageOperations, ViewLog};
     let folder = Folder::new();
     let mut database = open(&folder);
     let owner = join(&mut database, 0).1.id;
     let first = Permissions::from(Permission::FIRST);
     let all = &first | &[ManageHauls].into();
+    let newest = &all | &[ManageOperations].into();
     let mut save = |given: &[Permission], knows: &Permissions| {
         let given = given.iter().copied().collect();
         let saved = database.change_rank(&owner, "officer", "Officer", &given, knows, NOW);
         let saved = serde_json::to_value(saved.unwrap()).unwrap();
         serde_json::from_value::<Permissions>(saved["permissions"].clone()).unwrap()
     };
-    assert_eq!(save(&[Invite], &first), [Invite, ManageHauls].into());
-    assert_eq!(save(&[ViewLog], &first), [ViewLog, ManageHauls].into());
-    assert_eq!(save(&[ViewLog], &all), [ViewLog].into());
+    let later = [ManageHauls, ManageOperations];
+    let with = |given: Permission| [given, later[0], later[1]].into();
+    assert_eq!(save(&[Invite], &first), with(Invite));
+    assert_eq!(save(&[ViewLog], &first), with(ViewLog));
+    // From before there were operations, but with hauls.
+    assert_eq!(save(&[ViewLog], &all), [ViewLog, ManageOperations].into());
+    assert_eq!(save(&[ViewLog], &newest), [ViewLog].into());
     // Nor does it give what it can't have meant.
     assert_eq!(save(&[Invite, ManageHauls], &first), [Invite].into());
-    assert_eq!(save(&[ManageHauls], &all), [ManageHauls].into());
+    assert_eq!(save(&[ManageOperations], &all), Permissions::new());
+    assert_eq!(save(&[ManageHauls], &newest), [ManageHauls].into());
     assert_eq!(save(&[], &Permissions::new()), [ManageHauls].into());
 }
 

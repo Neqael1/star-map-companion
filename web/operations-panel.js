@@ -688,7 +688,12 @@ export function createOperationsPanel({
     const follows = shown && isThere(document.activeElement);
     draw();
     tell(said);
-    if (follows) ((failed ? from.dataset.key && keyed(from.dataset.key) : focus()) ?? place()).focus();
+    if (follows) {
+      const to = (failed ? from.dataset.key && keyed(from.dataset.key) : focus()) ?? place();
+      to.focus();
+      // What had the focus all along isn't scrolled to by that, and may be under what was just said.
+      to.scrollIntoView?.({ block: "nearest" });
+    }
     if (failed?.code === "not_allowed") void recheck(); // Our own rank may have changed.
     void poll();
   }

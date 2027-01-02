@@ -463,6 +463,8 @@ dialog::backdrop { background: #080b0ecc; }
 .community-party-hauls { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 14px; min-width: 0; .community-haul-open { margin: 0; } }
 /* Operations (operations-panel.js). The app and the portal have the same rules. */
 .op-block { display: grid; gap: 1rem; align-content: start; > .button { justify-self: start; } > div:empty { display: none; } h3, h4 { margin: 0; overflow-wrap: anywhere; } }
+/* What is said last stays at the bottom, and what has the focus is clear of it. */
+.op-block :is(button, a, input, select, textarea, [tabindex]) { scroll-margin-block: 1rem 6rem; }
 .op-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem .75rem; }
 .op-day > :is(h3, h4) { margin: 0; padding-bottom: .4rem; color: var(--muted); font-size: 1rem; font-weight: 600; }
 .op-link { display: inline-block; margin: -.8rem 0; padding: .8rem 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; text-align: left; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 3px; overflow-wrap: anywhere; cursor: pointer; &:hover { text-decoration-color: currentColor; } }

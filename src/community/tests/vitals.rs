@@ -234,7 +234,8 @@ async fn vitals_do_not_need_a_connection_each() {
 
     // It ends with the stream, after a sleep for example, and with the sign-in.
     let line = &app.community.0.line;
-    assert!(line.is_open());
+    // It isn't there while the last answer is still on its way.
+    eventually("open again", async || line.is_open()).await;
     fake.fault(Some(Fault::Busy(300)));
     fake.hang_up();
     eventually("lost", async || app.live().await["connected"] == false).await;

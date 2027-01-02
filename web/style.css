@@ -471,7 +471,8 @@ dialog::backdrop { background: #080b0ecc; }
 .op-mine, .op-when, .op-label { font-weight: 600; }
 .op-cancelled { font-weight: 600; color: var(--unload); }
 .op-next { display: grid; gap: .3rem; padding: .9rem 1rem; border: 1px solid var(--edge); border-radius: 8px; overflow-wrap: anywhere; :is(h3, h4) { color: var(--muted); font-size: .93rem; font-weight: 500; } .op-link { font-size: 1.15rem; } }
-.op-news { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; padding: .6rem .9rem; border: 1px solid var(--edge); border-radius: 8px; overflow-wrap: anywhere; p { flex: 1 1 14rem; color: var(--ink); } }
+/* In the window's head, which stays in view. */
+.op-news { order: 4; flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; max-width: calc(100% - 8px); padding: .6rem .9rem; border: 1px solid var(--edge); border-radius: 8px; overflow-wrap: anywhere; p { flex: 1 1 14rem; max-height: 25dvh; margin: 0; overflow-y: auto; color: var(--ink); } }
 .op-facts { display: grid; gap: .3rem; overflow-wrap: anywhere; }
 .op-when { font-size: 1.1rem; }
 .op-description { margin-top: .6rem; padding-left: .8rem; border-left: 3px solid var(--edge); white-space: pre-wrap; }

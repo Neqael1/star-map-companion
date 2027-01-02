@@ -9,6 +9,7 @@ export const PERMISSIONS = [
   ["assign_ranks", "Give ranks", "Give members below their rank another one that is below their own and allows no more."],
   ["view_log", "Read activity", "See the log of what has been done."],
   ["manage_hauls", "Manage hauls", "Close any haul, and free parts that others have claimed."],
+  ["manage_operations", "Manage operations", "Plan operations, change and cancel any, and remove sign-ups."],
 ];
 
 export const may = (account, permission) => account?.role === "owner" || Boolean(account?.permissions?.includes(permission));
@@ -100,6 +101,10 @@ export function logParts({ kind, actor = null, subject = null, detail = {} }) {
       return line`${who} closed the haul ${title} of ${whom} as ${outcome}.`;
     }
     case "part_freed": return line`${who} freed a part of the haul ${title} that ${whom} had claimed.`;
+    case "operation_created": return line`${who} planned the operation ${title}.`;
+    case "operation_changed": return line`${who} changed the operation ${title}.`;
+    case "operation_cancelled": return line`${who} cancelled the operation ${title}.`;
+    case "signup_removed": return line`${who} removed the sign-up of ${whom} for the operation ${title}.`;
     case "owner_stepped_down": return line`${actor ? who : Whom} stepped down as owner.`;
     default: return ["Something happened that this version of the app can't describe."];
   }
@@ -134,9 +139,9 @@ export function logDays(entries, now) {
  * `recheck` asks who we are again, `settled` follows a late redraw. `share(link)` and `featureNew` are for
  * showing a new invite large, and `subheading` is the level under the sections' headings. `resetPasswords` offers
  * owners a link for members who forgot their password, which is of use only where private accounts exist.
- * `hasHauls()` tells whether the server has hauls: one without them refuses a rank with that permission.
+ * `hasHauls()` and `hasOperations()` tell whether the server has those: one without them refuses a rank with that permission.
  */
-export function createCommunityPanel({ root, call, recheck, settled = () => {}, share = null, featureNew = false, subheading = "h4", resetPasswords = false, hasHauls = () => true }) {
+export function createCommunityPanel({ root, call, recheck, settled = () => {}, share = null, featureNew = false, subheading = "h4", resetPasswords = false, hasHauls = () => true, hasOperations = () => true }) {
   const $ = (id) => root.querySelector("#" + id);
   let account = null;
   let section = null; // Which list is shown, "all" for a server without ranks, or none.
@@ -423,7 +428,7 @@ export function createCommunityPanel({ root, call, recheck, settled = () => {}, 
     label.append(name);
     const fields = element("fieldset");
     fields.append(element("legend", "What this rank may do"));
-    const offered = PERMISSIONS.filter(([key]) => key !== "manage_hauls" || hasHauls());
+    const offered = PERMISSIONS.filter(([key]) => (key !== "manage_hauls" || hasHauls()) && (key !== "manage_operations" || hasOperations()));
     const boxes = offered.map(([key, title, explained]) => {
       const check = element("label", undefined, "check");
       const box = element("input");

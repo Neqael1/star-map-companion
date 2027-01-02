@@ -48,7 +48,7 @@ test("a time that the clocks skip can't be chosen, and one that comes twice is a
   for (const which of startOf(twice).twice) assert.equal(requestOf({ ...twice, which }).starts_at, which);
   // One that is edited keeps the one it was, to the millisecond.
   const second = op({ starts_at: utc(2027, 9, 31, 1, 30, 7, 5) });
-  assert.equal(startOf(draftOf(second, BERLIN)).at, second.starts_at);
+  for (const it of [second, op({ starts_at: NOW + DAY + 7005 })]) assert.equal(startOf(draftOf(it, BERLIN)).at, it.starts_at);
 });
 
 test("days, midnight, the turn of the year and a change of the clocks during an operation are told", () => {
@@ -218,6 +218,8 @@ test("cancelled, moved and moved up are told to those who come, and own doing to
   // Signing up an hour before is no reason to be reminded of it right away.
   const soon = plan(server, HOUR);
   bo.hear();
+  // However long ago the last look was.
+  server.now += 10 * MINUTE;
   bo.own(going(server, "b2", soon));
   assert.deepEqual(bo.hear(), []);
 });
@@ -233,6 +235,9 @@ test("an answer that is older than the last one changes nothing", () => {
   assert.deepEqual(bo.hear(), ["cancelled"]);
   assert.deepEqual(bo.hear(old), []);
   assert.deepEqual(bo.hear(), []);
+  // Nor is one new again that it doesn't know yet.
+  plan(server);
+  assert.deepEqual([bo.hear(), bo.hear(old), bo.hear()], [["new"], [], []]);
 });
 
 test("a week away is one short message", () => {

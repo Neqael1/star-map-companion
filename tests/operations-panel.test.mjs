@@ -300,6 +300,35 @@ test("after the restore of a backup, what the server has counts, even with fewer
   assert.match(page.text(), /0 of 1 place taken/);
 });
 
+test("what the player did before a restore doesn't count after it", async () => {
+  const server = operationServer();
+  const it = plan(server);
+  const backup = structuredClone(server.all.get(it.id));
+  const page = await section(server);
+  await page.press("open:" + it.id);
+  await page.press("sign:" + it.roles[0].id);
+  await page.press("back");
+  assert.match(page.text(), /Gunners: full/);
+  server.all.set(it.id, backup);
+  server.epoch = "e2";
+  await page.look();
+  assert.match(page.text(), /Gunners: 1 free/);
+});
+
+test("news comes without the window ever being opened, and not while nobody can see it", async () => {
+  const server = operationServer();
+  pageWith("community-operations");
+  for (const hidden of [false, true]) {
+    document.hidden = hidden;
+    const heard = [];
+    createOperationsPanel({ root: document.body.firstChild, call: async () => {}, read: async () => server.news("b2"), delay: ({ hidden }) => hidden ? null : 2000, heard: (news) => heard.push(news) });
+    await settled();
+    mock.timers.tick(2000);
+    await settled();
+    assert.equal(heard.length, hidden ? 0 : 2);
+  }
+});
+
 /** Windows of one browser, which share a storage. Each says what it is asked to at once, unless `waits`. */
 function windows(server, me, count) {
   const storage = storageOf();
@@ -350,4 +379,14 @@ test("news that waited and isn't so any more stays unsaid, and another account s
   plan(server);
   one.news.heard(server.news("c3"));
   assert.equal(one.said.length, 1);
+  // What was said and is still on the screen goes once it isn't so any more.
+  one.waits = true;
+  plan(server, { title: "Short" });
+  one.news.heard(server.news("c3"));
+  const item = one.waiting.at(-1);
+  item.said();
+  assert.ok(item.holds());
+  for (const { id } of server.list("a1").upcoming.filter(({ cancelled_at }) => !cancelled_at)) server.cancel("a1", id);
+  one.news.heard(server.news("c3"));
+  assert.ok(!item.holds());
 });

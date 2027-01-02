@@ -627,18 +627,24 @@ fn whoever_could_give_officer_before_the_update_still_can() {
             "UPDATE ranks SET name = 'Quartermaster' WHERE id = 'officer'",
             &["captain", "officer"],
         ),
+        // All ranks allow what this one does, but not all can give it.
+        (
+            "UPDATE ranks SET permissions = '[]' WHERE id = 'officer'",
+            &["captain", "major", "officer"],
+        ),
         // Nothing to give any more.
         ("DELETE FROM ranks WHERE id = 'officer'", &[]),
     ] {
         let folder = Folder::new();
         let mut old = open_version(&folder, 7);
         let [owner, captain, member] = members(&mut old);
-        // From the top: one above that lacks something, one above that allows
+        // From the top: one that can't give ranks, one above that lacks something, one above that allows
         // all of it, Officer, and one below that does too.
         old.connection
             .execute_batch(&format!(
                 "UPDATE ranks SET position = 2 WHERE id = 'officer';
-                 INSERT INTO ranks VALUES ('major', 'Major', '{fewer}', 4),
+                 INSERT INTO ranks VALUES ('herald', 'Herald', '[\"invite\"]', 5),
+                     ('major', 'Major', '{fewer}', 4),
                      ('captain', 'Captain', '{all}', 3), ('cadet', 'Cadet', '{all}', 1);
                  UPDATE accounts SET rank = 'captain' WHERE id = '{captain}';
                  {change};"
@@ -658,7 +664,7 @@ fn whoever_could_give_officer_before_the_update_still_can() {
         }
         assert_eq!(
             database.ranks(&owner).unwrap().len(),
-            5 - usize::from(granted.is_empty())
+            6 - usize::from(granted.is_empty())
         );
     }
 }
@@ -807,10 +813,10 @@ fn nothing_points_to_whoever_is_gone() {
 fn a_database_from_0_11_0_gets_operations() {
     for (change, expected) in [
         ("", &["officer"][..]),
-        // A rank above allows all that an Officer with nothing does.
+        // The rank above allows all that this one does, but can't give ranks.
         (
             "UPDATE ranks SET name = 'Chief', permissions = '[]' WHERE id = 'officer'",
-            &["officer", "other"],
+            &["officer"],
         ),
         ("DELETE FROM ranks WHERE id = 'officer'", &[]),
     ] {

@@ -164,12 +164,12 @@ An operation is an evening that is planned ahead: a title, a time, a place if yo
 
 Open an operation and press **Sign up** at a role. If a role is full, **Join the reserve**: you move up by yourself when somebody in front of you drops out. You can also say **Maybe** or **Can't make it**, change your answer until the operation is over, and add the ship you'll bring. If the time is changed after you answered, you're asked whether you can still come. You keep your place meanwhile.
 
-Owners, and members whose rank may manage operations, choose **New operation**. Start from a template such as **Mining** or **Combat**, check the time and the roles, and choose **Create operation**. Whoever planned an operation can change it, remove sign-ups and cancel it, and so can everybody who may manage operations. What you have typed is kept if you close the window by mistake or the connection is lost, until you close the browser tab. On the web page, **Copy link** gives you a link for other members.
+Owners, and members whose rank may manage operations, choose **New operation**. Start from a template such as **Mining** or **Combat**, check the time and the roles, and choose **Create operation**. Whoever planned an operation can change it, remove sign-ups and cancel it, and so can everybody who may manage operations. **Remove from the list** then deletes one that is cancelled or over, with its sign-ups, for everybody. What you have typed is kept if you close the window by mistake or the connection is lost, until you close the browser tab. On the web page, **Copy link** gives you a link for other members.
 
 The app reminds you a day and half an hour before an operation that you said you're going or might go to. It also tells you once when one is new, cancelled or moved, or when you have moved up from the reserve. Its page has to be open and visible for that. What came up meanwhile is told the next time. The web page doesn't remind you.
 
 - **What is sent:** what you write when you plan an operation, and your answer, role and ship when you sign up. All members see it, with your name. The app fills in no ship, and sends nothing from the game.
-- **How long it is kept:** the server deletes an operation 90 days after its planned end. The activity log keeps for 90 days who planned, changed or cancelled one and who removed a sign-up. If you delete your account, your sign-ups are removed, and the operations you planned stay without your name.
+- **How long it is kept:** the server deletes an operation 90 days after its planned end, unless somebody removes it earlier. The activity log keeps for 90 days who planned, changed, cancelled or removed one and who removed a sign-up. If you delete your account, your sign-ups are removed, and the operations you planned stay without your name.
 
 This needs a community server with version 0.12.0 or newer; on older ones, nothing of it shows.
 

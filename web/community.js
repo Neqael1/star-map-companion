@@ -139,6 +139,43 @@ export function createOperationNews({ storage, say }) {
 }
 
 /**
+ * Where news of operations is said, as soon as the player can see it there, and not before: until then it isn't said.
+ * `where()` is "away" while the window is closed, "covered" while the page or the window can't be seen, "section" while it shows
+ * operations, and "box" for its other sections. `away(item)` and `section(item)` say it there, and `box(texts)` shows these.
+ */
+export function createNewsPlace({ where, away, section, box }) {
+  let waiting = [];
+  let shown = []; // In the box, as {item, text}. The words stay as they are, or a screen reader would say them again each minute.
+  function look() {
+    const place = where();
+    if (place === "away" || place === "section") shown = [];
+    shown = shown.filter(({ item }) => item.holds());
+    waiting = waiting.filter((item) => item.holds());
+    if (place === "away" || place === "section") {
+      const all = waiting;
+      waiting = [];
+      for (const item of all) (place === "away" ? away : section)(item);
+    }
+    // More than that has to wait until there is room.
+    while (place === "box" && waiting.length && shown.length < NEWS_AT_ONCE) {
+      const item = waiting.shift();
+      shown.push({ item, text: item.text() });
+      item.said();
+    }
+    box(shown.map(({ text }) => text));
+  }
+  return {
+    look,
+    add(item) {
+      waiting.push(item);
+      look();
+    },
+    /** Which operations the box is about. */
+    ids: () => [...new Set(shown.flatMap(({ item }) => item.ids()))],
+  };
+}
+
+/**
  * For `locate`, `showPlace` and `onMap`, see createCommunityLive, and for `plan`, `offers` and `storage` createCommunityHauls. `suggest` has the
  * names of places() and ships() to choose from for an operation, and `drafts` keeps what is being written in this tab, see createOperationsPanel.
  * `haulsChanged` is told when what can be done with missions changes. Returns the hauls, or null where
@@ -251,7 +288,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
     live.show({ account: own, identity: own && status.server.host + " " + own.id, open: dialog.open, shown: dialog.open && tabbed && section === "online" });
     hauls.show({ identity: own && status.server.host + " " + own.id, open: dialog.open, shown: dialog.open && tabbed && section === "hauls" });
     operations.show({ identity: own && status.server.host + " " + own.id, open: dialog.open, shown: dialog.open && tabbed && section === "operations" });
-    drawNews(tabbed && section === "operations");
+    newsPlace.look();
     panel.show({
       account: signedIn,
       identity,
@@ -393,7 +430,6 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
   /* Operations */
 
   let lastOperations = null;
-  let windowNews = []; // What was said about them while the window showed something else.
   const operations = createOperationsPanel({
     root: $("community-operations"), call, settled: keepFocus, storage: drafts, suggest, recheck: () => check(true), delay: haulDelay,
     async read() {
@@ -408,40 +444,27 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
     changed: () => status && render(),
     heard: (news) => {
       operationNews.heard(news);
-      drawNews();
+      newsPlace.look();
     },
     did: (operation, news) => operationNews.own(operation, news),
   });
-  const operationNews = createOperationNews({
-    storage,
-    say(item) {
-      if (dialog.open && operations.isShown()) {
-        if (!item.holds()) return;
-        operations.say(item.text());
-        item.said();
-      } else if (dialog.open) {
-        // The message outside the window would only come once it is closed, which is late for a reminder.
-        if (!item.holds()) return;
-        // Its words stay as they are, or a screen reader would say them again each minute.
-        windowNews = [...windowNews, { ...item, text: item.text() }].slice(-NEWS_AT_ONCE);
-        item.said();
-        drawNews();
-      } else {
-        plan.tell({ text: item.text, holds: item.holds, said: item.said, label: "Show", work: () => showOperations(item.ids()) });
-      }
+  // A message outside the window would only come once it is closed, which is late for a reminder. So the window has its own.
+  const newsPlace = createNewsPlace({
+    where: () => document.hidden ? "covered" : !dialog.open ? "away" : document.querySelectorAll("dialog[open]").length > 1 ? "covered" : operations.isShown() ? "section" : "box",
+    away: (item) => plan.tell({ text: item.text, holds: item.holds, said: item.said, label: "Show", work: () => showOperations(item.ids()) }),
+    section(item) {
+      operations.say(item.text());
+      item.said();
+    },
+    box(texts) {
+      const box = $("community-operations-news");
+      const focused = box.contains(document.activeElement);
+      box.hidden = !texts.length;
+      say("community-operations-news-text", texts.join(" "));
+      if (focused && box.hidden) keepFocus();
     },
   });
-
-  /** What is new, beside another section of the open window. */
-  function drawNews(seen = false) {
-    if (seen || !dialog.open) windowNews = [];
-    windowNews = windowNews.filter(({ holds }) => holds());
-    const box = $("community-operations-news");
-    const focused = box.contains(document.activeElement);
-    box.hidden = !windowNews.length;
-    say("community-operations-news-text", windowNews.map(({ text }) => text).join(" "));
-    if (focused && box.hidden) keepFocus();
-  }
+  const operationNews = createOperationNews({ storage, say: newsPlace.add });
 
   /** Shows one operation, or the list if it is about several. */
   function showOperations(ids) {
@@ -490,9 +513,9 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
     live.show({ account: null, identity: null, open: false, shown: false });
     hauls.show({ identity: null, open: false, shown: false });
     operations.show({ identity: null, open: false, shown: false });
-    drawNews();
+    newsPlace.look();
   });
-  $("community-operations-news-show").addEventListener("click", () => showOperations([...new Set(windowNews.flatMap(({ ids }) => ids()))]));
+  $("community-operations-news-show").addEventListener("click", () => showOperations(newsPlace.ids()));
   $("community-tabs").addEventListener("click", (event) => {
     const next = event.target.dataset.section;
     wanted = null;

@@ -167,6 +167,7 @@ test("the activity log reads as sentences, also about players who have left", ()
   assert.equal(say("haul_closed", "Andy", null, { title: "Ore run", outcome: "delivered" }), "Andy closed the haul Ore run of a former member as delivered.");
   assert.equal(say("part_freed", "Andy", "Bo", { title: "Ore run" }), "Andy freed a part of the haul Ore run that Bo had claimed.");
   for (const [kind, text] of [["operation_created", "planned"], ["operation_changed", "changed"], ["operation_cancelled", "cancelled"]]) assert.equal(say(kind, "Andy", null, { title: "Ore night" }), "Andy " + text + " the operation Ore night.");
+  assert.equal(say("operation_deleted", "Andy", null, { title: "Ore night" }), "Andy removed the operation Ore night from the list.");
   assert.equal(say("signup_removed", "Andy", "Bo", { title: "Ore night" }), "Andy removed the sign-up of Bo for the operation Ore night.");
   // So can't a title.
   assert.deepEqual(logParts({ kind: "haul_posted", actor: "Ada", detail: { title: "X. Bo left" } }), [{ name: "Ada" }, " posted the haul ", { name: "X. Bo left" }, "."]);
@@ -198,6 +199,8 @@ test("what can be done to somebody comes from the server, and the risky things a
   for (const words of [/Make " \+ member\.name \+ " an owner\? /, /Step down as owner\? /, /Delete the rank " \+ rank\.name \+ "\? /]) assert.match(source, words);
   const page = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
   for (const name of ["online", "hauls", "operations", "account", "members", "invites", "ranks", "activity"]) assert.match(page, new RegExp('data-section="' + name + '"'));
+  // What is new has to stay in view, also when the window is scrolled.
+  assert.match(page, /<div class="dialog-head">(?:(?!<div class="dialog-body">)[\s\S])*id="community-operations-news"/);
   assert.match(page, /see your name, rank and when you joined/);
   assert.match(page, /activity log keeps what was done for 90 days/);
 });

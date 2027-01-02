@@ -104,6 +104,7 @@ export function logParts({ kind, actor = null, subject = null, detail = {} }) {
     case "operation_created": return line`${who} planned the operation ${title}.`;
     case "operation_changed": return line`${who} changed the operation ${title}.`;
     case "operation_cancelled": return line`${who} cancelled the operation ${title}.`;
+    case "operation_deleted": return line`${who} removed the operation ${title} from the list.`;
     case "signup_removed": return line`${who} removed the sign-up of ${whom} for the operation ${title}.`;
     case "owner_stepped_down": return line`${actor ? who : Whom} stepped down as owner.`;
     default: return ["Something happened that this version of the app can't describe."];

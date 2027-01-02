@@ -211,27 +211,30 @@ const plainOf = ({ title, description, place, starts_at, minutes, roles }) => ({
 
 /** One to write from the start. `key` tells the server that it is still the same one when it is sent again. */
 export function newDraft(now, key, zone = ownZone()) {
-  return { id: null, version: null, key, sent: false, base: null, zone, title: "", description: "", place: "", ...nextEvening(now, zone), which: null, minutes: 120, roles: [roleDraft(["Everyone", null])] };
+  return { id: null, version: null, key, sent: [], base: null, zone, title: "", description: "", place: "", ...nextEvening(now, zone), which: null, minutes: 120, roles: [roleDraft(["Everyone", null])] };
 }
 
 /** One to change. */
 export function draftOf(operation, zone = ownZone()) {
   const base = plainOf(operation);
   return {
-    id: operation.id, version: operation.version, key: null, sent: false, base, zone, title: base.title, description: base.description ?? "", place: base.place ?? "",
+    id: operation.id, version: operation.version, key: null, sent: [], base, zone, title: base.title, description: base.description ?? "", place: base.place ?? "",
     ...fieldsOf(base.starts_at, zone), which: null, minutes: base.minutes, roles: base.roles.map(({ id, name, places }) => roleDraft([name, places, id])),
   };
 }
 
-/** What is filled in by a template. `from` is how the draft was when it was filled in last: only what is still as then is replaced. */
+/**
+ * Fills in a template: {draft, from}. `from` is what was filled in last, and not by the player: only what is still as then is
+ * replaced, and only that is taken over into it.
+ */
 export function withTemplate(draft, from, { title, minutes, roles }, replaceRoles = false) {
   const as = (field) => JSON.stringify(draft[field]) === JSON.stringify(from[field]);
-  return {
-    ...draft,
+  const filled = {
     ...(as("title") || !draft.title.trim()) && { title },
     ...as("minutes") && { minutes },
     ...(replaceRoles || as("roles")) && { roles: roles.map(roleDraft) },
   };
+  return { draft: { ...draft, ...filled }, from: { ...from, ...filled } };
 }
 
 /**
@@ -299,6 +302,13 @@ export const requestOf = (draft) => ({
   title: draft.title.trim(), description: orNull(draft.description), place: orNull(draft.place), starts_at: startOf(draft).at, minutes: draft.minutes,
   roles: draft.roles.map(({ id, name, places }) => ({ ...id && { id }, name: name.trim(), places: asPlaces(places) })),
 });
+
+/** Whether an operation is what was asked for. The server leaves out some spaces and all that can't be seen, so only letters and digits count. */
+export function isSameAs(operation, request) {
+  const look = (text) => (text ?? "").replaceAll(/[^\p{L}\p{N}]|\p{Default_Ignorable_Code_Point}/gu, "");
+  const all = ({ title, description, place, starts_at, minutes, roles }) => JSON.stringify([look(title), look(description), look(place), starts_at, minutes, roles.map(({ name, places }) => [look(name), places])]);
+  return all(operation) === all(request);
+}
 
 /** Roles that the draft leaves out, or that have gone since, although people have signed up for them. */
 export const lostRoles = (draft, operation) => operation.roles.filter((role) => role.going && !draft.roles.some(({ id }) => id === role.id));
@@ -378,7 +388,7 @@ export function mergeDraft(draft, operation, now) {
 
 const recordOf = (operation, was, now) => ({
   start: operation.starts_at, cancelled: Boolean(operation.cancelled_at), changes: operation.changes, at: was?.changes === operation.changes ? was.at : now,
-  mine: operation.mine && { answer: operation.mine.answer, role: operation.mine.role, reserve: Boolean(operation.mine.reserve) },
+  mine: operation.mine && { answer: operation.mine.answer, role: operation.mine.role, reserve: Boolean(operation.mine.reserve), signed: operation.mine.signed_for },
   day: was?.day ?? null, soon: was?.soon ?? null,
 });
 
@@ -398,7 +408,7 @@ function withoutReminder(record, operation, now) {
 const isSame = (told, news) => told?.server === news.server && told.me === news.me && Boolean(told.known);
 
 /**
- * What there is to tell after an answer, as events {key, kind, id}, and `told` with all else taken over that needs no
+ * What there is to tell after an answer, as events {key, kind, id, back}, and `told` with all else taken over that needs no
  * words. An event comes again with each answer until `settle` has noted that it was said.
  */
 export function operationEvents(told, news) {
@@ -436,8 +446,11 @@ export function operationEvents(told, news) {
       add("up", mine.role);
       record.mine = was.mine;
     }
-    if (was && was.start !== start && coming && mine.signed_for !== start) {
+    // Whoever has answered for this time since then knows it. One that was moved back is at the time of the answer as well.
+    const back = mine?.signed_for === start;
+    if (was && was.start !== start && coming && !(back && was.mine?.signed !== start)) {
       add("moved", start);
+      if (back) events.at(-1).back = true;
       record.start = was.start;
       continue; // That says when it is, too.
     }
@@ -468,25 +481,25 @@ export function noteOwn(told, operation, news) {
 }
 
 /** Whether an event that was noted is still so, when it is shown again. */
-export function stillHolds({ key, kind, id }, news) {
+export function stillHolds({ key, kind, id, back }, news) {
   const operation = news.upcoming.find((it) => it.id === id);
   if (!operation || isOver(operation, news.now)) return false;
   if (kind === "cancelled") return Boolean(operation.cancelled_at);
   if (operation.cancelled_at) return false;
-  if (kind === "moved") return key.endsWith(":" + operation.starts_at) && isMoved(operation) && isComing(operation);
+  if (kind === "moved") return key.endsWith(":" + operation.starts_at) && (back || isMoved(operation)) && isComing(operation);
   if (kind === "up") return operation.mine?.answer === "going" && !operation.mine.reserve && key.endsWith(":" + operation.mine.role);
   return kind === "new" || key.endsWith(":" + operation.starts_at) && isComing(operation) && Boolean(reminderDue(operation, news.now));
 }
 
 /** An event in words, or "" if the operation isn't there any more. */
-export function eventText({ kind, id }, news, now = news.now, zone) {
+export function eventText({ kind, id, back }, news, now = news.now, zone) {
   const operation = news.upcoming.find((it) => it.id === id);
   if (!operation) return "";
   const { title, starts_at: start } = operation;
   const when = whenText(start, now, zone);
   switch (kind) {
     case "new": return "New operation: " + title + ", " + when + ".";
-    case "moved": return title + " was moved. It is " + when + " now. Can you still come?";
+    case "moved": return back ? title + " was moved back. It is " + when + " after all." : title + " was moved. It is " + when + " now. Can you still come?";
     case "cancelled": return title + ", planned for " + when + ", is cancelled.";
     case "up": return "You have a place now: " + (roleName(operation, operation.mine?.role) ?? "going") + " in " + title + ", " + when + ".";
     case "day": return title + " is " + when + ", " + untilText(operation, now, zone) + ". " + mineText(operation);

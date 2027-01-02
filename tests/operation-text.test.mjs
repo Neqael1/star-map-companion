@@ -93,14 +93,17 @@ test("a template is ready to be created, and replaces nothing that was typed", (
   assert.deepEqual([fresh.date, fresh.time], ["2027-01-09", "20:00"]);
   assert.equal(newDraft(utc(2027, 0, 9, 18, 30), "k", BERLIN).date, "2027-01-10", "not one that begins within the hour");
   for (const template of TEMPLATES) {
-    const draft = withTemplate(fresh, fresh, template);
+    const { draft } = withTemplate(fresh, fresh, template);
     assert.equal(draftProblem(draft, NOW), null, template.name);
     assert.ok(requestOf(draft).roles.every((role) => !("id" in role)));
   }
   const mining = withTemplate(fresh, fresh, TEMPLATES[2]);
-  const own = { ...mining, title: "Our night", place: "Lyria" };
-  const combat = withTemplate(own, mining, TEMPLATES[1]);
-  assert.deepEqual([combat.title, combat.place, combat.minutes, combat.roles[0].name], ["Our night", "Lyria", 120, "Pilots"]);
+  const combat = withTemplate({ ...mining.draft, title: "Our night", place: "Lyria" }, mining.from, TEMPLATES[1]);
+  assert.deepEqual([combat.draft.title, combat.draft.place, combat.draft.minutes, combat.draft.roles[0].name], ["Our night", "Lyria", 120, "Pilots"]);
+  // Nor does the one after that, or one after a length was chosen.
+  const salvage = withTemplate({ ...combat.draft, minutes: 300 }, combat.from, TEMPLATES[3]);
+  const social = withTemplate(salvage.draft, salvage.from, TEMPLATES[4]);
+  assert.deepEqual([social.draft.title, social.draft.minutes, social.draft.roles[0].name], ["Our night", 300, "Everyone"]);
 });
 
 test("what the server would refuse is said before", () => {
@@ -221,6 +224,48 @@ test("cancelled, moved and moved up are told to those who come, and own doing to
   // However long ago the last look was.
   server.now += 10 * MINUTE;
   bo.own(going(server, "b2", soon));
+  assert.deepEqual(bo.hear(), []);
+});
+
+test("one that is moved back is told as well, but not to whoever has answered for that time since", () => {
+  const server = operationServer();
+  const it = plan(server);
+  for (const me of ["b2", "c3"]) going(server, me, it, 1);
+  const [bo, cy] = [device(server, "b2"), device(server, "c3")];
+  const move = (starts_at) => {
+    const { version, roles } = server.get("a1", it.id);
+    server.edit("a1", it.id, { version, title: "Night", starts_at, minutes: 60, roles });
+  };
+  bo.hear();
+  cy.hear();
+  move(it.starts_at + HOUR);
+  assert.deepEqual([bo.hear(), cy.hear()], [["moved"], ["moved"]]);
+  // On another device, for the new time.
+  going(server, "c3", it, 1);
+  assert.deepEqual(cy.hear(), []);
+  move(it.starts_at);
+  const news = server.news("b2");
+  assert.deepEqual([bo.hear(), bo.hear(), cy.hear(), cy.hear()], [["moved"], [], ["moved"], []]);
+  const event = { key: "moved:" + it.id + ":" + it.starts_at, kind: "moved", id: it.id, back: true };
+  assert.match(eventsText([event], news, news.now, BERLIN), /^Night was moved back\. It is .* after all\.$/);
+  assert.ok(stillHolds(event, news));
+  // Moved and back again before anybody was told is no news.
+  move(it.starts_at + HOUR);
+  move(it.starts_at);
+  assert.deepEqual(bo.hear(), []);
+  move(it.starts_at + HOUR);
+  going(server, "b2", it, 1);
+  assert.deepEqual(bo.hear(), []);
+});
+
+test("what is removed from the list is no news", () => {
+  const server = operationServer();
+  const it = plan(server);
+  going(server, "b2", it);
+  const bo = device(server, "b2");
+  bo.hear();
+  server.cancel("a1", it.id);
+  server.remove("a1", it.id);
   assert.deepEqual(bo.hear(), []);
 });
 

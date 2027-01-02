@@ -93,11 +93,20 @@ export function operationServer({ now = NOW, managers = ["a1"] } = {}) {
       change(it);
       return whole(it, me);
     },
+    remove(me, id) {
+      const it = find(id);
+      if (!manages(me) && it.creator?.id !== me) refuse("not_allowed", "Your rank doesn't allow this.");
+      if (!it.cancelled_at && end(it) > server.now) refuse("operation_open", "Cancel it first.");
+      all.delete(id);
+      revision++;
+      return {};
+    },
     /** What the page's `call` would answer `me`. */
     answer(me, path, method = "GET", body = undefined) {
       server.asked.push({ me, path, method, body: structuredClone(body) });
       const [, , id, what, who] = path.split("/").map(decodeURIComponent);
       if (!id) return method === "POST" ? server.create(me, body) : server.list(me);
+      if (!what && method === "DELETE") return server.remove(me, id);
       if (!what) return method === "PUT" ? server.edit(me, id, body) : server.get(me, id);
       if (what === "cancel") return server.cancel(me, id);
       if (what === "signups") return server.takeBack(me, id, who);

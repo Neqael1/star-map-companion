@@ -2,7 +2,7 @@
 // The portal has its own copy of this file: run scripts/copy-community-panel.sh after changing it.
 import { plural } from "./haul-text.js";
 import {
-  afterAll, byDay, draftOf, draftProblem, endOf, freePlaces, inZone, isComing, isMoved, isOpen, isOver, lengthChoices, lengthText, looksAfter, lostRoles, mergeDraft, mineText, momentsOf, MOST_ROLES,
+  afterAll, byDay, draftOf, draftProblem, endOf, freePlaces, inZone, isComing, isMoved, isOpen, isOver, isSameAs, lengthChoices, lengthText, looksAfter, lostRoles, mergeDraft, mineText, momentsOf, MOST_ROLES,
   newDraft, ownZone, placesText, requestOf, roleSummary, spanText, startOf, TEMPLATES, timeText, untilText, whenText, withTemplate, zoneText,
 } from "./operation-text.js";
 
@@ -12,6 +12,7 @@ const JUST_SAID = 4000; // What is said within this time after something else is
 const OWN_COUNTS = 60_000; // For this long, the answer to a change may be newer than the list. After that the list is right.
 const MISSING = "That operation isn't here. It may have been deleted, or the link isn't complete.";
 const CHANGED = "This operation has just been changed, so nothing was done. Look at it again and choose anew.";
+const GONE = "isn't there any more. It was removed from the list.";
 const OLD = "What you see may be out of date.";
 
 /** What an address says after "#operations/", whatever that is, or null if it isn't about one operation. */
@@ -74,10 +75,11 @@ export function createOperationsPanel({
   let past = false; // Whether those that are over are listed.
   let whole = false; // All of them.
   let removing = false; // Whether sign-ups can be removed right now.
-  let unread = null; // {id, text} of an operation that couldn't be read.
+  let unread = null; // {id, text, gone} of an operation that couldn't be read, or that isn't there any more.
+  let visit = 0; // Another one whenever the player goes somewhere else.
   let sought = ""; // Which state of an operation was asked for last.
   let last = { text: "", until: 0 }; // What was said last, and how long more is added to it.
-  let answered = null; // {text, mine}: what was said about the own answer, and what that was then.
+  let answered = null; // {id, text, mine}: what was said about the own answer, and what that was then.
   let draft = null; // What is being written, see newDraft.
   let untouched = ""; // The draft as it was before anything was typed.
   let filled = null; // As the last template left it.
@@ -87,6 +89,7 @@ export function createOperationsPanel({
   let form = null; // Its nodes. They are kept, so nothing that is being typed is lost.
   let ship = { id: null, typed: false };
   const known = new Map(); // Whole operations by ID, with {operation, at}.
+  const removed = new Set(); // IDs of operations that were removed here. The last list may be shown for a while longer.
   const drawn = new Map();
   const lists = new Map(); // Names to choose from, by their kind, once they have been asked for.
 
@@ -269,7 +272,10 @@ export function createOperationsPanel({
 
   function meet(nextEpoch) {
     if (nextEpoch === undefined || nextEpoch === epoch) return;
-    if (epoch !== null) known.clear();
+    if (epoch !== null) {
+      known.clear();
+      removed.clear();
+    }
     epoch = nextEpoch;
   }
 
@@ -291,6 +297,12 @@ export function createOperationsPanel({
     return learn(result?.id === id ? result : await call(path(id)));
   }
 
+  function withoutRemoved(answer) {
+    if (!answer || !removed.size) return answer;
+    const left = (list = []) => list.filter(({ id }) => !removed.has(id));
+    return { ...answer, upcoming: left(answer.upcoming), past: left(answer.past) };
+  }
+
   const listed = () => [...news?.upcoming ?? [], ...news?.past ?? []];
   const summaryOf = (id) => listed().find((operation) => operation.id === id);
 
@@ -298,6 +310,26 @@ export function createOperationsPanel({
   function newest(summary) {
     const own = known.get(summary.id);
     return own && own.operation.changes > summary.changes && (news.state !== "ready" || ticks() - own.at < OWN_COUNTS) ? own.operation : summary;
+  }
+
+  /** As much as is known of an operation by now. Until its names are read again, the rest is already as the list says. */
+  function latestOf(id) {
+    const summary = summaryOf(id);
+    const read = known.get(id)?.operation;
+    return read && summary?.changes > read.changes ? { ...read, ...summary } : read ?? summary;
+  }
+
+  /** The operation that is looked at or written about. */
+  const about = () => editing ? draft?.id ?? null : chosen;
+
+  /** Reads it if more is to be known of it. The list tells which state is the newest, and the names are only in the whole operation. */
+  function seek(id) {
+    const summary = summaryOf(id);
+    const read = known.get(id)?.operation;
+    const wanted = JSON.stringify([id, summary ? summary.changes : news.revision, epoch]);
+    if (working || wanted === sought || read && summary && summary.changes === read.changes) return;
+    sought = wanted;
+    void readOne(id);
   }
 
   async function readOne(id) {
@@ -309,14 +341,16 @@ export function createOperationsPanel({
       learn(operation, than);
       unread = null;
     } catch (error) {
-      if (whose !== who || chosen !== id) return;
-      if (error.code === "not_found") {
+      if (whose !== who || about() !== id) return;
+      const gone = error.code === "not_found";
+      if (gone && !editing) {
+        const was = than?.operation ?? summaryOf(id);
         known.delete(id);
         go(null, true);
-        tell(MISSING);
+        tell(was ? was.title + " " + GONE : MISSING);
         return;
       }
-      unread = { id, text: error.message };
+      unread = { id, gone, text: gone ? "This operation " + GONE + " What you typed can't be saved any more." : error.message };
     }
     draw();
   }
@@ -336,14 +370,14 @@ export function createOperationsPanel({
   function take(answer) {
     const had = hasOperations(news);
     const focused = root.contains(document.activeElement);
-    news = answer;
     if (answer?.now) clock = { now: answer.now, at: ticks() };
     if (answer) meet(answer.epoch);
+    news = withoutRemoved(answer);
     if (hasOperations(answer)) heard(answer);
     else asking = null;
     // One that couldn't be read is tried again, and so is one that came older than the list has it.
-    const read = known.get(chosen)?.operation;
-    if (answer?.state === "ready" && (unread || read && read.changes < summaryOf(chosen)?.changes)) sought = "";
+    const read = known.get(about())?.operation;
+    if (answer?.state === "ready" && (unread && !unread.gone || read && read.changes < summaryOf(about())?.changes)) sought = "";
     if (had !== hasOperations(answer)) changed();
     draw();
     if (focused && !root.contains(document.activeElement)) settled();
@@ -489,11 +523,11 @@ export function createOperationsPanel({
     const { mine } = operation;
     const nodes = [];
     const moved = isMoved(operation);
+    const needsRole = mine?.answer === "going" && !mine.role;
     if (moved) {
       const box = element("div", undefined, "op-moved");
       const at = now();
       box.append(element("p", "The time has changed since you answered."), element("p", "It was " + whenText(mine.signed_for, at) + "."), element("p", "It is " + whenText(operation.starts_at, at) + " now."));
-      const needsRole = mine.answer === "going" && !mine.role;
       if (mine.answer !== "no" && !needsRole) {
         const buttons = element("div", undefined, "community-row-actions");
         buttons.append(button(mine.answer === "going" ? "I can still come" : "Still maybe", "button primary", "still", () => sign(operation, mine.answer, mine.role, () => keyed("answer"))),
@@ -507,7 +541,7 @@ export function createOperationsPanel({
     text.dataset.key = "answer";
     const buttons = element("div", undefined, "community-row-actions");
     for (const [kind, label] of [["maybe", "Maybe"], ["no", "Can't make it"]]) {
-      if (moved && mine.answer !== "no" && kind === "no") continue; // It is right above.
+      if (moved && mine.answer !== "no" && !needsRole && kind === "no") continue; // It is right above.
       const node = button(label, "button", "say:" + kind, () => sign(operation, kind, null, () => keyed("say:" + kind) ?? keyed("answer")));
       node.setAttribute("aria-pressed", String(mine?.answer === kind));
       buttons.append(node);
@@ -521,16 +555,9 @@ export function createOperationsPanel({
   }
 
   function drawOne() {
-    const summary = summaryOf(chosen);
     const read = known.get(chosen)?.operation;
-    // Until the names are read again, the rest is already as the list says.
-    const operation = read && summary?.changes > read.changes ? { ...read, ...summary } : read ?? summary;
-    // The list knows which state is the newest, and the names are only in the whole operation.
-    const wanted = JSON.stringify([chosen, summary ? summary.changes : news.revision, epoch]);
-    if (!working && wanted !== sought && (!read || !summary || summary.changes !== read.changes)) {
-      sought = wanted;
-      void readOne(chosen);
-    }
+    const operation = latestOf(chosen);
+    seek(chosen);
     const at = now();
     write(name, operation?.title ?? "Operation");
     const waiting = unread?.id === chosen ? unread.text : "Loading…";
@@ -552,14 +579,15 @@ export function createOperationsPanel({
     });
     const mine = operation?.mine ?? null;
     // What was said about the own answer goes once that is another one.
-    if (answered && operation && !working && answered.mine !== mineText(operation)) {
+    if (answered?.id === operation?.id && answered && !working && answered.mine !== mineText(operation)) {
       if (status.textContent === answered.text) tell("");
       answered = null;
     }
     put(answer, "answer", still && [mine, mineText(operation), operation.starts_at, isMoved(operation) && whenText(mine.signed_for, at) + whenText(operation.starts_at, at)], () => still ? answerNodes(operation) : []);
     drawShip(operation, still);
     if (asking && !asking.stands()) asking = null;
-    const may = Boolean(operation) && still && looksAfter(operation, reader());
+    const isTheirs = Boolean(operation) && looksAfter(operation, reader());
+    const may = isTheirs && still;
     if (!may) removing = false;
     const signups = read?.signups ?? [];
     put(roles, "roles", [operation?.roles, operation?.starts_at, signups, mine, still, removing, askedNow(), news.me], () => (operation?.roles ?? []).map((role) => roleCard(operation, role, signups, still)));
@@ -571,15 +599,16 @@ export function createOperationsPanel({
       });
       return read || !operation ? nodes : [element("p", waiting, "note")];
     });
-    drawActions(operation, may);
+    drawActions(operation, may, isTheirs && !still);
   }
 
-  function drawActions(operation, may) {
+  /** `may` is whether it can be changed by the reader, and `mayRemove` whether they can take it from the list. */
+  function drawActions(operation, may, mayRemove) {
     const to = operation && linkTo(operation.id);
     const count = known.get(chosen)?.operation.signups.filter(({ id }) => id !== news.me).length ?? 0;
-    put(actions, "actions", [operation?.id, may, Boolean(to), count > 0, removing, askedNow(), operation?.version], () => {
+    put(actions, "actions", [operation?.id, may, mayRemove, Boolean(to), count > 0, removing, askedNow(), operation?.version], () => {
       if (!operation) return [];
-      if (asked("cancel") || asked("edit")) return [questionBox()];
+      if (asked("cancel") || asked("edit") || asked("delete")) return [questionBox()];
       const nodes = [];
       if (may) nodes.push(button("Edit", "button", "edit", () => startDraft("edit", () => draftOf(known.get(operation.id)?.operation ?? operation), !known.has(operation.id))));
       if (to) nodes.push(button("Copy link", "button", "copy", () => void copy(to)));
@@ -589,6 +618,7 @@ export function createOperationsPanel({
         draw();
       }));
       if (may) nodes.push(button("Cancel operation", "button quiet", "cancel", () => askCancel(operation)));
+      if (mayRemove) nodes.push(button("Remove from the list", "button quiet", "delete", () => askDelete(operation)));
       return nodes;
     });
   }
@@ -600,6 +630,29 @@ export function createOperationsPanel({
         await send(operation.id, path(operation.id, "cancel"), "PUT", {});
         return "The operation is cancelled.";
       }, () => name)]], () => isOpen(known.get(operation.id)?.operation ?? operation, now()));
+  }
+
+  function askDelete({ id, title: called, roles, maybe }) {
+    const signups = known.get(id)?.operation.signups.length ?? roles.reduce((sum, { going }) => sum + going, maybe);
+    ask("delete", "Remove " + called + " from the list for good? It is deleted for everybody" + (signups ? ", with its " + plural(signups, "sign-up") : "") + ".", "Keep it", [["Remove it", () => void act(async () => {
+      const whose = who;
+      try {
+        await call(path(id), "DELETE");
+      } catch (error) {
+        // Somebody else may have been faster, which comes to the same.
+        if (error.code === "operation_open") await call(path(id)).then(learn, () => {});
+        if (error.code !== "not_found") throw error;
+      }
+      if (whose !== who) return "";
+      known.delete(id);
+      removed.add(id);
+      news = withoutRemoved(news);
+      if (draft?.id === id) dropDraft();
+      return { text: called + " is removed from the list.", next: () => go(null, true) };
+    }, () => title, called)]], () => {
+      const operation = latestOf(id);
+      return !operation || !isOpen(operation, now());
+    });
   }
 
   async function copy(to) {
@@ -616,7 +669,8 @@ export function createOperationsPanel({
   /** The field stays as it is while the rest is drawn again, and only takes over what the server says while nothing was typed. */
   function drawShip(operation, still) {
     // Saving it would also be an answer for the new time.
-    const there = still && isComing(operation) && !isMoved(operation);
+    // Without a role it can't be saved.
+    const there = still && isComing(operation) && !isMoved(operation) && (operation.mine.answer !== "going" || Boolean(operation.mine.role));
     if (ship.id !== chosen) ship = { id: chosen, typed: false };
     if (!there) ship.typed = false;
     const focused = shipForm.contains(document.activeElement);
@@ -637,19 +691,21 @@ export function createOperationsPanel({
     const flown = kind === "no" ? null : shipForm.hidden ? operation.mine?.ship ?? null : shipField.value.trim() || null;
     change(operation, async () => {
       const now = await send(operation.id, path(operation.id, "signup"), "PUT", { answer: kind, role, ship: flown, starts_at: operation.starts_at });
-      ship.typed = false;
+      if (ship.id === operation.id) ship.typed = false;
       // What the server says counts: others may have been faster.
       const text = said ?? (kind === "going" ? mineText(now) : SAID[kind]);
-      answered = { text, mine: mineText(now) };
+      answered = { id: operation.id, text, mine: mineText(now) };
       return text;
     }, focus);
   }
 
   /** Something done with an operation that is shown. If it is another one by now, that is read first. */
   function change(operation, work, focus) {
+    const whose = who;
     void act(async () => {
       try {
         const said = await work();
+        if (whose !== who) return "";
         const now = known.get(operation.id)?.operation;
         if (now) did(now, news);
         return said;
@@ -660,35 +716,45 @@ export function createOperationsPanel({
         }
         throw error;
       }
-    }, focus);
+    }, focus, operation.title);
   }
 
-  /** One at a time. `work` returns what to say, and `focus` finds the keyboard's next place. */
-  async function act(work, focus = () => null) {
+  /**
+   * One at a time. `work` returns what to say, or {text, next, ask}: what to do next on the page, or ask() about it instead of
+   * saying anything. All of that is for a player who is still where they pressed the button. Elsewhere, only what went wrong is
+   * said, with `name` before it. `focus` finds the keyboard's next place.
+   */
+  async function act(work, focus = () => null, name = "") {
     if (working) return;
     const turn = working = {};
+    const pressedAt = visit;
     const from = document.activeElement;
     const isThere = (node) => node === document.body || node === from || Boolean(from.dataset.key) && node.dataset.key === from.dataset.key;
     latest += 1; // An answer from before the change would undo it.
     clearTimeout(timer);
     root.setAttribute("aria-busy", "true");
     tell("");
-    let said;
+    let result;
     let failed = null;
     try {
-      said = await work();
+      result = await work();
+      if (typeof result === "string") result = { text: result };
     } catch (error) {
       failed = error;
-      said = error.message;
+      result = { text: error.message };
     }
     // Somebody else may be signed in by now.
     if (working !== turn) return;
     working = null;
     root.removeAttribute("aria-busy");
-    const follows = shown && isThere(document.activeElement);
+    const stayed = pressedAt === visit;
+    const follows = shown && stayed && isThere(document.activeElement);
+    if (stayed) result.next?.();
     draw();
-    tell(said);
-    if (follows) {
+    if (stayed && result.ask) ask(...result.ask);
+    else if (stayed) tell(result.text);
+    else if (failed) tell([name, result.text].filter(Boolean).join(": "));
+    if (follows && !result.ask) {
       const to = (failed ? from.dataset.key && keyed(from.dataset.key) : focus()) ?? place();
       to.focus();
       // What had the focus all along isn't scrolled to by that, and may be under what was just said.
@@ -748,6 +814,8 @@ export function createOperationsPanel({
 
   function showForm() {
     editing = true;
+    unread = null;
+    sought = "";
     asking = null;
     warned = false;
     if (!form) buildForm();
@@ -760,7 +828,8 @@ export function createOperationsPanel({
   function leaveForm() {
     const key = draft?.id ? "edit" : "new";
     dropDraft();
-    asking = null;
+    asking = unread = null;
+    sought = "";
     draw();
     (keyed(key) ?? place()).focus();
   }
@@ -868,7 +937,7 @@ export function createOperationsPanel({
   function useTemplate(template) {
     const own = JSON.stringify(draft.roles) !== JSON.stringify(filled.roles);
     const use = (replace) => {
-      draft = filled = withTemplate(draft, filled, template, replace);
+      ({ draft, from: filled } = withTemplate(draft, filled, template, replace));
       typed();
       form.titleField.value = draft.title;
       drawRoles();
@@ -918,8 +987,8 @@ export function createOperationsPanel({
   }
 
   function drawRoles() {
-    const current = () => draft.id ? known.get(draft.id)?.operation ?? null : null;
-    const goingIn = (id) => current()?.roles.find((role) => role.id === id)?.going ?? 0;
+    const goingIn = (id) => latestOf(draft.id)?.roles.find((role) => role.id === id)?.going ?? 0;
+    form.notes = [];
     form.roleList.replaceChildren(...draft.roles.map((role, index) => {
       const item = element("li");
       const called = input("edit:role:" + index, 40);
@@ -948,8 +1017,8 @@ export function createOperationsPanel({
           if (going) agreed[role.id] = going;
           draft = { ...draft, roles: draft.roles.filter((_, at) => at !== index) };
           typed();
-          draw();
           drawRoles();
+          draw();
           (keyed("edit:role:" + Math.min(index, draft.roles.length - 1)) ?? form.addRole).focus();
         };
         if (going) ask("edit:remove:" + index, lostText([{ name: role.name.trim(), going }]), "Keep it", [["Remove the role", without]]);
@@ -958,6 +1027,7 @@ export function createOperationsPanel({
       const fields = element("div", undefined, "op-role-fields");
       fields.append(labelled("Role", called), labelled("Places", count), remove);
       describe();
+      form.notes.push(describe);
       item.append(fields, note);
       return item;
     }));
@@ -976,6 +1046,8 @@ export function createOperationsPanel({
       buildForm();
       tell("Your time zone was " + was.replaceAll("_", " ") + " and is " + zone.replaceAll("_", " ") + " now. The time is shown in the new one.");
     }
+    if (draft.id) seek(draft.id);
+    for (const describe of form.notes) describe();
     drawQuestion();
     drawTime();
   }
@@ -990,7 +1062,7 @@ export function createOperationsPanel({
     (control ?? form.send).focus();
   }
 
-  function submit(sure = false) {
+  function submit() {
     if (working) return;
     asking = null;
     const wrong = draftProblem(draft, now());
@@ -998,25 +1070,43 @@ export function createOperationsPanel({
       draw();
       return refuse(wrong);
     }
-    const current = draft.id && known.get(draft.id)?.operation;
-    const lost = current ? lostRoles(draft, current) : [];
-    if (!sure && lost.some(({ id, going }) => going > (agreed[id] ?? 0))) return ask("edit:save", lostText(lost), "Keep writing", [["Save anyway", () => submit(true)]]);
     write(form.problem, "");
+    const before = draft.sent;
+    if (!draft.id) {
+      // From now on it may have arrived, also if this page never hears of it.
+      draft = { ...draft, sent: [...before, requestOf(draft)] };
+      save();
+    }
     const sent = draft;
+    const whose = who;
     void act(async () => {
+      // Signing up doesn't make it another version, so the server wouldn't notice that somebody loses their role.
+      if (sent.id && sent.base.roles.some(({ id }) => !sent.roles.some((role) => role.id === id))) {
+        const than = known.get(sent.id);
+        const lost = lostRoles(sent, learn(await call(path(sent.id)), than));
+        if (whose !== who) return "";
+        if (lost.some(({ id, going }) => going > (agreed[id] ?? 0))) {
+          return { ask: ["edit:save", lostText(lost), "Keep writing", [["Save anyway", () => {
+            for (const { id, going } of lost) agreed[id] = going;
+            submit();
+          }]]] };
+        }
+      }
       let operation;
       try {
-        operation = await sendDraft(sent);
+        operation = await sendDraft(sent, before);
       } catch (error) {
         if (error.code === "operation_changed" && sent.id) return rebase(sent.id);
-        // It may have arrived all the same.
-        if (!sent.id && draft) {
-          draft = { ...draft, sent: true };
-          save();
-        }
         throw error;
       }
+      if (whose !== who) return "";
       learn(operation);
+      if (!sent.id && !isSameAs(operation, requestOf(sent))) {
+        // It has the key of this draft, but is another one: a duplicated tab has the same draft, or somebody has changed it since.
+        draft = { ...draft, key: randomKey(), sent: [] };
+        save();
+        return "An operation was already created from this form, maybe in another tab: " + operation.title + ". What you have here isn't created. Press Create operation again if you want it as well.";
+      }
       did(operation, news);
       if (draft !== sent) {
         // Something was typed while it was on its way.
@@ -1027,17 +1117,16 @@ export function createOperationsPanel({
         return "It is saved as it was when you pressed the button. Save again for what you typed since.";
       }
       dropDraft();
-      go(operation.id);
-      return sent.id ? "Saved. All members see the changes." : "Created. All members can sign up now.";
-    }, () => editing ? keyed("edit:changes") ?? editName : name);
+      return { text: sent.id ? "Saved. All members see the changes." : "Created. All members can sign up now.", next: () => go(operation.id) };
+    }, () => editing ? keyed("edit:changes") ?? editName : name, draft.title.trim());
   }
 
-  /** Sends a draft. If it was sent before without an answer, the server may have it as it was then. */
-  async function sendDraft(sent) {
+  /** Sends a draft. `before` is what was sent of it without an answer, and the server may have it as it was then. */
+  async function sendDraft(sent, before) {
     const { id, version, key } = sent;
     if (id) return call(path(id), "PUT", { version, ...requestOf(sent) });
     const operation = await call(path(), "POST", { key, ...requestOf(sent) });
-    if (!sent.sent) return operation;
+    if (isSameAs(operation, requestOf(sent)) || !before.some((request) => isSameAs(operation, request))) return operation;
     const again = afterAll(sent, operation);
     return call(path(operation.id), "PUT", { version: again.version, ...requestOf(again) });
   }
@@ -1058,7 +1147,7 @@ export function createOperationsPanel({
   function draw() {
     root.hidden = !shown || !hasOperations(news);
     if (root.hidden) return;
-    write(state, news.state === "unreachable" ? (news.message ?? "The community can't be reached right now.") + " " + OLD : !editing && chosen !== null && unread?.id === chosen && known.has(chosen) ? unread.text + " " + OLD : "");
+    write(state, news.state === "unreachable" ? (news.message ?? "The community can't be reached right now.") + " " + OLD : editing && unread?.gone ? unread.text : !editing && chosen !== null && unread?.id === chosen && known.has(chosen) ? unread.text + " " + OLD : "");
     if (editing && !draft) editing = false;
     listView.hidden = editing || chosen !== null;
     oneView.hidden = editing || chosen === null;
@@ -1072,7 +1161,8 @@ export function createOperationsPanel({
 
   /** To an operation, or to the list. */
   function go(id, replace = false) {
-    if (goTo) goTo(id, replace);
+    // Once more the same one would be a step back that leads nowhere.
+    if (goTo) goTo(id, replace || id === chosen);
     else look(id);
   }
 
@@ -1082,6 +1172,7 @@ export function createOperationsPanel({
       tell(MISSING);
       return;
     }
+    visit += 1;
     const was = chosen;
     const follows = shown && (root.contains(document.activeElement) || document.activeElement === document.body);
     chosen = id;
@@ -1105,6 +1196,7 @@ export function createOperationsPanel({
     ship = { id: null, typed: false };
     shipField.value = "";
     known.clear();
+    removed.clear();
     drawn.clear();
     root.removeAttribute("aria-busy");
     for (const node of [state, status, kept, next, days, pastDays, name, facts, answer, roles, others, actions]) node.replaceChildren();
@@ -1127,6 +1219,7 @@ export function createOperationsPanel({
     open = next.open;
     if (next.shown !== shown) {
       shown = next.shown;
+      visit += 1;
       asking = null;
       removing = false;
       if (!shown) past = whole = false;

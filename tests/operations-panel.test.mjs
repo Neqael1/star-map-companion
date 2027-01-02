@@ -1,7 +1,7 @@
 // The section for operations as a whole, with a small page and a community in memory.
 import assert from "node:assert/strict";
 import test, { mock } from "node:test";
-import { createOperationNews, withOperations } from "../web/community.js";
+import { createNewsPlace, createOperationNews, withOperations } from "../web/community.js";
 import { createOperationsPanel, hasOperations, operationFromHash } from "../web/operations-panel.js";
 import { fieldsOf } from "../web/operation-text.js";
 import { NOW, operationServer } from "./operations-server.mjs";
@@ -17,11 +17,12 @@ const plan = (server, extra) => server.create("a1", { title: "Night", starts_at:
 /** The section on a page of `me`. `fail` may throw instead of an answer, or after it with `after`. */
 async function section(server, me = "b2", options = {}) {
   const root = pageWith("community-operations");
-  const it = { root, server, fail: null, after: null, heard: [], did: [], ticks: 0, storage: storageOf() };
+  const it = { root, server, fail: null, after: null, hold: null, heard: [], did: [], ticks: 0, storage: storageOf() };
   const call = async (path, method, body) => {
     it.fail?.(path, method);
     const answer = server.answer(me, path, method, body);
     it.after?.(path, method);
+    await it.hold?.(method);
     return structuredClone(answer);
   };
   it.panel = createOperationsPanel({
@@ -327,6 +328,276 @@ test("news comes without the window ever being opened, and not while nobody can 
     await settled();
     assert.equal(heard.length, hidden ? 0 : 2);
   }
+});
+
+/** Holds back the answer to the next request that changes something, until the returned function is called. */
+function slowly(page) {
+  let go;
+  const waits = new Promise((resolve) => { go = resolve; });
+  page.hold = (method) => method !== "GET" && waits;
+  return async () => {
+    page.hold = null;
+    go();
+    await settled();
+  };
+}
+
+test("roles that people signed up for while the form was open aren't deleted unasked", async () => {
+  const server = operationServer();
+  const it = plan(server);
+  const page = await section(server, "a1");
+  await page.press("open:" + it.id);
+  await page.press("edit");
+  const join = (me) => server.signUp(me, it.id, { answer: "going", role: it.roles[0].id, starts_at: it.starts_at });
+  join("b2");
+  // The list is enough to know that, also if the operation itself can't be read right now.
+  page.fail = (path) => { if (path !== "/operations") throw new Error("Not now."); };
+  await page.look();
+  assert.match(page.text(), /1 member signed up\./);
+  page.fail = null;
+  await page.press("edit:remove:0");
+  await page.press("yes0:edit:remove:0");
+  // Another one signs up, which the page doesn't know yet.
+  join("c3");
+  await page.save();
+  assert.match(page.text(), /Remove the role Gunners\? 2 members have signed up/);
+  assert.equal(server.get("a1", it.id).roles.length, 2);
+  assert.equal(document.activeElement, page.node("no:edit:save"));
+  await page.press("yes0:edit:save");
+  assert.equal(server.get("a1", it.id).roles.length, 1);
+});
+
+test("after a reload, the form knows again who has signed up", async () => {
+  const server = operationServer();
+  const it = plan(server);
+  server.signUp("b2", it.id, { answer: "going", role: it.roles[0].id, starts_at: it.starts_at });
+  const page = await section(server, "a1");
+  await page.press("open:" + it.id);
+  await page.press("edit");
+  page.type("edit:title", "Night two");
+  const again = await section(server, "a1", { storage: page.storage });
+  await again.press("resume");
+  await settled();
+  assert.match(again.text(), /1 member signed up\./);
+  assert.ok(server.asked.some(({ path, method }) => method === "GET" && path === "/operations/" + it.id));
+  await again.press("edit:remove:0");
+  assert.match(again.text(), /Remove the role Gunners\?/);
+});
+
+test("a correction gets through although the page was loaded again while creating", async () => {
+  const server = operationServer();
+  const page = await section(server, "a1");
+  await page.press("new");
+  page.type("edit:title", "First title");
+  slowly(page);
+  await page.save();
+  assert.equal(server.all.size, 1);
+  const again = await section(server, "a1", { storage: storageOf(new Map(page.storage.kept)) });
+  await again.press("resume");
+  again.type("edit:title", "Corrected title");
+  await again.save();
+  assert.deepEqual([...server.all.values()].map(({ title }) => title), ["Corrected title"]);
+  assert.match(again.text(), /Created\./);
+});
+
+test("a duplicated tab doesn't take another tab's operation for its own", async () => {
+  const server = operationServer();
+  const page = await section(server, "a1");
+  await page.press("new");
+  page.type("edit:title", "Tab one");
+  const copy = storageOf(new Map(page.storage.kept));
+  await page.save();
+  const other = await section(server, "a1", { storage: copy });
+  await other.press("resume");
+  other.type("edit:title", "Tab two");
+  await other.save();
+  assert.match(other.text(), /already created from this form, maybe in another tab: Tab one\./);
+  assert.doesNotMatch(other.text(), /All members can sign up now/);
+  assert.equal(other.node("edit:title").value, "Tab two");
+  await other.save();
+  assert.deepEqual([...server.all.values()].map(({ title }) => title), ["Tab one", "Tab two"]);
+});
+
+test("a late answer stays where it belongs", async () => {
+  const server = operationServer();
+  const [one, two] = [plan(server, { title: "One" }), plan(server, { title: "Two" })];
+  const page = await section(server, "a1");
+  await page.press("open:" + one.id);
+  let answer = slowly(page);
+  await page.press("sign:" + one.roles[0].id);
+  page.panel.open(two.id);
+  await answer();
+  assert.equal(page.node("name").textContent, "Two");
+  assert.doesNotMatch(page.text(), /You're going/);
+  assert.ok(server.get("a1", one.id).mine);
+  // What went wrong is said, and with what.
+  page.panel.open(one.id);
+  await settled();
+  answer = slowly(page);
+  await page.press("take-back");
+  page.fail = (path, method) => { if (method === "DELETE") throw new Error("It didn't work."); };
+  page.panel.open(two.id);
+  await answer();
+  page.fail = null;
+  assert.doesNotMatch(page.text(), /You took back/);
+  // Creating doesn't pull back either, and the draft is done.
+  page.panel.open(null);
+  await settled();
+  await page.press("new");
+  page.type("edit:title", "Three");
+  answer = slowly(page);
+  await page.save();
+  page.panel.open(two.id);
+  await answer();
+  assert.equal(page.node("name").textContent, "Two");
+  assert.equal(server.all.size, 3);
+  assert.equal(page.storage.kept.size, 0);
+});
+
+test("what went wrong elsewhere is said with what it was", async () => {
+  const server = operationServer();
+  const [one, two] = [plan(server, { title: "One" }), plan(server, { title: "Two" })];
+  const page = await section(server);
+  await page.press("open:" + one.id);
+  let fail;
+  page.hold = (method) => method !== "GET" && new Promise((_, reject) => { fail = () => reject(new Error("It didn't work.")); });
+  await page.press("sign:" + one.roles[0].id);
+  page.panel.open(two.id);
+  fail();
+  await settled();
+  assert.match(page.text(), /One: It didn't work\./);
+});
+
+test("without a role, and with another time, one can still say no, and no ship is asked for", async () => {
+  const server = operationServer();
+  const it = plan(server);
+  server.signUp("b2", it.id, { answer: "going", role: it.roles[0].id, ship: "Cutlass", starts_at: it.starts_at });
+  server.edit("a1", it.id, { version: 1, title: "Night", starts_at: it.starts_at, minutes: 60, roles: [it.roles[1]] });
+  const page = await section(server);
+  await page.press("open:" + it.id);
+  assert.match(page.text(), /your role is gone/);
+  assert.equal(page.node("ship"), undefined);
+  server.edit("a1", it.id, { version: 2, title: "Night", starts_at: it.starts_at + DAY, minutes: 60, roles: [it.roles[1]] });
+  await page.look();
+  assert.match(page.text(), /The time has changed/);
+  await page.press("say:no");
+  assert.equal(server.get("b2", it.id).mine.answer, "no");
+});
+
+test("saving an edit isn't another step for the browser's Back", async () => {
+  const server = operationServer();
+  const it = plan(server);
+  const steps = [];
+  const page = await section(server, "a1", {
+    address: (id) => "#operations/" + id,
+    goTo(id, replace) {
+      steps.push([id, replace]);
+      page.panel.show({ identity: "club a1", open: true, shown: true, operation: id });
+    },
+  });
+  await page.show({ operation: it.id });
+  await page.press("edit");
+  page.type("edit:title", "Edited");
+  await page.save();
+  assert.deepEqual(steps, [[it.id, true]]);
+  await page.show({ operation: null });
+  await page.press("new");
+  page.type("edit:title", "New one");
+  await page.save();
+  assert.deepEqual(steps.at(-1)[1], false);
+});
+
+test("what is cancelled or over can be removed from the list, after a question", async () => {
+  const server = operationServer();
+  const it = plan(server);
+  const late = plan(server, { title: "Late", starts_at: server.now });
+  server.signUp("b2", it.id, { answer: "going", role: it.roles[0].id, starts_at: it.starts_at });
+  const page = await section(server, "a1");
+  await page.press("open:" + it.id);
+  assert.equal(page.node("delete"), undefined, "it has to be cancelled first");
+  server.cancel("a1", it.id);
+  await page.look();
+  const reader = await section(server, "c3");
+  await reader.press("open:" + it.id);
+  assert.equal(reader.node("delete"), undefined, "not for everybody");
+  const again = await section(server, "a1");
+  await again.press("open:" + it.id);
+  await again.press("delete");
+  assert.match(again.text(), /Remove Night from the list for good\? It is deleted for everybody, with its 1 sign-up\./);
+  assert.ok(server.all.has(it.id));
+  await again.press("no:delete");
+  await again.press("delete");
+  // The list may not come again for a while.
+  again.fail = (path, method) => { if (method === "GET") throw new Error("Not now."); };
+  await again.press("yes0:delete");
+  again.fail = null;
+  assert.ok(!server.all.has(it.id));
+  assert.match(again.text(), /Night is removed from the list\./);
+  assert.equal(again.node("open:" + it.id), undefined);
+  assert.equal(document.activeElement, again.node("title"));
+  // One that is over, which somebody else has removed already.
+  server.now += DAY;
+  await again.look();
+  await again.press("past");
+  await again.press("open:" + late.id);
+  server.remove("a1", late.id);
+  await again.press("delete");
+  await again.press("yes0:delete");
+  assert.match(again.text(), /Late is removed from the list\./);
+});
+
+test("one that is removed while it is open, or written about, isn't there any more", async () => {
+  const server = operationServer();
+  const it = plan(server);
+  const reader = await section(server);
+  await reader.press("open:" + it.id);
+  server.cancel("a1", it.id);
+  server.remove("a1", it.id);
+  await reader.look();
+  assert.match(reader.text(), /Night isn't there any more\./);
+  assert.ok(reader.node("title"));
+  const other = plan(server);
+  const writer = await section(server, "a1");
+  await writer.press("open:" + other.id);
+  await writer.press("edit");
+  writer.type("edit:title", "Mine");
+  server.cancel("a1", other.id);
+  server.remove("a1", other.id);
+  await writer.look();
+  assert.match(writer.text(), /isn't there any more\..* can't be saved any more\./);
+  assert.equal(writer.node("edit:title").value, "Mine");
+  const asked = server.asked.length;
+  await writer.look();
+  assert.equal(server.asked.length, asked, "it isn't asked for again and again");
+});
+
+test("news is said where it can be seen, and waits until then", () => {
+  let where = "covered";
+  const said = [];
+  let box = [];
+  const place = createNewsPlace({
+    where: () => where, box: (texts) => { box = texts; },
+    away: (item) => said.push("toast " + item.text()), section: (item) => { item.said(); },
+  });
+  const items = ["a", "b", "c", "d"].map((name) => ({ name, holding: true, text: () => name, ids: () => [name], holds() { return this.holding; }, said: () => said.push(name) }));
+  place.add(items[0]);
+  assert.deepEqual([said, box], [[], []]);
+  where = "box";
+  for (const item of items.slice(1)) place.add(item);
+  // There is no room for the last one, which therefore isn't said yet.
+  assert.deepEqual([said, box, place.ids()], [["a", "b", "c"], ["a", "b", "c"], ["a", "b", "c"]]);
+  where = "covered";
+  place.look();
+  assert.deepEqual(box, ["a", "b", "c"], "what is in the box stays");
+  where = "box";
+  items[0].holding = false;
+  place.look();
+  assert.deepEqual([said.at(-1), box], ["d", ["b", "c", "d"]]);
+  const last = { ...items[0], holding: true, text: () => "e", said: () => said.push("e") };
+  place.add(last);
+  where = "away";
+  place.look();
+  assert.deepEqual([said.at(-1), box], ["toast e", []]);
 });
 
 /** Windows of one browser, which share a storage. Each says what it is asked to at once, unless `waits`. */

@@ -61,6 +61,14 @@ CREATE TABLE operation_revision (
 ) STRICT;
 INSERT INTO operation_revision (one, revision, epoch) VALUES (1, 1, lower(hex(randomblob(16))));
 
+-- So do ranks above Officer that allow all it did until now, or whoever could
+-- give somebody that rank no longer could. Before Officer itself is changed.
+UPDATE ranks SET permissions = json_insert(permissions, '$[#]', 'manage_operations')
+WHERE position > (SELECT position FROM ranks WHERE id = 'officer')
+    AND NOT EXISTS (
+        SELECT 1 FROM json_each((SELECT permissions FROM ranks WHERE id = 'officer'))
+        WHERE value NOT IN (SELECT value FROM json_each(ranks.permissions)));
+
 -- Officers plan operations, whatever that rank is called by now.
 UPDATE ranks SET permissions = json_insert(permissions, '$[#]', 'manage_operations')
 WHERE id = 'officer';

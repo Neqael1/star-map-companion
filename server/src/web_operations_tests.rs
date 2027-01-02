@@ -179,6 +179,10 @@ async fn an_operation_is_planned_and_signed_up_for_as_agreed() {
     let refused = community.call(ada, "PUT", &of(&made, ""), edit).await;
     refused.is_error(409, "operation_changed");
 
+    let refused = community
+        .call(ada, "DELETE", &of(&made, ""), Value::Null)
+        .await;
+    refused.is_error(409, "operation_open");
     let cancelled = community
         .get_done(ada, "PUT", &of(&made, "/cancel"), Value::Null)
         .await;
@@ -186,6 +190,25 @@ async fn an_operation_is_planned_and_signed_up_for_as_agreed() {
     let path = of(&made, "/signup");
     let refused = community.call(bo, "PUT", &path, going(&made)).await;
     refused.is_error(409, "operation_over");
+
+    let refused = community
+        .call(bo, "DELETE", &of(&made, ""), Value::Null)
+        .await;
+    refused.is_error(403, "not_allowed");
+    let removed = community
+        .call(ada, "DELETE", &of(&made, ""), Value::Null)
+        .await;
+
+    assert_eq!(
+        (removed.status, &*removed.text),
+        (StatusCode::NO_CONTENT, "")
+    );
+    for method in ["GET", "DELETE"] {
+        let answer = community
+            .call(ada, method, &of(&made, ""), Value::Null)
+            .await;
+        answer.is_error(404, "not_found");
+    }
 
     for (method, path) in [
         ("GET", "/v1/operations/nothing"),
@@ -204,6 +227,7 @@ async fn an_operation_is_planned_and_signed_up_for_as_agreed() {
     for (method, path) in [
         ("GET", "/v1/operations".to_owned()),
         ("GET", of(&made, "")),
+        ("DELETE", of(&made, "")),
         ("POST", "/v1/operations".to_owned()),
         ("PUT", of(&made, "/signup")),
         ("DELETE", of(&made, "/signup")),
@@ -251,11 +275,12 @@ async fn only_our_own_page_may_change_operations_from_a_browser() {
     for (method, path, body) in [
         ("PUT", path.clone(), going(&made)),
         ("PUT", of(&made, "/cancel"), Value::Null),
+        ("DELETE", of(&made, ""), Value::Null),
     ] {
         let refused = send(&theirs, method, &path, body.clone()).await;
         assert!(!refused.status.is_success(), "{path}: {}", refused.text);
         let done = send(&ours, method, &path, body).await;
-        assert_eq!(done.status, StatusCode::OK, "{path}: {}", done.text);
+        assert!(done.status.is_success(), "{path}: {}", done.text);
     }
 }
 

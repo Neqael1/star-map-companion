@@ -16,7 +16,10 @@ pub fn routes() -> Router<Arc<App>> {
         )
         .route(
             "/v1/operations/{id}",
-            put(edit).layer(limit()).get(operation),
+            put(edit)
+                .layer(limit())
+                .get(operation)
+                .delete(delete_operation),
         )
         .route("/v1/operations/{id}/cancel", put(cancel))
         .route("/v1/operations/{id}/signup", put(sign_up).delete(take_back))
@@ -109,6 +112,18 @@ async fn cancel(
     })
     .await
     .map(Json)
+}
+
+async fn delete_operation(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Id(id): Id,
+) -> Result<StatusCode, Problem> {
+    with(&app, caller, move |database, by, now| {
+        database.delete_operation(by, &id, now)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn sign_up(

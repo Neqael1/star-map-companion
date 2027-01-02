@@ -847,7 +847,3 @@ impl Database {
         Ok(shown)
     }
 }
-
-#[cfg(test)]
-#[path = "../store_operations_tests.rs"]
-mod tests;

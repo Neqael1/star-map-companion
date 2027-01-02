@@ -879,6 +879,8 @@ fn backups_let_nobody_in() {
 mod feedback;
 #[path = "store_hauls_tests.rs"]
 mod hauls;
+#[path = "store_operations_tests.rs"]
+mod operations;
 #[path = "store_private_tests.rs"]
 mod private;
 

@@ -1227,6 +1227,8 @@ mod feedback;
 mod hauls;
 #[path = "web_live_tests.rs"]
 mod live;
+#[path = "web_operations_tests.rs"]
+mod operations;
 #[path = "web_party_tests.rs"]
 mod party;
 #[path = "web_portal_tests.rs"]

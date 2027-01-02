@@ -443,11 +443,12 @@ At the address of your server, members can sign in with any browser and do what 
 rank allows, without the app:
 
 - everyone: see the members and ranks, look at the [hauls](#hauls), claim parts of them and
-  mark stops as done, offer seats in a [crew](#crews) or take one, sign out, and delete their
-  own account. With a private account also change the password
+  mark stops as done, offer seats in a [crew](#crews) or take one, sign up for
+  [operations](#operations), sign out, and delete their own account. With a private account
+  also change the password
 - everyone, for hauls they posted: close them and free their parts
 - with the permission for it: make invites, remove members, give ranks, read the
-  activity, close hauls of others and free parts of them
+  activity, close hauls of others and free parts of them, plan operations
 - owners: all of that, change ranks and owners, and help members who forgot their
   password
 

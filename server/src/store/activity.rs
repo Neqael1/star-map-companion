@@ -85,6 +85,10 @@ pub enum Event<'a> {
     OperationCancelled {
         title: &'a str,
     },
+    /// Taken from the list, once it was cancelled or over.
+    OperationDeleted {
+        title: &'a str,
+    },
     /// Somebody else's.
     SignupRemoved {
         title: &'a str,

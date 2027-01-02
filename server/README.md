@@ -248,7 +248,7 @@ ranks, rename and order them, and choose what each allows:
 | Give ranks | Give members with a lower rank another one, as long as that is also below one's own and allows nothing one's own doesn't. |
 | Read activity | See what was done, by whom and to whom. |
 | Manage hauls | Close [hauls](#hauls) that others posted, and free parts of them that others have. |
-| Manage operations | Plan [operations](#operations), change and cancel those of others, and remove sign-ups. |
+| Manage operations | Plan [operations](#operations), change, cancel and remove those of others, and remove sign-ups. |
 
 The order matters: nobody can act on a member with the same rank or a higher one,
 or on themselves. A permission on the lowest rank to remove members or give ranks
@@ -265,13 +265,13 @@ deleted or moved. When you delete another rank, its members get the lowest one.
 When somebody may no longer invite people, because their rank changed or they
 stepped down as an owner, the invite links they made stop working.
 
-The **activity log** says who joined and with whose invite, who was removed or let
-back in, which invites and links for a new password were made, what changed about
-ranks and owners, who posted a [haul](#hauls), who closed one of somebody else or freed
-somebody else's part, and who created, changed or cancelled an [operation](#operations) or
-removed somebody else's sign-up. Entries are kept for 90 days, and only the newest 20,000. A member can
-cause at most 300 of them a day, which makes it hard to push out what they did.
-Owners have no such limit. Joining and leaving don't count, but only the newest
+The **activity log** says who joined and with whose invite, who was removed or let back in,
+which invites and links for a new password were made, what changed about ranks and owners, who
+posted a [haul](#hauls), who closed one of somebody else or freed somebody else's part, and who
+created, changed, cancelled or deleted an [operation](#operations) or removed somebody else's
+sign-up. Entries are kept for 90 days, and only the newest 20,000. A member can cause at most
+300 of them a day, which makes it hard to push out what they did. Owners have no such limit.
+Joining and leaving don't count, but only the newest
 5,000 of those are kept, so they can't push out the rest. The same goes for the newest 5,000
 hauls posted. When somebody
 deletes their account or is let back in after a removal, their name disappears from
@@ -415,8 +415,9 @@ page that shows operations.
 
 - Every member sees all operations and who signed up for them, and may sign up. Who may
   **manage operations** creates them, changes and cancels any, and removes sign-ups. Officers
-  get that permission at the update. Whoever created one may go on doing all of that to it,
-  also after losing the permission.
+  get that permission at the update, and so do ranks above Officer that already allow all it
+  does. Whoever created one may go on doing all of that to it, also after losing the
+  permission.
 - Whoever is going after the places of a role are taken is on its **reserve** list, in the
   order in which they joined it, and moves up when somebody leaves or places are added.
   Changing the ship, or saying that a new time is still fine, keeps one's turn. Another role,
@@ -427,12 +428,15 @@ page that shows operations.
   about it can be changed any more. It is deleted 90 days after its planned end, or earlier
   if there are more than 50 past ones from the same member, 100 from members who are gone,
   or 1,000 in all. The app lists the newest 50 past ones.
+- Whoever may cancel an operation can also remove a cancelled or past one from the list, with
+  its sign-ups and for good. One that is neither has to be cancelled first.
 - There can be 100 operations that aren't over, 20 of each member, with 1 to 12 roles each.
-  Cancelled ones count until their planned end. One can start up to 366 days ahead.
+  Cancelled ones count until their planned end, or until they are removed. One can start up to
+  366 days ahead.
 - Everybody can create 10 in a row and then one a minute, and change something about
   operations, sign-ups included, 60 times in a row and then once every two seconds. What is
-  created, changed, cancelled or removed also counts towards the 300 entries a day in the
-  activity log.
+  created, changed, cancelled, deleted or removed also counts towards the 300 entries a day in
+  the activity log.
 - Apps are told after about two seconds that something about operations has changed.
 - The server does nothing with operations outside itself: nothing is posted to Discord or
   anywhere else, and it takes nothing from the game.
@@ -692,10 +696,12 @@ more, at least for now. It changes nothing in the database either.
 With version 0.11.0, members can form [crews](#crews) for parts of hauls. It changes the database,
 so the update makes a backup first, and an older version needs that backup to go back.
 
-With version 0.12.0, members can sign up for [operations](#operations), and the rank **Officer**
-also gets the permission to manage them, just as with hauls in 0.6.0. It changes the database,
-so the update makes a backup first. Apps from before don't show operations and otherwise work as
-they did. Their activity log says of the new entries that they can't describe them.
+With version 0.12.0, members can sign up for [operations](#operations), and the rank
+**Officer** also gets the permission to manage them, just as with hauls in 0.6.0. So does a
+rank above Officer that already allows everything Officer does, so that it can go on giving
+that rank. It changes the database, so the update makes a backup first. Apps from before don't
+show operations and otherwise work as they did. Their activity log says of the new entries that
+they can't describe them.
 
 ## Backups
 
@@ -787,7 +793,7 @@ After a restore:
 | For removed players: the Discord ID if they had one, the name, the random account ID and the day they were removed | to keep them from joining again, and to list them for owners and members who may remove others | they are let back in |
 | Hauls: what the player who posted it wrote and chose to share (title, note, places, cargo, boxes, the game's ID of the contract), when it was posted and closed, the random account IDs of who posted it and who has which part, how many seats a part has, and which stops are done | shown with names to all members | 30 days after it is closed, or until there are 50 newer closed ones from the same player, 100 from players who are gone, or 1,000 in all. The ID of a player who deletes their account or is removed is wiped at once |
 | Crews: the random account IDs of who took a seat in a part of a haul, what they do there, when they joined and whether the holder removed them | shown with names to all members, but who was removed to nobody | they leave, the part is given back or freed, the haul is deleted, or their account or the holder's is deleted or removed |
-| Operations: the title, description, place, time and length, roles and their places, when one was cancelled, and the random account ID of who created it | shown with names to all members | 90 days after its planned end, or until there are 50 newer past ones from the same player, 100 from players who are gone, or 1,000 in all. The ID of a player who deletes their account or is removed is wiped at once |
+| Operations: the title, description, place, time and length, roles and their places, when one was cancelled, and the random account ID of who created it | shown with names to all members | it is removed from the list, 90 days after its planned end, or until there are 50 newer past ones from the same player, 100 from players who are gone, or 1,000 in all. The ID of a player who deletes their account or is removed is wiped at once |
 | Sign-ups: the random account ID, the answer, the role, the ship if they named one, the start it was given for and the order of joining | shown with names to all members | they take it back or it is removed, the operation is deleted, or their account is deleted or removed |
 | Activity log: what was done and when, with the random account IDs of who did it and to whom, and the titles of hauls and operations | shown with names to owners and to members who may see the log | 90 days, or 20,000 newer entries. The ID of a player who deletes their account or is let back in is wiped at once |
 | Feedback reports: the random ID of each, the random account ID of who sent it, when, and whether it arrived. Nothing of what is in it | to pass none on twice, and for the limit of each member | 30 days, or the account is deleted. If a report is still on its way then, its ID and times stay without the account until it has arrived, for 30 days at most |

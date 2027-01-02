@@ -20,6 +20,7 @@ pub enum Problem {
     HaulChanged,
     OperationOver,
     OperationChanged,
+    OperationOpen,
     SeatsTaken,
     NoSeat,
     OwnPart,
@@ -109,6 +110,7 @@ impl Problem {
                 "operation_changed",
                 "This operation has just been changed. Look at it again first.",
             ),
+            Self::OperationOpen => (StatusCode::CONFLICT, "operation_open", "Cancel it first."),
             Self::SeatsTaken => (
                 StatusCode::CONFLICT,
                 "seats_taken",

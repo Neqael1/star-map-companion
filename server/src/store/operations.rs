@@ -184,8 +184,13 @@ fn find(connection: &Connection, id: &str) -> Result<Found, Problem> {
 }
 
 impl Found {
+    /// Cancelled, or its planned end has passed.
+    fn is_over(&self, now: u64) -> bool {
+        self.is_cancelled || self.ends_at <= now
+    }
+
     fn need_open(&self, now: u64) -> Result<(), Problem> {
-        if self.is_cancelled || self.ends_at <= now {
+        if self.is_over(now) {
             return Err(Problem::OperationOver);
         }
         Ok(())
@@ -629,12 +634,14 @@ impl Database {
         })?;
         if theirs >= COMING_EACH {
             return Err(Problem::NotAllowed(
-                "You already have 20 operations that aren't over. Wait until one of them is.",
+                "You already have 20 operations that aren't over. Wait until one of them is, or \
+                 cancel one and remove it from the list.",
             ));
         }
         if coming >= COMING {
             return Err(Problem::NotAllowed(
-                "This community already has 100 operations that aren't over.",
+                "This community already has 100 operations that aren't over. Cancelled ones can \
+                 be removed to make room.",
             ));
         }
         let title = &new.plan.title;
@@ -744,6 +751,26 @@ impl Database {
         let shown = show(&change, id, &by, now)?;
         change.commit()?;
         Ok(shown)
+    }
+
+    /// Take a cancelled or past operation from the list, with its sign-ups and
+    /// for good. That frees its place in the limits.
+    pub fn delete_operation(&mut self, by: &str, id: &str, now: u64) -> Result<(), Problem> {
+        let change = begin(&mut self.connection)?;
+        let by = reader(&change, by)?;
+        let found = find(&change, id)?;
+        found.need_manager(&by)?;
+        if !found.is_over(now) {
+            return Err(Problem::OperationOpen);
+        }
+        let title = &found.title;
+        let event = Event::OperationDeleted { title };
+        activity::record_by(&change, now, event, &by, None)?;
+        self.operation_allowances.change(&by, now)?;
+        // Its roles and sign-ups go with it.
+        change.execute("DELETE FROM operations WHERE number = ?1", [found.number])?;
+        raise_revision(&change)?;
+        Ok(change.commit()?)
     }
 
     /// Give or change one's answer.

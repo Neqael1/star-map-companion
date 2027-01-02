@@ -533,7 +533,9 @@ fn each_member_has_twenty_operations_and_all_together_a_hundred() {
     let refused = try_make(&mut database, owner, "more", later);
     let is = |limit: &str, result: &Result<(Operation, bool), Problem>| matches!(result, Err(Problem::NotAllowed(told)) if told.contains(limit));
     assert!(is("You already have 20", &refused), "{refused:?}");
+    assert!(is("remove it", &refused), "{refused:?}");
     let refused = try_make(&mut database, &planners[5], "more", later);
+    assert!(is("can be removed", &refused), "{refused:?}");
     assert!(is("already has 100", &refused), "{refused:?}");
     // Asking for one of them again is no new one.
     let (again, is_new) = try_make(&mut database, owner, "k0", later).unwrap();
@@ -546,9 +548,125 @@ fn each_member_has_twenty_operations_and_all_together_a_hundred() {
     database.cancel_operation(owner, id(&first), later).unwrap();
     let refused = try_make(&mut database, owner, "more", later);
     assert!(is("You already have 20", &refused), "{refused:?}");
+    // Removing it frees its place at once, in both limits.
+    database.delete_operation(owner, id(&first), later).unwrap();
+    assert_eq!(code(try_make(&mut database, owner, "more", later)), "ok");
+    let refused = try_make(&mut database, &planners[5], "more", later);
+    assert!(is("already has 100", &refused), "{refused:?}");
+    // One that is over no longer counts anyway.
     let after = START + 2 * HOUR;
-    let new = new("more", plan(after + HOUR, &[("A", None)]));
+    let new = new("later", plan(after + HOUR, &[("A", None)]));
     assert_eq!(code(database.create_operation(owner, new, after)), "ok");
+}
+
+#[test]
+fn only_what_is_cancelled_or_over_can_be_removed() {
+    let folder = Folder::new();
+    let mut database = open(&folder);
+    let [owner, officer, member] = members(&mut database);
+    database
+        .give_rank(&owner, &officer, "officer", NOW)
+        .unwrap();
+    let cancelled = make(&mut database, &officer, "c", &[("Gunners", None)]);
+    let over = make(&mut database, &officer, "o", &[("Gunners", None)]);
+    let other = make(&mut database, &owner, "x", &[("Gunners", None)]);
+    for operation in [&cancelled, &over, &other] {
+        going(&mut database, &member, operation, 0);
+    }
+    let end = START + 2 * HOUR;
+    let refused = database.delete_operation(&owner, id(&over), end - 1);
+    assert_eq!(code(refused), "operation_open");
+    database
+        .cancel_operation(&officer, id(&cancelled), NOW)
+        .unwrap();
+    // Neither by who merely signed up, nor by who has lost the permission and
+    // didn't create it.
+    database.give_rank(&owner, &officer, "member", NOW).unwrap();
+    for (by, operation) in [(&member, &cancelled), (&officer, &other)] {
+        let refused = database.delete_operation(by, id(operation), end);
+        assert_eq!(code(refused), "not_allowed");
+    }
+    let revision = database.operation_revision().unwrap();
+    // The creator without the permission, and who may manage all.
+    database
+        .delete_operation(&officer, id(&cancelled), NOW)
+        .unwrap();
+    database.delete_operation(&owner, id(&over), end).unwrap();
+    assert_eq!(database.operation_revision().unwrap(), revision + 2);
+    for operation in [&cancelled, &over] {
+        let gone = database.operation(&owner, id(operation), NOW);
+        assert_eq!(code(gone), "not_found");
+        let again = database.delete_operation(&owner, id(operation), end);
+        assert_eq!(code(again), "not_found");
+    }
+    for table in ["operation_roles", "operation_signups"] {
+        let query = format!("SELECT count(*) FROM {table}");
+        assert_eq!(column::<u32>(&database, &query), [1], "{table}");
+    }
+    let logged: Vec<String> = column(
+        &database,
+        "SELECT detail ->> 'title' FROM activity WHERE kind = 'operation_deleted'",
+    );
+    assert_eq!(logged, ["Salvage night"; 2]);
+    // Nothing is left of it, so the same key makes a new one.
+    database
+        .give_rank(&owner, &officer, "officer", NOW)
+        .unwrap();
+    let again = make(&mut database, &officer, "c", &[("Gunners", None)]);
+    assert_ne!(again["id"], cancelled["id"]);
+}
+
+#[test]
+fn whoever_could_give_officer_before_the_update_still_can() {
+    let all = r#"["invite","remove_members","assign_ranks","view_log","manage_hauls"]"#;
+    let fewer = r#"["invite","remove_members","assign_ranks","view_log"]"#;
+    for (change, granted) in [
+        // As it was made.
+        ("", &["captain", "officer"][..]),
+        (
+            "UPDATE ranks SET name = 'Quartermaster' WHERE id = 'officer'",
+            &["captain", "officer"],
+        ),
+        // All ranks allow what this one does, but not all can give it.
+        (
+            "UPDATE ranks SET permissions = '[]' WHERE id = 'officer'",
+            &["captain", "major", "officer"],
+        ),
+        // Nothing to give any more.
+        ("DELETE FROM ranks WHERE id = 'officer'", &[]),
+    ] {
+        let folder = Folder::new();
+        let mut old = open_version(&folder, 7);
+        let [owner, captain, member] = members(&mut old);
+        // From the top: one that can't give ranks, one above that lacks something, one above that allows
+        // all of it, Officer, and one below that does too.
+        old.connection
+            .execute_batch(&format!(
+                "UPDATE ranks SET position = 2 WHERE id = 'officer';
+                 INSERT INTO ranks VALUES ('herald', 'Herald', '[\"invite\"]', 5),
+                     ('major', 'Major', '{fewer}', 4),
+                     ('captain', 'Captain', '{all}', 3), ('cadet', 'Cadet', '{all}', 1);
+                 UPDATE accounts SET rank = 'captain' WHERE id = '{captain}';
+                 {change};"
+            ))
+            .unwrap();
+        drop(old);
+
+        let mut database = open(&folder);
+        let found: Vec<String> = column(
+            &database,
+            "SELECT id FROM ranks WHERE permissions LIKE '%manage_operations%' ORDER BY id",
+        );
+        assert_eq!(found, granted, "{change}");
+        if !granted.is_empty() {
+            let given = database.give_rank(&captain, &member, "officer", NOW);
+            assert_eq!(code(given), "ok", "{change}");
+        }
+        assert_eq!(
+            database.ranks(&owner).unwrap().len(),
+            6 - usize::from(granted.is_empty())
+        );
+    }
 }
 
 #[test]
@@ -694,12 +812,13 @@ fn nothing_points_to_whoever_is_gone() {
 #[test]
 fn a_database_from_0_11_0_gets_operations() {
     for (change, expected) in [
-        ("", true),
+        ("", &["officer"][..]),
+        // The rank above allows all that this one does, but can't give ranks.
         (
             "UPDATE ranks SET name = 'Chief', permissions = '[]' WHERE id = 'officer'",
-            true,
+            &["officer"],
         ),
-        ("DELETE FROM ranks WHERE id = 'officer'", false),
+        ("DELETE FROM ranks WHERE id = 'officer'", &[]),
     ] {
         let folder = Folder::new();
         let mut old = open_version(&folder, 7);
@@ -719,9 +838,9 @@ fn a_database_from_0_11_0_gets_operations() {
         assert_eq!(made, ["community-2026-12-27-120000-before-v8.db"]);
         let granted: Vec<String> = column(
             &database,
-            "SELECT id FROM ranks WHERE permissions LIKE '%manage_operations%'",
+            "SELECT id FROM ranks WHERE permissions LIKE '%manage_operations%' ORDER BY id",
         );
-        assert_eq!(granted, ["officer"][..usize::from(expected)], "{change}");
+        assert_eq!(granted, expected, "{change}");
         let titles: Vec<String> = column(&database, "SELECT title FROM hauls");
         assert_eq!(titles, ["Kept"]);
         let listed = serde_json::to_value(database.operations(&bo, NOW).unwrap()).unwrap();

@@ -14,7 +14,7 @@ use std::{
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path},
-    http::Method,
+    http::{Method, StatusCode},
     routing::{delete, get, put},
 };
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,9 @@ use super::{
 };
 use crate::feedback::words::Community as Private;
 
+/// How old a list may get while the page asks, even without news. The server's
+/// clock may have been set right since, and that is no news.
+const STALE: Duration = Duration::from_secs(10 * 60);
 /// What the server takes in one request.
 const REQUEST_LIMIT: usize = 64 * 1024;
 /// Several times what the server has room for. Cancelled ones are listed until
@@ -115,8 +118,9 @@ struct Operation {
     summary: Summary,
     description: Option<String>,
     signups: Vec<Signup>,
-    /// None of the page's business.
-    #[serde(default, skip_serializing)]
+    /// Another one after a restore, so that the page doesn't take what it knew
+    /// before for what is so now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     epoch: Option<String>,
     /// The server's time when it answered, and for the page when the companion
     /// does.
@@ -339,8 +343,11 @@ impl Clock {
 struct Data {
     /// Whom it is for, so that nobody else is ever shown it.
     key: Option<Key>,
-    /// The last live connection that was noticed.
+    /// The last live connection that was noticed, and whether it still held.
     stream: u64,
+    connected: bool,
+    /// When it was lost, until the server has been asked since.
+    lost: Option<Instant>,
     phase: Phase,
     list: Option<List>,
     clock: Option<Clock>,
@@ -378,8 +385,13 @@ impl Data {
     /// Note what the live connection says.
     fn hear(&mut self, heard: Option<Heard>) {
         let Some(heard) = heard else {
+            if std::mem::take(&mut self.connected) {
+                self.lost = Some(Instant::now());
+            }
             return;
         };
+        self.connected = true;
+        self.lost = None;
         if heard.stream != self.stream {
             // Whatever went wrong before, it may work now.
             self.stream = heard.stream;
@@ -402,9 +414,19 @@ impl Data {
         }
     }
 
+    /// The server is about to be asked for the list.
+    fn begin(&mut self) {
+        self.dirty = false;
+        self.lost = None;
+        self.fresh.clear();
+    }
+
     /// Whether the server has to be asked for the list.
     fn due(&self, heard: Option<Heard>) -> Due {
-        let now = Instant::now();
+        self.due_at(heard, Instant::now())
+    }
+
+    fn due_at(&self, heard: Option<Heard>, now: Instant) -> Due {
         let Some(asked) = self.asked.filter(|at| now.duration_since(*at) < INTEREST) else {
             return Due::Never;
         };
@@ -426,12 +448,18 @@ impl Data {
                         || Some(&list.epoch) != self.epoch.as_ref()
                 });
                 if !self.dirty && self.phase == Phase::Ready {
-                    if !behind {
+                    let is_stale = self.tried.is_some_and(|tried| now >= tried + STALE);
+                    if !behind && !is_stale {
                         return Due::Never;
                     }
                     // Many players can change something at the same time.
                     at = at.max(self.tried.map(|tried| tried + NEWS_EVERY));
                 }
+            }
+            // Once soon after the connection is lost, so that the page doesn't
+            // take the list for current for long.
+            None if self.lost.is_some() && !self.dirty => {
+                at = at.max(self.lost.map(|lost| lost + NEWS_EVERY));
             }
             None => {
                 if let Some(tried) = self.tried.filter(|_| !self.dirty) {
@@ -560,6 +588,8 @@ struct Shown {
     /// The server's time now. `None` until it has said it.
     now: Option<u64>,
     revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epoch: Option<String>,
     upcoming: Vec<Summary>,
     past: Vec<Summary>,
 }
@@ -639,8 +669,7 @@ impl Community {
                 Due::At(at) => return Some(at),
                 Due::Never => return None,
             }
-            data.dirty = false;
-            data.fresh.clear();
+            data.begin();
         }
         let path = "/v1/operations";
         let asking = request(&key.address, Method::GET, path, Some(key), None);
@@ -710,6 +739,7 @@ impl Community {
             manage: false,
             now: None,
             revision: None,
+            epoch: None,
             upcoming: Vec::new(),
             past: Vec::new(),
         };
@@ -736,6 +766,7 @@ impl Community {
         if let Some(list) = &mut data.list {
             list.close(shown.now.unwrap_or(list.now));
             shown.revision = Some(list.revision);
+            shown.epoch = Some(list.epoch.clone());
             shown.upcoming.clone_from(&list.upcoming);
             shown.past.clone_from(&list.past);
         }
@@ -825,6 +856,25 @@ impl Community {
         }
         answer
     }
+
+    /// Delete an operation that is cancelled or over.
+    async fn delete_operation(&self, id: &str) -> Result<(), Trouble> {
+        let key = self.key_or_trouble().await?;
+        let path = format!("/v1/operations/{id}");
+        let answer = self.act_with(&key, Method::DELETE, &path, None).await;
+        if let Some(mut data) = self.operations_for(&key) {
+            if answer
+                .as_ref()
+                .err()
+                .is_none_or(|it| it.code() == "not_found")
+            {
+                data.forget(id);
+            }
+            data.dirty = true;
+        }
+        self.0.operations.wake();
+        answer.map(|_| ())
+    }
 }
 
 pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
@@ -836,7 +886,10 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
         )
         .route(
             "/api/community/operations/{id}",
-            get(read_operation).put(change_operation).layer(limit()),
+            get(read_operation)
+                .put(change_operation)
+                .delete(delete_operation)
+                .layer(limit()),
         )
         .route(
             "/api/community/operations/{id}/cancel",
@@ -952,6 +1005,16 @@ async fn change_operation(
     known_ids(&[&id])?;
     let body = fits(json!(edit))?;
     pass_on(community, Method::PUT, Some(id), String::new(), Some(body)).await
+}
+
+async fn delete_operation(
+    Extension(community): Extension<Community>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    known_ids(&[&id])?;
+    let work = async move { community.delete_operation(&id).await };
+    finish_or_trouble(work).await.map_err(refuse)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn cancel_operation(
@@ -1130,5 +1193,70 @@ mod tests {
         assert!(data.due(heard(1, Some(5))) == Due::At(now + NEWS_EVERY));
         data.dirty = true;
         assert!(data.due(heard(1, Some(6))) == Due::Now, "the player did it");
+    }
+
+    /// A list that has just come over the first live connection.
+    fn ready(now: Instant) -> Data {
+        let mut data = Data {
+            asked: Some(now),
+            tried: Some(now),
+            phase: Phase::Ready,
+            ..Data::default()
+        };
+        data.hear(Some(connection()));
+        data.take(listing(Vec::new()));
+        data.answered = Some((1, 5));
+        data
+    }
+
+    fn connection() -> Heard {
+        Heard {
+            stream: 1,
+            hauls: None,
+            operations: Some(5),
+        }
+    }
+
+    #[test]
+    fn a_list_without_news_is_asked_for_again_when_it_is_old() {
+        let now = Instant::now();
+        let mut data = ready(now);
+        let later = now + STALE;
+        data.asked = Some(later);
+        let heard = Some(connection());
+        let just_before = later - Duration::from_millis(1);
+        assert!(data.due_at(heard, just_before) == Due::Never);
+        assert!(data.due_at(heard, later) == Due::Now);
+        // Only while the page asks.
+        assert!(data.due_at(heard, later + INTEREST) == Due::Never);
+        // The new answer brings the server's clock with it.
+        let mut list = listing(Vec::new());
+        list.now = 3 * 3_600_000;
+        data.take(list);
+        assert!(data.clock.unwrap().now() >= 3 * 3_600_000);
+    }
+
+    #[test]
+    fn a_lost_connection_is_followed_by_one_early_question() {
+        let now = Instant::now();
+        let mut data = ready(now);
+        assert!(data.due_at(None, now) == Due::Never, "nothing was lost yet");
+        data.hear(None);
+        let lost = data.lost.unwrap();
+        // Looking again doesn't put it off.
+        data.hear(None);
+        assert!(data.due_at(None, lost) == Due::At(lost + NEWS_EVERY));
+        assert!(data.due_at(None, lost + NEWS_EVERY) == Due::Now);
+        // Then as usual without a connection.
+        data.begin();
+        data.tried = Some(lost + NEWS_EVERY);
+        data.asked = Some(lost + NEWS_EVERY * 2);
+        let next = Due::At(lost + NEWS_EVERY + ASK_EVERY);
+        assert!(data.due_at(None, lost + NEWS_EVERY * 2) == next);
+        // A connection that is back ends it too.
+        data.hear(Some(connection()));
+        data.hear(None);
+        data.hear(Some(connection()));
+        assert!(data.lost.is_none());
     }
 }

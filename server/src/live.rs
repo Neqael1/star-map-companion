@@ -1,6 +1,6 @@
 //! The live connection: a stream that tells a member who is online, how their
-//! party is doing, that there is something new about hauls and which of theirs
-//! have a party, as soon as that changes.
+//! party is doing, that there is something new about hauls or operations and
+//! which of their hauls have a party, as soon as that changes.
 //!
 //! All of it is in memory only and gone when the server stops. Who appears
 //! offline must not be given away, not even by a stream that says something at
@@ -60,7 +60,7 @@ const STREAMS: usize = if cfg!(test) { 40 } else { 400 };
 const PING: Duration = Duration::from_secs(25);
 /// What changes within this time is told together.
 const TOGETHER: Duration = Duration::from_millis(300);
-/// The same for ships, places and hauls alone. They change often, and each time
+/// The same for ships, places, hauls and operations alone. They change often, and each time
 /// whoever is concerned is told everything, over a connection that may be
 /// somebody's home.
 const MOST_TOGETHER: Duration = Duration::from_secs(2);
@@ -111,6 +111,11 @@ impl Live {
     }
 
     #[cfg(test)]
+    pub fn operations(&self) -> u64 {
+        self.hub().operations()
+    }
+
+    #[cfg(test)]
     pub fn changes(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
@@ -155,6 +160,20 @@ impl Live {
         }
     }
 
+    /// Tell how many changes of operations there have been, which everybody may
+    /// know. What can't be read now is told with the next change.
+    pub fn follow_operations(&self, database: &Database) {
+        let revision = database.operation_revision().unwrap_or_default();
+        {
+            let mut hub = self.hub();
+            if revision <= hub.operations() {
+                return;
+            }
+            hub.tell_operations(revision);
+        }
+        self.changed.send_replace(());
+    }
+
     /// Notice for as long as the server runs who has been gone for too long.
     pub async fn keep(self: Arc<Self>) {
         let mut changed = self.changed.subscribe();
@@ -190,6 +209,7 @@ impl Live {
     /// stream can open meanwhile with a session that is just ending.
     pub fn follow_changes(&self, database: &mut Database) {
         self.follow_hauls(database);
+        self.follow_operations(database);
         let new_password = database.take_new_password();
         let (accounts, sessions, has_parties) = {
             let hub = self.hub();
@@ -352,7 +372,7 @@ async fn follow(app: Arc<App>, caller: Caller, mut watching: Watching, lines: mp
 }
 
 /// Something is new since the reader was told: wait for what else is. Not for
-/// long, unless it is only about where others are or about hauls.
+/// long, unless it is only about where others are or about hauls and operations.
 async fn gather(
     live: &Live,
     account: &str,

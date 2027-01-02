@@ -179,9 +179,9 @@ fn a_community_of_version_2_or_3_goes_on_with_everything_it_had() {
         let version: usize = (database.connection)
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, MIGRATIONS.len());
         let made = backups(&folder);
-        assert!(made.last().unwrap().ends_with("-before-v7.db"), "{made:?}");
+        assert!(made.last().unwrap().ends_with("-before-v8.db"), "{made:?}");
         // Everybody is still signed in, and can be seen until they choose not to.
         assert_eq!(database.session(&token, NOW).unwrap().id, "a1");
         assert!(database.is_visible("a1").unwrap());

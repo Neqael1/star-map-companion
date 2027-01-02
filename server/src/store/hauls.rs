@@ -9,10 +9,7 @@
 
 mod posted;
 
-use std::{
-    collections::{HashMap, HashSet},
-    time::{Duration, Instant},
-};
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -24,11 +21,7 @@ use super::{
     activity::{self, Event},
     begin, names, reader,
 };
-use crate::{
-    limits::{Buckets, Rate},
-    problem::Problem,
-    secrets::{self, Hash},
-};
+use crate::{problem::Problem, secrets};
 
 const OPEN: u32 = 200;
 const OPEN_EACH: u32 = 10;
@@ -50,58 +43,6 @@ const FREE_SHOWN: usize = 500;
 /// Of those, of one poster, so that nobody crowds out the others.
 const FREE_SHOWN_EACH: usize = 100;
 const FREE_BYTES: usize = 2 * 1024 * 1024;
-
-const POSTS: Rate = Rate {
-    burst: 10.0,
-    per_second: 1.0 / 60.0,
-};
-const CHANGES: Rate = Rate {
-    burst: 60.0,
-    per_second: 1.0 / 2.0,
-};
-/// Accounts whose allowance is remembered.
-const REMEMBERED: usize = 10_000;
-
-/// How often each account may change something. Only what changes something
-/// counts, so asking again after a lost answer is free.
-pub struct Allowances {
-    /// What the times given here are counted from. It has no other meaning.
-    start: Instant,
-    posts: Buckets<Hash>,
-    changes: Buckets<Hash>,
-}
-
-impl Allowances {
-    pub fn new() -> Self {
-        Self {
-            start: Instant::now(),
-            posts: Buckets::new(POSTS, REMEMBERED),
-            changes: Buckets::new(CHANGES, REMEMBERED),
-        }
-    }
-
-    fn at(&self, now: u64) -> Instant {
-        self.start + Duration::from_millis(now)
-    }
-
-    fn post(&mut self, by: &Account, now: u64) -> Result<(), Problem> {
-        let at = self.at(now);
-        let taken = self.posts.take(secrets::hash(&by.id), at);
-        taken.map_err(Problem::RateLimited)
-    }
-
-    fn change(&mut self, by: &Account, now: u64) -> Result<(), Problem> {
-        let at = self.at(now);
-        let taken = self.changes.take(secrets::hash(&by.id), at);
-        taken.map_err(Problem::RateLimited)
-    }
-
-    fn tidy(&mut self, now: u64) {
-        let at = self.at(now);
-        self.posts.forget_quiet(at);
-        self.changes.forget_quiet(at);
-    }
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -290,7 +231,7 @@ fn read<T: serde::de::DeserializeOwned>(row: &Row, column: usize) -> rusqlite::R
     })
 }
 
-fn person(id: Option<String>, names: &HashMap<String, String>) -> Option<Person> {
+pub(super) fn person(id: Option<String>, names: &HashMap<String, String>) -> Option<Person> {
     let id = id?;
     let name = names.get(&id)?.clone();
     Some(Person { id, name })

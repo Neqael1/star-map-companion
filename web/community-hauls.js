@@ -224,7 +224,7 @@ export function createNewsQueue({ free, show, hide }) {
 }
 
 /** Something that this device remembers, also in its other tabs and after a reload. Without storage, only this page does. */
-function kept(storage, key, otherwise) {
+export function kept(storage, key, otherwise) {
   let last = otherwise;
   return {
     read() {

@@ -1,12 +1,17 @@
 // The Community window: signing in to an invite-only server, and its members, invites, ranks and activity.
-import { createCommunityHauls, hasHauls, withHauls } from "./community-hauls.js";
+import { createCommunityHauls, hasHauls, haulDelay, kept, withHauls } from "./community-hauls.js";
 import { createCommunityLive, withOnline } from "./community-live.js";
 import { createCommunityPanel, sectionsFor } from "./community-panel.js";
 import { rememberError, reportProblem } from "./feedback.js";
+import { eventsText, noteOwn, operationEvents, settle, stillHolds } from "./operation-text.js";
+import { createOperationsPanel, hasOperations, isOperationId, operationFromHash } from "./operations-panel.js";
 
 export * from "./community-panel.js";
 
 const WAIT = { signing_in: 1500, needs_invite: 5000, unreachable: 10_000, signed_in: 30_000 };
+const TOLD_KEY = "star-map-companion-operations-told";
+const TOLD_AGAIN = 60_000; // What only says when there was an answer is written down this often.
+const NEWS_AT_ONCE = 3;
 const UNAFFECTED = "The rest of the app works as usual.";
 
 /** The host an invite link or server address points to, or null when it isn't one yet. */
@@ -70,12 +75,76 @@ export function describe(status) {
   return view;
 }
 
+/** The window's sections, with the one for operations after those for who is online and for hauls. */
+export function withOperations(sections, news) {
+  if (!hasOperations(news)) return sections;
+  if (!sections.length) return ["operations", "account"];
+  const at = Math.max(sections.indexOf("online"), sections.indexOf("hauls")) + 1;
+  return [...sections.slice(0, at), "operations", ...sections.slice(at)];
+}
+
 /**
- * For `locate`, `showPlace` and `onMap`, see createCommunityLive, and for `plan`, `offers` and `storage` createCommunityHauls.
+ * Reminds of operations and tells what is new about them, once on this device: `storage` is what its windows share.
+ * `say({text, holds, said, ids})` says something where the player is, which may be later. `holds` tells whether it is still so.
+ */
+export function createOperationNews({ storage, say }) {
+  const told = kept(storage, TOLD_KEY, null);
+  const telling = new Set(); // What waits to be said, by its key.
+  let news = null;
+  const isSame = (a, b) => JSON.stringify({ ...a, at: 0 }) === JSON.stringify({ ...b, at: 0 });
+  function look() {
+    const before = told.read();
+    const after = operationEvents(before, news);
+    if (!isSame(before, after.told) || after.told.at - before.at > TOLD_AGAIN) told.write(after.told);
+    return after.events;
+  }
+  return {
+    /** After every answer. */
+    heard(next) {
+      news = next;
+      if (next.state !== "ready") return;
+      const events = look().filter(({ key }) => !telling.has(key));
+      if (!events.length) return;
+      const whose = next.server + " " + next.me;
+      const said = new Set();
+      for (const { key } of events) telling.add(key);
+      /** Those that are still so, and that no other window has said meanwhile. */
+      function left() {
+        if (news.server + " " + news.me !== whose) return [];
+        const open = new Set(operationEvents(told.read(), news).events.map(({ key }) => key));
+        return events.filter((event) => (said.has(event.key) || open.has(event.key)) && stillHolds(event, news));
+      }
+      say({
+        text: () => eventsText(left(), news),
+        ids: () => [...new Set(left().map(({ id }) => id))],
+        holds() {
+          const holds = left().length > 0;
+          if (!holds) for (const { key } of events) telling.delete(key);
+          return holds;
+        },
+        said() {
+          const now = left();
+          told.write(now.reduce((all, event) => settle(all, event, news), told.read()));
+          for (const { key } of now) said.add(key);
+          for (const { key } of events) telling.delete(key);
+        },
+      });
+    },
+    /** The player has done something themselves, which is no news. */
+    own(operation, now) {
+      const before = told.read();
+      if (before) told.write(noteOwn(before, operation, now));
+    },
+  };
+}
+
+/**
+ * For `locate`, `showPlace` and `onMap`, see createCommunityLive, and for `plan`, `offers` and `storage` createCommunityHauls. `suggest` has the
+ * names of places() and ships() to choose from for an operation, and `drafts` keeps what is being written in this tab, see createOperationsPanel.
  * `haulsChanged` is told when what can be done with missions changes. Returns the hauls, or null where
  * there are none.
  */
-export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, storage, haulsChanged }) {
+export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, storage, drafts, suggest, haulsChanged }) {
   const $ = (id) => document.getElementById(id);
   const open = $("open-community");
   open.hidden = hidden;
@@ -93,6 +162,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
   let tabOpened = false;
   let section = "online";
   let chosen = null; // The section the player went to, which is shown again the next time.
+  let wanted = null; // One that is to be shown as soon as it is there.
   const say = (id, text) => {
     // Unchanged text stays put, so a screen reader doesn't repeat it at every check.
     if ($(id).textContent !== text) $(id).textContent = text;
@@ -137,7 +207,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
     state.dataset.phase = problem || view?.problem ? "blocked" : "";
     say("community-status", problem || (view ? view.message : "Checking…"));
     $("community-sign-in").hidden = !view?.form;
-    $("community-intro").hidden = $("community-privacy").hidden = $("community-live-privacy").hidden = !view?.intro;
+    $("community-intro").hidden = $("community-privacy").hidden = $("community-live-privacy").hidden = $("community-operations-privacy").hidden = !view?.intro;
     $("community-link-field").hidden = view?.form === "remembered";
     say("community-continue", view?.form === "invite" ? "Continue" : "Sign in");
     showHost();
@@ -146,8 +216,12 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
     if (signInUrl) link.href = signInUrl;
     say("community-open-link", tabOpened ? "Open the sign-in page again" : "Open the sign-in page");
     $("community-cancel").hidden = !view?.cancel;
-    const sections = withHauls(withOnline(view?.sections ?? [], live.news()), view?.account ? hauls.news() : null);
+    const sections = withOperations(withHauls(withOnline(view?.sections ?? [], live.news()), view?.account ? hauls.news() : null), view?.account ? operations.news() : null);
     const tabbed = sections.length > 0;
+    if (sections.includes(wanted)) {
+      section = wanted;
+      wanted = null;
+    }
     if (tabbed && !sections.includes(section)) section = "account";
     $("community-tabs").hidden = !tabbed;
     for (const tab of $("community-tabs").children) {
@@ -170,12 +244,14 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
     $("community-report").hidden = !(problem && fault || ["unreachable", "server_outdated"].includes(status?.state));
     // A server without ranks shows its owner the three lists below the account.
     const signedIn = view?.account && status.state === "signed_in" ? status.account : null;
-    const lists = tabbed ? !["online", "hauls", "account"].includes(section) && section : view?.owner && "all";
+    const lists = tabbed ? !["online", "hauls", "operations", "account"].includes(section) && section : view?.owner && "all";
     const identity = signedIn ? status.server.host + " " + signedIn.id : null;
     // Sharing can be switched off even while the server is out of reach.
     const own = view?.account ? status.account : null;
     live.show({ account: own, identity: own && status.server.host + " " + own.id, open: dialog.open, shown: dialog.open && tabbed && section === "online" });
     hauls.show({ identity: own && status.server.host + " " + own.id, open: dialog.open, shown: dialog.open && tabbed && section === "hauls" });
+    operations.show({ identity: own && status.server.host + " " + own.id, open: dialog.open, shown: dialog.open && tabbed && section === "operations" });
+    drawNews(tabbed && section === "operations");
     panel.show({
       account: signedIn,
       identity,
@@ -230,7 +306,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
   }
 
   /** One action at a time; each answers with the new status. */
-  async function act(work) {
+  async function act(work, leaves = false) {
     if (busy) return;
     busy = true;
     latest += 1;
@@ -240,6 +316,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
     try {
       const next = await work();
       latest += 1;
+      if (leaves) operations.forgetDraft();
       show(next);
     } catch (error) {
       trouble(error);
@@ -273,7 +350,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
     });
   }
 
-  const panel = createCommunityPanel({ root: $("community-panels"), call, recheck: () => check(true), settled: keepFocus, hasHauls: () => hauls.canPost() });
+  const panel = createCommunityPanel({ root: $("community-panels"), call, recheck: () => check(true), settled: keepFocus, hasHauls: () => hauls.canPost(), hasOperations: () => operations.news()?.state === "ready" });
   const hauls = createCommunityHauls({
     root: $("community-hauls"), dialog: $("post-dialog"), call, settled: keepFocus, plan, offers, storage,
     party: {
@@ -313,6 +390,75 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
     },
   });
 
+  /* Operations */
+
+  let lastOperations = null;
+  let windowNews = []; // What was said about them while the window showed something else.
+  const operations = createOperationsPanel({
+    root: $("community-operations"), call, settled: keepFocus, storage: drafts, suggest, recheck: () => check(true), delay: haulDelay,
+    async read() {
+      try {
+        lastOperations = await call("/operations");
+      } catch (error) {
+        // An older app has no operations. One that doesn't answer may be back in a moment, with what was typed still there.
+        lastOperations = "refused" in error || !lastOperations ? null : { ...lastOperations, state: "unreachable", message: "The app doesn't answer right now." };
+      }
+      return lastOperations;
+    },
+    changed: () => status && render(),
+    heard: (news) => {
+      operationNews.heard(news);
+      drawNews();
+    },
+    did: (operation, news) => operationNews.own(operation, news),
+  });
+  const operationNews = createOperationNews({
+    storage,
+    say(item) {
+      if (dialog.open && operations.isShown()) {
+        if (!item.holds()) return;
+        operations.say(item.text());
+        item.said();
+      } else if (dialog.open) {
+        // The message outside the window would only come once it is closed, which is late for a reminder.
+        if (!item.holds()) return;
+        // Its words stay as they are, or a screen reader would say them again each minute.
+        windowNews = [...windowNews, { ...item, text: item.text() }].slice(-NEWS_AT_ONCE);
+        item.said();
+        drawNews();
+      } else {
+        plan.tell({ text: item.text, holds: item.holds, said: item.said, label: "Show", work: () => showOperations(item.ids()) });
+      }
+    },
+  });
+
+  /** What is new, beside another section of the open window. */
+  function drawNews(seen = false) {
+    if (seen || !dialog.open) windowNews = [];
+    windowNews = windowNews.filter(({ holds }) => holds());
+    const box = $("community-operations-news");
+    const focused = box.contains(document.activeElement);
+    box.hidden = !windowNews.length;
+    say("community-operations-news-text", windowNews.map(({ text }) => text).join(" "));
+    if (focused && box.hidden) keepFocus();
+  }
+
+  /** Shows one operation, or the list if it is about several. */
+  function showOperations(ids) {
+    wanted = "operations";
+    if (dialog.open) render();
+    else openDialog();
+    operations.open(ids.length === 1 ? ids[0] : null);
+  }
+
+  /** "#operations" and "#operations/<id>" in the page's address open the window there. */
+  function followAddress() {
+    const id = operationFromHash(location.hash);
+    if (id === null && location.hash !== "#operations") return;
+    history.replaceState(null, "", location.pathname + location.search);
+    showOperations(id !== null && isOperationId(id) ? [id] : []);
+  }
+
   function openDialog() {
     dialog.showModal();
     problem = "";
@@ -324,16 +470,32 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
     section = chosen ?? "online";
     openDialog();
   });
-  $("close-community").addEventListener("click", () => dialog.close());
+  const close = () => {
+    if (!operations.holdsBack()) dialog.close();
+  };
+  $("close-community").addEventListener("click", close);
+  // Esc.
+  dialog.addEventListener("cancel", (event) => {
+    if (event.target === dialog && operations.holdsBack()) event.preventDefault();
+  });
+  window.addEventListener("beforeunload", (event) => {
+    // What was typed is kept once the window is closed.
+    if (dialog.open && operations.isWriting()) event.preventDefault();
+  });
   dialog.addEventListener("close", () => {
     clearTimeout(timer);
+    wanted = null;
     $("community-delete-confirm").hidden = true;
     panel.close();
     live.show({ account: null, identity: null, open: false, shown: false });
     hauls.show({ identity: null, open: false, shown: false });
+    operations.show({ identity: null, open: false, shown: false });
+    drawNews();
   });
+  $("community-operations-news-show").addEventListener("click", () => showOperations([...new Set(windowNews.flatMap(({ ids }) => ids()))]));
   $("community-tabs").addEventListener("click", (event) => {
     const next = event.target.dataset.section;
+    wanted = null;
     if (!next || next === section) return;
     section = chosen = next;
     render();
@@ -364,9 +526,9 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
     signInUrl = null;
     void act(() => call("/cancel", "POST", {}));
   });
-  $("community-sign-out").addEventListener("click", () => void act(() => call("/sign-out", "POST", { everywhere: false })));
-  $("community-sign-out-all").addEventListener("click", () => void act(() => call("/sign-out", "POST", { everywhere: true })));
-  $("community-forget").addEventListener("click", () => void act(() => call("", "DELETE")));
+  $("community-sign-out").addEventListener("click", () => void act(() => call("/sign-out", "POST", { everywhere: false }), true));
+  $("community-sign-out-all").addEventListener("click", () => void act(() => call("/sign-out", "POST", { everywhere: true }), true));
+  $("community-forget").addEventListener("click", () => void act(() => call("", "DELETE"), true));
   $("community-report").addEventListener("click", () => reportProblem({ kind: "community" }));
   $("community-updates").addEventListener("click", () => {
     dialog.close();
@@ -375,6 +537,7 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
   $("community-delete").addEventListener("click", () => {
     say("community-delete-question", "Delete your account on " + serverName(status.server) + "? This removes the account, what you sign in with (your Discord name and ID, or your username and password), and your sign-ins on all devices. Copies can stay in the server's backups for up to 14 days. "
       + (hasHauls(hauls.news()) ? "Hauls you posted are closed and parts you have are free again, and so are your seats in crews. The title and note you wrote stay until the haul is deleted. " : "")
+      + (hasOperations(operations.news()) ? "Your sign-ups for operations are removed, and those you planned stay without your name. " : "")
       + "Your plan, missions and earnings on this computer are kept. You'd need a new invite to join again.");
     $("community-delete-confirm").hidden = false;
     $("community-delete-no").focus();
@@ -383,6 +546,8 @@ export function bindCommunity({ hidden, locate, showPlace, onMap, plan, offers, 
     $("community-delete-confirm").hidden = true;
     $("community-delete").focus();
   });
-  $("community-delete-yes").addEventListener("click", () => void act(() => call("/account", "DELETE")));
+  $("community-delete-yes").addEventListener("click", () => void act(() => call("/account", "DELETE"), true));
+  window.addEventListener("hashchange", followAddress);
+  followAddress();
   return hauls;
 }

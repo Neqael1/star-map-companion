@@ -356,6 +356,8 @@ async fn the_page_for_the_app_says_the_same_whatever_its_address() {
             "/community-panel.js",
             "/hauls.js",
             "/haul-text.js",
+            "/operations-panel.js",
+            "/operation-text.js",
         ] {
             let there = community.send("GET", file, &[], None).await.status == StatusCode::OK;
             assert_eq!(there, portal == "on", "{file}");

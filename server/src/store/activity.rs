@@ -75,6 +75,24 @@ pub enum Event<'a> {
     PartFreed {
         title: &'a str,
     },
+    OperationCreated {
+        title: &'a str,
+    },
+    /// What an operation is, not who signed up.
+    OperationChanged {
+        title: &'a str,
+    },
+    OperationCancelled {
+        title: &'a str,
+    },
+    /// Taken from the list, once it was cancelled or over.
+    OperationDeleted {
+        title: &'a str,
+    },
+    /// Somebody else's.
+    SignupRemoved {
+        title: &'a str,
+    },
 }
 
 #[derive(Serialize)]

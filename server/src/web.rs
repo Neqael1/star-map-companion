@@ -3,6 +3,7 @@
 
 mod feedback;
 mod hauls;
+mod operations;
 mod private;
 
 use std::{
@@ -271,6 +272,7 @@ pub fn router(app: Arc<App>) -> Router {
     let api = api
         .merge(live::routes())
         .merge(hauls::routes())
+        .merge(operations::routes())
         .merge(feedback::routes())
         .route_layer(middleware::from_fn(check_version));
     let mut pages = portal::routes(&app.config.name, portal, private);

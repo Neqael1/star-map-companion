@@ -2,12 +2,13 @@
 
 use super::*;
 
-const ALL: [&str; 5] = [
+const ALL: [&str; 6] = [
     "invite",
     "remove_members",
     "assign_ranks",
     "view_log",
     "manage_hauls",
+    "manage_operations",
 ];
 
 /// Somebody signed in.

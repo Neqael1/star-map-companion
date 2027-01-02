@@ -189,7 +189,7 @@ fn a_community_of_version_5_can_send_reports_after_the_update() {
     assert_eq!(send(&mut database, &ada, 1, NOW), Ok(true));
     assert_eq!(
         backups(&folder),
-        ["community-2026-12-27-120000-before-v7.db"]
+        ["community-2026-12-27-120000-before-v8.db"]
     );
 }
 

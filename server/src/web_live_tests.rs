@@ -237,7 +237,7 @@ async fn members_see_each_other_come_and_go() {
     let state = first.state().await;
     let expected = json!({
         "type": "state", "online": [ada.id], "visible": true, "party": null, "hauls": 1,
-        "haul_parties": [],
+        "operations": 1, "haul_parties": [],
     });
     assert_eq!(state, expected);
 

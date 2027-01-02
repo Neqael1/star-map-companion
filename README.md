@@ -123,7 +123,7 @@ Whoever runs the community decides how you can sign in:
 
 Older servers only offer Discord.
 
-**Members** have a rank, which decides whether they may invite people, remove members, give ranks, manage hauls or read the activity log. Owners may do everything and set up the ranks. All of this works in the app and on the community's web page, at the server's address.
+**Members** have a rank, which decides whether they may invite people, remove members, give ranks, manage hauls, manage operations or read the activity log. Owners may do everything and set up the ranks. All of this works in the app and on the community's web page, at the server's address.
 
 **Online**, in the app, shows which members have the app running right now. Start a **party** there and give its code to those you play with, or join theirs. Whoever leads the party can remove members or make somebody else the leader. If you'd rather not be seen, switch on **Appear offline**: then only the members of your party see that you're online. This needs a community server that has it. The section is missing on older ones. The server doesn't store who is online or in a party.
 
@@ -158,9 +158,24 @@ Whoever has a part can take others along. Choose how many **Seats for crew** it 
 
 This needs a community server with version 0.6.0 or newer; on older ones, nothing of it shows. Phones and tablets show your parts in the plan like any mission, but hauls are listed, posted and claimed on the computer.
 
+### Operations
+
+An operation is an evening that is planned ahead: a title, a time, a place if you like, and the roles that are needed. **Operations** in the **Community** window and on the community's web page lists what is coming up, with your own next one at the top. Times are in your own time zone, which is named beside them.
+
+Open an operation and press **Sign up** at a role. If a role is full, **Join the reserve**: you move up by yourself when somebody in front of you drops out. You can also say **Maybe** or **Can't make it**, change your answer until the operation is over, and add the ship you'll bring. If the time is changed after you answered, you're asked whether you can still come. You keep your place meanwhile.
+
+Owners, and members whose rank may manage operations, choose **New operation**. Start from a template such as **Mining** or **Combat**, check the time and the roles, and choose **Create operation**. Whoever planned an operation can change it, remove sign-ups and cancel it, and so can everybody who may manage operations. **Remove from the list** then deletes one that is cancelled or over, with its sign-ups, for everybody. What you have typed is kept if you close the window by mistake or the connection is lost, until you close the browser tab. On the web page, **Copy link** gives you a link for other members.
+
+The app reminds you a day and half an hour before an operation that you said you're going or might go to. It also tells you once when one is new, cancelled or moved, or when you have moved up from the reserve. Its page has to be open and visible for that. What came up meanwhile is told the next time. The web page doesn't remind you.
+
+- **What is sent:** what you write when you plan an operation, and your answer, role and ship when you sign up. All members see it, with your name. The app fills in no ship, and sends nothing from the game.
+- **How long it is kept:** the server deletes an operation 90 days after its planned end, unless somebody removes it earlier. The activity log keeps for 90 days who planned, changed, cancelled or removed one and who removed a sign-up. If you delete your account, your sign-ups are removed, and the operations you planned stay without your name.
+
+This needs a community server with version 0.12.0 or newer; on older ones, nothing of it shows.
+
 ### What a community knows
 
-The server keeps your Discord ID and display name, or your username and a hash of your password. It also keeps your rank, the days you joined and were last seen, and what kind of device you use. Other members see your name, rank and when you joined. Owners, and members who may remove others, also see on which day you were last there, once that day is over. That's so even if you appear offline. An activity log keeps for 90 days who joined, was removed or changed something. The server gets nothing from the game, unless you post, claim or join the crew of a [haul](#hauls), or send a [problem report](#report-a-problem). What you tell your party on the [status board](#status-board) is only passed on, and not stored. **Delete account** removes it all, also your name from the log, except the title and note of hauls you posted. Copies can stay in the server's backups for about 14 days.
+The server keeps your Discord ID and display name, or your username and a hash of your password. It also keeps your rank, the days you joined and were last seen, and what kind of device you use. Other members see your name, rank and when you joined. Owners, and members who may remove others, also see on which day you were last there, once that day is over. That's so even if you appear offline. An activity log keeps for 90 days who joined, was removed or changed something. It also keeps the [operations](#operations) that members plan, and who signs up for them. The server gets nothing from the game, unless you post, claim or join the crew of a [haul](#hauls), or send a [problem report](#report-a-problem). What you tell your party on the [status board](#status-board) is only passed on, and not stored. **Delete account** removes it all, also your name from the log, except the title and note of hauls you posted, and what you wrote about operations you planned. Copies can stay in the server's backups for about 14 days.
 
 The app keeps your sign-in in the system keyring. If the server is down, you stay signed in and the rest of the app works as usual. A browser stays signed in for 7 days.
 

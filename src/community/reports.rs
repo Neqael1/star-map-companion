@@ -330,6 +330,7 @@ impl Community {
         if let Some(key) = self.current_key() {
             self.0.live.add_people(&key, &mut known);
             self.add_words_of_hauls(&key, &mut known);
+            self.add_words_of_operations(&key, &mut known);
         }
         known
     }

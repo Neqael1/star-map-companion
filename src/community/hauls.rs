@@ -45,9 +45,9 @@ pub const ASK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 1_000 } el
 /// News that others cause is fetched no more often than this.
 pub const NEWS_EVERY: Duration = Duration::from_millis(if cfg!(test) { 700 } else { 5_000 });
 /// For so long after the page has asked, news is fetched before it asks again.
-const INTEREST: Duration = Duration::from_secs(10 * 60);
+pub(super) const INTEREST: Duration = Duration::from_secs(10 * 60);
 /// How long the page may wait for an answer that is on its way.
-const MOMENT: Duration = Duration::from_secs(1);
+pub(super) const MOMENT: Duration = Duration::from_secs(1);
 /// What the server takes in one request. A mission holds more than is sent.
 const POST_LIMIT: usize = 128 * 1024;
 const MISSION_LIMIT: usize = 2 * POST_LIMIT;
@@ -74,9 +74,9 @@ pub const FREE_LIMIT: usize = 2_000;
 const FREE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
-struct Person {
-    id: String,
-    name: String,
+pub(super) struct Person {
+    pub(super) id: String,
+    pub(super) name: String,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -217,7 +217,7 @@ struct Board {
 }
 
 /// Text from the server that has to say something.
-fn text(text: &str, limit: usize, otherwise: &str) -> String {
+pub(super) fn text(text: &str, limit: usize, otherwise: &str) -> String {
     let text = plain(text, limit);
     if text.is_empty() {
         otherwise.into()
@@ -226,19 +226,19 @@ fn text(text: &str, limit: usize, otherwise: &str) -> String {
     }
 }
 
-fn check_epoch(epoch: &mut String) -> bool {
+pub(super) fn check_epoch(epoch: &mut String) -> bool {
     *epoch = plain(epoch, 100);
     !epoch.is_empty()
 }
 
-fn all_differ<'a>(ids: impl Iterator<Item = &'a String>) -> bool {
+pub(super) fn all_differ<'a>(ids: impl Iterator<Item = &'a String>) -> bool {
     let mut known = HashSet::new();
     ids.into_iter().all(|id| known.insert(id))
 }
 
 /// Each `check` cleans the text, and returns whether the rest can be used.
 impl Person {
-    fn check(&mut self) -> bool {
+    pub(super) fn check(&mut self) -> bool {
         self.name = text(&self.name, 64, "Unnamed player");
         is_id(&self.id)
     }
@@ -518,13 +518,13 @@ impl Board {
 
 /// When the server may be asked again after something went wrong.
 #[derive(Default)]
-struct Rest {
+pub(super) struct Rest {
     failures: u32,
-    until: Option<Instant>,
+    pub(super) until: Option<Instant>,
 }
 
 impl Rest {
-    fn failed(&mut self, asked: Option<Duration>) {
+    pub(super) fn failed(&mut self, asked: Option<Duration>) {
         self.failures += 1;
         let wait = wait_after(self.failures).max(asked.unwrap_or_default());
         self.until = Some(Instant::now() + wait);
@@ -533,7 +533,7 @@ impl Rest {
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Phase {
+pub(super) enum Phase {
     Unsupported,
     SignedOut,
     #[default]
@@ -589,7 +589,7 @@ struct Data {
 }
 
 #[derive(PartialEq)]
-enum Due {
+pub(super) enum Due {
     Now,
     At(Instant),
     Never,
@@ -660,6 +660,7 @@ impl Data {
             Some(Heard {
                 stream,
                 hauls: Some(revision),
+                ..
             }) => {
                 let same_stream = self.answered.is_some_and(|(last, _)| last == stream);
                 let behind = self.board.as_ref().is_none_or(|board| {
@@ -824,15 +825,15 @@ enum Job {
 }
 
 /// Everything that can give a job something to do.
-struct Ears {
-    wake: Option<watch::Receiver<()>>,
-    news: Option<watch::Receiver<()>>,
-    plan: Option<watch::Receiver<Current>>,
+pub(super) struct Ears {
+    pub(super) wake: Option<watch::Receiver<()>>,
+    pub(super) news: Option<watch::Receiver<()>>,
+    pub(super) plan: Option<watch::Receiver<Current>>,
 }
 
 impl Ears {
     /// Wait for news, or until `again`.
-    async fn wait(&mut self, again: Option<Instant>) {
+    pub(super) async fn wait(&mut self, again: Option<Instant>) {
         let again = async {
             match again {
                 Some(at) => sleep_until(at).await,
@@ -935,7 +936,7 @@ impl Community {
         known.titles.extend(titles.into_iter().cloned());
     }
 
-    async fn signed_in_otherwise(&self, key: &Key) {
+    pub(super) async fn signed_in_otherwise(&self, key: &Key) {
         let mut wake = self.0.hauls.wake.subscribe();
         while self.current_key().as_ref() == Some(key) && wake.changed().await.is_ok() {}
     }
@@ -1512,6 +1513,7 @@ mod tests {
             Some(Heard {
                 stream: 1,
                 hauls: Some(revision),
+                operations: None,
             })
         };
         let none = HashSet::new();

@@ -8,6 +8,8 @@ const module = (text) => "data:text/javascript," + encodeURIComponent(text);
 const panel = read("server/src/portal/community-panel.js");
 const hauls = read("server/src/portal/hauls.js");
 const haulText = read("server/src/portal/haul-text.js");
+const operations = read("server/src/portal/operations-panel.js");
+const operationText = read("server/src/portal/operation-text.js");
 const script = read("server/src/portal/portal.js");
 const page = read("server/src/portal/index.html");
 const style = read("server/src/portal/portal.css");
@@ -17,21 +19,23 @@ const reset = { page: read("server/src/portal/reset.html"), script: read("server
 const pages = [{ page, script, name: "portal" }, signIn, reset];
 /** A script whose imports are part of it. */
 const whole = (text, files) => module(Object.entries(files).reduce((all, [name, address]) => all.replaceAll('"./' + name + '"', JSON.stringify(address)), text));
-const load = (text) => import(whole(text, { "community-panel.js": module(panel), "private-account.js": module(forms), "hauls.js": whole(hauls, { "haul-text.js": module(haulText) }) }));
+const load = (text) => import(whole(text, { "community-panel.js": module(panel), "private-account.js": module(forms), "hauls.js": whole(hauls, { "haul-text.js": module(haulText) }),
+  "operations-panel.js": whole(operations, { "haul-text.js": module(haulText), "operation-text.js": whole(operationText, { "haul-text.js": module(haulText) }) }),
+}));
 const { problemText, inviteFromPath, pastedInvite, portalSections, sectionFor, roleName, shareData } = await load(script);
 const { isSignInUrl, talkTo, formProblem, refusal, bindForm } = await load(forms);
 const { appFrom, isAppAddress } = await load(signIn.script);
 const { resetFromPath } = await load(reset.script);
 
 test("the portal's copies of what it shares are the same as the app's", () => {
-  for (const [name, copy] of [["community-panel.js", panel], ["haul-text.js", haulText]]) {
+  for (const [name, copy] of [["community-panel.js", panel], ["haul-text.js", haulText], ["operations-panel.js", operations], ["operation-text.js", operationText]]) {
     assert.ok(copy === read("web/" + name), "server/src/portal/" + name + " differs from web/" + name + ". Run scripts/copy-community-panel.sh.");
   }
 });
 
 test("every script that the pages load is served", () => {
   const server = read("server/src/portal.rs");
-  for (const text of [script, panel, hauls, haulText, forms, signIn.script, reset.script]) {
+  for (const text of [script, panel, hauls, haulText, operations, operationText, forms, signIn.script, reset.script]) {
     for (const [, file] of text.matchAll(/from "\.\/([\w-]+\.js)"/g)) assert.ok(server.includes('include_bytes!("portal/' + file + '")'), file);
   }
 });
@@ -72,12 +76,12 @@ test("the scripts find their elements, and every file the pages ask for is there
 });
 
 test("nothing from the server is read as markup, and no sign-in is kept by the pages", () => {
-  for (const text of [script, panel, hauls, haulText, forms, signIn.script, reset.script]) {
+  for (const text of [script, panel, hauls, haulText, operations, operationText, forms, signIn.script, reset.script]) {
     assert.doesNotMatch(text, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function/);
     assert.doesNotMatch(text, /localStorage|document\.cookie|Authorization|token|console\./i);
   }
-  // Only the invite being used is remembered, for a sign-in that didn't get through, and the haul that a link led to.
-  assert.deepEqual([...new Set([...script.matchAll(/sessionStorage\.\w+Item\("([^"]+)"/g)].map(([, key]) => key))].sort(), ["haul", "invite"]);
+  // Only the invite being used is remembered, for a sign-in that didn't get through, and the haul or operation that a link led to.
+  assert.deepEqual([...new Set([...script.matchAll(/sessionStorage\.\w+Item\("([^"]+)"/g)].map(([, key]) => key))].sort(), ["invite", "link"]);
   for (const text of [hauls, forms, signIn.script, reset.script]) assert.doesNotMatch(text, /sessionStorage/);
 });
 
@@ -135,12 +139,13 @@ test("whoever may invite starts at Invites, others at Hauls", () => {
   const member = { role: "member", rank: { id: "member", name: "Member" }, permissions: [] };
   const inviter = { ...member, permissions: ["invite"] };
   const owner = { role: "owner", rank: null, permissions: [] };
-  assert.deepEqual(portalSections(member), ["hauls", "members", "ranks", "account"]);
-  assert.deepEqual(portalSections(owner), ["invites", "hauls", "members", "ranks", "activity", "account"]);
+  assert.deepEqual(portalSections(member), ["hauls", "operations", "members", "ranks", "account"]);
+  assert.deepEqual(portalSections(owner), ["invites", "hauls", "operations", "members", "ranks", "activity", "account"]);
   assert.equal(sectionFor("", inviter), "invites");
   assert.equal(sectionFor("", member), "hauls");
   // Whatever comes after it is for the hauls to say something about.
   for (const hash of ["#hauls", "#hauls/abc_-9", "#hauls/", "#hauls/%zz/x"]) assert.equal(sectionFor(hash, inviter), "hauls", hash);
+  for (const hash of ["#operations", "#operations/abc_-9", "#operations/"]) assert.equal(sectionFor(hash, inviter), "operations", hash);
   assert.equal(sectionFor("#account", member), "account");
   // An address for something not allowed leads to the start instead.
   for (const hash of ["#invites", "#activity", "#nonsense", "#haulsx/1"]) assert.equal(sectionFor(hash, member), "hauls", hash);

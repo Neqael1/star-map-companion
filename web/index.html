@@ -461,11 +461,16 @@
       <div id="community-tabs" class="segmented community-tabs" role="group" aria-label="Community sections" hidden>
         <button type="button" data-section="online">Online</button>
         <button type="button" data-section="hauls">Hauls</button>
+        <button type="button" data-section="operations">Operations</button>
         <button type="button" data-section="account" aria-pressed="true">Account</button>
         <button type="button" data-section="members">Members</button>
         <button type="button" data-section="invites">Invites</button>
         <button type="button" data-section="ranks">Ranks</button>
         <button type="button" data-section="activity">Activity</button>
+      </div>
+      <div id="community-operations-news" class="op-news" hidden>
+        <p id="community-operations-news-text" role="status"></p>
+        <button type="button" id="community-operations-news-show" class="button">Show</button>
       </div>
     </div>
     <div class="dialog-body">
@@ -480,6 +485,7 @@
         <p id="community-privacy" class="note">You sign in on a page in your browser, with Discord or with a private account, whichever that community offers. With Discord, its server stores your Discord name and ID and never gets your Discord password. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game unless you <span data-when-shared hidden>share your ship, location or live status with a party, </span>post or claim a haul, or send a problem report. Other members see your name, rank and when you joined, and the community's activity log keeps what was done for 90 days.</p>
         <p id="community-live-privacy" class="note">If the server shows who is online, other members see when this app is running, unless you choose to appear offline. What you tell a party under Status, which is a ship you pick and how it goes, is passed on to its members and not saved.<span data-when-shared hidden> In a party, you can let its members see your ship and location, and separately how your ship and you are doing. Each is off until you switch it on, and the server never saves it.</span></p>
         <p id="community-hauls-privacy" class="note">If the community has hauls, you can post a mission there for others to help with. You see everything that is sent before you post it. If you claim a part or join the crew of one, members see that, your role in the crew and which stops are completed. The server saves all this, and deletes it 30 days after the haul is closed at the latest.</p>
+        <p id="community-operations-privacy" class="note">If the community plans operations, members see what you answer and the ship you enter. Nothing is filled in from the game. The server deletes an operation 90 days after its end.</p>
       </div>
       <div class="telemetry-controls">
         <a id="community-open-link" class="button" target="_blank" rel="noopener noreferrer" hidden>Open the sign-in page</a>
@@ -565,6 +571,7 @@
         </section>
         <p id="community-hauls-status" class="community-says" role="status"></p>
       </div>
+      <div id="community-operations" class="op-block" hidden></div>
       <div id="community-account" class="community-block" hidden>
         <dl class="community-account">
           <dt>Name</dt><dd id="community-name"></dd>

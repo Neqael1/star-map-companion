@@ -222,19 +222,29 @@ async fn new_vitals_get_there_soon_after_a_disturbance() {
 async fn vitals_do_not_need_a_connection_each() {
     let fake = Fake::live(&state_with(party())).await;
     let (app, _devices, says) = sharing("vitals-line", &fake).await;
-    let (sent, opened) = (fake.vitals().len(), fake.script().connections);
+    let count = || {
+        let script = fake.script();
+        let others = script.seen.iter().filter(|it| !it.starts_with(SENT));
+        (others.count(), script.connections)
+    };
+    let (sent, (others, opened)) = (fake.vitals().len(), count());
     for health in 0..20 {
         says(true, vitals(hammerhead(health)));
         fake.is_told_vitals(hammerhead(health)).await;
     }
     let sent = fake.vitals().len() - sent;
-    let opened = fake.script().connections - opened;
-    // What else the app says there may need one at the same moment.
-    assert!(sent >= 20 && opened <= sent / 3, "{opened} for {sent}");
+    let (others, opened) = (count().0 - others, count().1 - opened);
+    // Whatever else the app asks meanwhile may open one each, and the more of
+    // that there is, the slower this computer is.
+    assert!(
+        sent >= 20 && opened <= others + sent / 3,
+        "{opened} for {sent} and {others} others"
+    );
 
     // It ends with the stream, after a sleep for example, and with the sign-in.
     let line = &app.community.0.line;
-    assert!(line.is_open());
+    // It isn't there while the last answer is still on its way.
+    eventually("open again", async || line.is_open()).await;
     fake.fault(Some(Fault::Busy(300)));
     fake.hang_up();
     eventually("lost", async || app.live().await["connected"] == false).await;

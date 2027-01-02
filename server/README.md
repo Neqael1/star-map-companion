@@ -248,6 +248,7 @@ ranks, rename and order them, and choose what each allows:
 | Give ranks | Give members with a lower rank another one, as long as that is also below one's own and allows nothing one's own doesn't. |
 | Read activity | See what was done, by whom and to whom. |
 | Manage hauls | Close [hauls](#hauls) that others posted, and free parts of them that others have. |
+| Manage operations | Plan [operations](#operations), change, cancel and remove those of others, and remove sign-ups. |
 
 The order matters: nobody can act on a member with the same rank or a higher one,
 or on themselves. A permission on the lowest rank to remove members or give ranks
@@ -264,12 +265,13 @@ deleted or moved. When you delete another rank, its members get the lowest one.
 When somebody may no longer invite people, because their rank changed or they
 stepped down as an owner, the invite links they made stop working.
 
-The **activity log** says who joined and with whose invite, who was removed or let
-back in, which invites and links for a new password were made, what changed about
-ranks and owners, who posted a [haul](#hauls), and who closed one of somebody else or freed
-somebody else's part. Entries are kept for 90 days, and only the newest 20,000. A member can
-cause at most 300 of them a day, which makes it hard to push out what they did.
-Owners have no such limit. Joining and leaving don't count, but only the newest
+The **activity log** says who joined and with whose invite, who was removed or let back in,
+which invites and links for a new password were made, what changed about ranks and owners, who
+posted a [haul](#hauls), who closed one of somebody else or freed somebody else's part, and who
+created, changed, cancelled or deleted an [operation](#operations) or removed somebody else's
+sign-up. Entries are kept for 90 days, and only the newest 20,000. A member can cause at most
+300 of them a day, which makes it hard to push out what they did. Owners have no such limit.
+Joining and leaving don't count, but only the newest
 5,000 of those are kept, so they can't push out the rest. The same goes for the newest 5,000
 hauls posted. When somebody
 deletes their account or is let back in after a removal, their name disappears from
@@ -404,17 +406,53 @@ newer, or enter the one there is. They need no code for that. A browser can't do
 - Which party is for which haul is **not stored**. Like the party itself, it is held in memory
   only and gone after a restart, and it isn't in the activity log.
 
+### Operations
+
+An operation is an event planned for a time, such as a salvage night, with the roles that
+members sign up as. A role has so many places or no limit. Members answer **going** in a
+role, **maybe** or **can't make it**. This needs version 0.12.0 of the server, and an app or
+page that shows operations.
+
+- Every member sees all operations and who signed up for them, and may sign up. Who may
+  **manage operations** creates them, changes and cancels any, and removes sign-ups. Officers
+  get that permission at the update, and so do ranks above Officer that already allow all it
+  does. Whoever created one may go on doing all of that to it, also after losing the
+  permission.
+- Whoever is going after the places of a role are taken is on its **reserve** list, in the
+  order in which they joined it, and moves up when somebody leaves or places are added.
+  Changing the ship, or saying that a new time is still fine, keeps one's turn. Another role,
+  or going after maybe or can't, is a new turn.
+- A new start time throws nobody out. The app and page ask those who signed up for the old
+  one whether they still can. Who had a role that is taken away has to choose another.
+- An operation is over once its length has passed. Then, or once it is cancelled, nothing
+  about it can be changed any more. It is deleted 90 days after its planned end, or earlier
+  if there are more than 50 past ones from the same member, 100 from members who are gone,
+  or 1,000 in all. The app lists the newest 50 past ones.
+- Whoever may cancel an operation can also remove a cancelled or past one from the list, with
+  its sign-ups and for good. One that is neither has to be cancelled first.
+- There can be 100 operations that aren't over, 20 of each member, with 1 to 12 roles each.
+  Cancelled ones count until their planned end, or until they are removed. One can start up to
+  366 days ahead.
+- Everybody can create 10 in a row and then one a minute, and change something about
+  operations, sign-ups included, 60 times in a row and then once every two seconds. What is
+  created, changed, cancelled, deleted or removed also counts towards the 300 entries a day in
+  the activity log.
+- Apps are told after about two seconds that something about operations has changed.
+- The server does nothing with operations outside itself: nothing is posted to Discord or
+  anywhere else, and it takes nothing from the game.
+
 ## 7. The page for browsers
 
 At the address of your server, members can sign in with any browser and do what their
 rank allows, without the app:
 
 - everyone: see the members and ranks, look at the [hauls](#hauls), claim parts of them and
-  mark stops as done, offer seats in a [crew](#crews) or take one, sign out, and delete their
-  own account. With a private account also change the password
+  mark stops as done, offer seats in a [crew](#crews) or take one, sign up for
+  [operations](#operations), sign out, and delete their own account. With a private account
+  also change the password
 - everyone, for hauls they posted: close them and free their parts
 - with the permission for it: make invites, remove members, give ranks, read the
-  activity, close hauls of others and free parts of them
+  activity, close hauls of others and free parts of them, plan operations
 - owners: all of that, change ranks and owners, and help members who forgot their
   password
 
@@ -658,6 +696,13 @@ more, at least for now. It changes nothing in the database either.
 With version 0.11.0, members can form [crews](#crews) for parts of hauls. It changes the database,
 so the update makes a backup first, and an older version needs that backup to go back.
 
+With version 0.12.0, members can sign up for [operations](#operations), and the rank
+**Officer** also gets the permission to manage them, just as with hauls in 0.6.0. So does a
+rank above Officer that already allows everything Officer does, so that it can go on giving
+that rank. It changes the database, so the update makes a backup first. Apps from before don't
+show operations and otherwise work as they did. Their activity log says of the new entries that
+they can't describe them.
+
 ## Backups
 
 The server makes a backup every night (after midnight UTC, or later if it was
@@ -674,14 +719,14 @@ incomplete. The files in `backups` are always whole.
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.11.0 restore
+     ghcr.io/neqael1/star-map-server:0.12.0 restore
    ```
 
 3. Run the same command again with the name of the one you want at the end:
 
    ```sh
    sudo docker run --rm --network none -v /mnt/tank/apps/star-map/data:/data \
-     ghcr.io/neqael1/star-map-server:0.11.0 restore community-2026-12-27-001500.db
+     ghcr.io/neqael1/star-map-server:0.12.0 restore community-2026-12-27-001500.db
    ```
 
 4. **Start** the app.
@@ -723,6 +768,8 @@ After a restore:
   since. Parts claimed after that are free again, and hauls posted after it are missing.
   For parts that members still have, apps of version 0.11.0 or newer send again which stops are
   done, once their player is signed in again.
+- **Operations and sign-ups are those of the backup** too, without the names of players who
+  are gone since.
 - The activity log is that of the backup too. What was done since is missing from it,
   and so is the restore.
 
@@ -746,13 +793,16 @@ After a restore:
 | For removed players: the Discord ID if they had one, the name, the random account ID and the day they were removed | to keep them from joining again, and to list them for owners and members who may remove others | they are let back in |
 | Hauls: what the player who posted it wrote and chose to share (title, note, places, cargo, boxes, the game's ID of the contract), when it was posted and closed, the random account IDs of who posted it and who has which part, how many seats a part has, and which stops are done | shown with names to all members | 30 days after it is closed, or until there are 50 newer closed ones from the same player, 100 from players who are gone, or 1,000 in all. The ID of a player who deletes their account or is removed is wiped at once |
 | Crews: the random account IDs of who took a seat in a part of a haul, what they do there, when they joined and whether the holder removed them | shown with names to all members, but who was removed to nobody | they leave, the part is given back or freed, the haul is deleted, or their account or the holder's is deleted or removed |
-| Activity log: what was done and when, with the random account IDs of who did it and to whom, and the titles of hauls | shown with names to owners and to members who may see the log | 90 days, or 20,000 newer entries. The ID of a player who deletes their account or is let back in is wiped at once |
+| Operations: the title, description, place, time and length, roles and their places, when one was cancelled, and the random account ID of who created it | shown with names to all members | it is removed from the list, 90 days after its planned end, or until there are 50 newer past ones from the same player, 100 from players who are gone, or 1,000 in all. The ID of a player who deletes their account or is removed is wiped at once |
+| Sign-ups: the random account ID, the answer, the role, the ship if they named one, the start it was given for and the order of joining | shown with names to all members | they take it back or it is removed, the operation is deleted, or their account is deleted or removed |
+| Activity log: what was done and when, with the random account IDs of who did it and to whom, and the titles of hauls and operations | shown with names to owners and to members who may see the log | 90 days, or 20,000 newer entries. The ID of a player who deletes their account or is let back in is wiped at once |
 | Feedback reports: the random ID of each, the random account ID of who sent it, when, and whether it arrived. Nothing of what is in it | to pass none on twice, and for the limit of each member | 30 days, or the account is deleted. If a report is still on its way then, its ID and times stay without the account until it has arrived, for 30 days at most |
 | When feedback reports came, without whose they were | for the limit of all together | a day |
 | For deleted accounts: the random account ID, whether the player was removed and whether they were let back in | to delete them again after a restore | you delete `removed-accounts.txt` |
 
 All members see each other's name, rank and when they joined, who is an owner, and all
-[hauls](#hauls) with the names of who posted them, who has their parts and who is in their crews. In the app they
+[hauls](#hauls) with the names of who posted them, who has their parts and who is in their crews,
+and all [operations](#operations) with who signed up for them. In the app they
 also see who is online, except for members who chose to appear offline. The
 members of one party see each other's squad and card.
 Whoever posted a haul, has a part of it or is in the crew of one sees whether it has a party and how many are in it.

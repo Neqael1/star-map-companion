@@ -38,3 +38,21 @@ export function partState(part, me) {
   if (!part.holder) return "Claimed";
   return state === "picked_up" ? (you ? "You are" : part.holder.name + " is") + " on the way" : "Claimed by " + (you ? "you" : part.holder.name);
 }
+
+/** What somebody in a crew does: how it is sent, and in words. */
+export const ROLES = [["flying", "Flying"], ["loading", "Loading"], ["escort", "Escort"]];
+export const MAX_SEATS = 7;
+export const roleText = (role) => ROLES.find(([id]) => id === role)?.[1] ?? "Crew";
+
+/** Servers before 0.11.0 say nothing about crews. */
+export const hasCrew = (part) => Array.isArray(part?.crew);
+export const isCrew = (part, me) => Boolean(part?.crew?.some(({ id }) => id === me));
+/** Seats that somebody can still take. */
+export const openSeats = (part) => hasCrew(part) && part.holder && partProgress(part) !== "delivered" ? Math.max(0, (part.seats ?? 0) - part.crew.length) : 0;
+export const seatsText = (count) => plural(count, "open seat");
+
+/** Who flies along, or "" if nobody does: "You (loading), Mira (escort)". */
+export function crewText(part, me) {
+  const crew = [...part?.crew ?? []].sort((a, b) => (b.id === me) - (a.id === me));
+  return crew.map(({ id, name, role }) => (id === me ? "You" : name) + " (" + roleText(role).toLowerCase() + ")").join(", ");
+}

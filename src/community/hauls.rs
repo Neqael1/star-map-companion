@@ -16,7 +16,7 @@ use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path},
     http::{Method, StatusCode},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use hyper::body::Bytes;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -66,6 +66,12 @@ pub const WHOLE_LIMIT: usize = if cfg!(test) { 30 } else { 300 };
 pub const WHOLE_BYTES: usize = if cfg!(test) { 2 } else { 40 } * 1024 * 1024;
 /// How many places a summary names.
 const PLACES: usize = 6;
+/// How many others a part has seats for.
+const SEAT_LIMIT: u8 = 7;
+/// Several times as many free parts as the server lists. It keeps their text
+/// within 2 MiB, which can be several times that as JSON.
+pub const FREE_LIMIT: usize = 2_000;
+const FREE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 struct Person {
@@ -100,12 +106,27 @@ struct Stop {
     done: bool,
 }
 
+/// Who has taken a seat beside the holder of a part, and what they do there.
+#[derive(Clone, Deserialize, Serialize)]
+struct Mate {
+    id: String,
+    name: String,
+    role: String,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 struct Part {
     id: String,
     holder: Option<Person>,
-    /// Only told to the holder.
+    /// Only told to the holder and their crew.
     claim: Option<String>,
+    /// How many the holder would like along. Servers from before 0.11.0 say
+    /// nothing about this, nor about the crew.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seats: Option<u8>,
+    /// In the order they joined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crew: Option<Vec<Mate>>,
     pickups: Vec<Stop>,
     deliveries: Vec<Stop>,
 }
@@ -158,6 +179,30 @@ struct Summary {
     picked_up: u32,
     delivered: u32,
     mine: u32,
+    /// Open seats. Like `crewed`, not said by servers that know no crews.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seats: Option<u64>,
+    /// How many parts the reader is in the crew of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crewed: Option<u32>,
+}
+
+/// A part that nobody has claimed, with what it belongs to.
+#[derive(Deserialize, Serialize)]
+struct FreePart {
+    haul: String,
+    title: String,
+    poster: Option<Person>,
+    /// Which of the haul's parts it is, counted from 1.
+    number: u32,
+    of: u32,
+    part: Part,
+}
+
+#[derive(Deserialize)]
+struct FreeList {
+    revision: u64,
+    parts: Vec<FreePart>,
 }
 
 /// What the server lists, newest first.
@@ -199,6 +244,19 @@ impl Person {
     }
 }
 
+impl Mate {
+    /// The page knows what the roles are called. What can't be one is just
+    /// "crew".
+    fn check(&mut self) -> bool {
+        self.name = text(&self.name, 64, "Unnamed player");
+        let known = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+        if !(1..=32).contains(&self.role.len()) || !self.role.bytes().all(known) {
+            self.role = "crew".into();
+        }
+        is_id(&self.id)
+    }
+}
+
 impl Place {
     fn check(&mut self) -> bool {
         self.name = text(&self.name, 80, &self.id);
@@ -226,9 +284,18 @@ impl Stop {
 
 impl Part {
     fn check(&mut self, me: &str) -> bool {
-        self.claim = self.claim.take().filter(|_| self.is_held_by(me));
+        self.claim = (self.claim.take()).filter(|_| self.is_held_by(me) || self.is_crewed_by(me));
+        let holder = self.holder.iter().map(|holder| &holder.id);
+        let crew = self.crew.iter().flatten().map(|mate| &mate.id);
+        let is_once_each = all_differ(holder.chain(crew));
+        let crew_fits = self.crew.as_mut().is_none_or(|crew| {
+            crew.len() <= usize::from(SEAT_LIMIT) && crew.iter_mut().all(Mate::check)
+        });
         let mut stops = self.pickups.iter_mut().chain(&mut self.deliveries);
         is_id(&self.id)
+            && is_once_each
+            && crew_fits
+            && self.seats.is_none_or(|seats| seats <= SEAT_LIMIT)
             && self.holder.as_mut().is_none_or(Person::check)
             && self.claim.as_deref().is_none_or(is_id)
             && stops.all(Stop::check)
@@ -238,6 +305,24 @@ impl Part {
 
     fn is_held_by(&self, me: &str) -> bool {
         self.holder.as_ref().is_some_and(|holder| holder.id == me)
+    }
+
+    fn is_crewed_by(&self, me: &str) -> bool {
+        self.crew.iter().flatten().any(|mate| mate.id == me)
+    }
+
+    fn is_delivered(&self) -> bool {
+        let mut stops = self.pickups.iter().chain(&self.deliveries);
+        stops.all(|stop| stop.done)
+    }
+
+    /// Seats that somebody could still take.
+    fn open_seats(&self) -> u64 {
+        if self.holder.is_none() || self.is_delivered() {
+            return 0;
+        }
+        let taken = self.crew.as_ref().map_or(0, Vec::len);
+        u64::from(self.seats.unwrap_or(0)).saturating_sub(taken as u64)
     }
 }
 
@@ -276,7 +361,8 @@ impl Haul {
         self.closed_at.is_none()
     }
 
-    /// The part that the player holds by this claim, if they still do.
+    /// The part that the player flies by this claim, as its holder or in its
+    /// crew, if they still do.
     fn part_of(&self, claim: &Claim) -> Option<&Part> {
         let mut parts = self.parts.iter();
         parts.find(|part| part.id == claim.part && part.claim.as_ref() == Some(&claim.claim))
@@ -290,7 +376,7 @@ impl Haul {
 
     fn concerns(&self, me: &str) -> bool {
         self.poster.as_ref().is_some_and(|poster| poster.id == me)
-            || self.parts.iter().any(|part| part.is_held_by(me))
+            || (self.parts.iter()).any(|part| part.is_held_by(me) || part.is_crewed_by(me))
     }
 
     /// The same as the server would list, for as long as it hasn't yet.
@@ -308,7 +394,12 @@ impl Haul {
             self.parts.iter().filter(|part| counts(part)).count() as u32
         };
         let all = |stops: &[Stop]| stops.iter().all(|stop| stop.done);
-        let delivered = |part: &Part| all(&part.pickups) && all(&part.deliveries);
+        let delivered = Part::is_delivered;
+        let knows_crews = self.parts.iter().any(|part| part.crew.is_some());
+        let open_seats = || {
+            let parts = self.parts.iter().filter(|_| self.is_open());
+            parts.map(Part::open_seats).sum()
+        };
         // A part without pickups is on its way as soon as somebody has it.
         let picked_up = |part: &Part| {
             let begun = part.holder.is_some() || !part.pickups.is_empty();
@@ -338,6 +429,8 @@ impl Haul {
             picked_up: count(&picked_up),
             delivered: count(&delivered),
             mine: count(&|part| part.is_held_by(me)),
+            seats: knows_crews.then(open_seats),
+            crewed: knows_crews.then(|| count(&|part| part.is_crewed_by(me))),
         }
     }
 }
@@ -350,13 +443,41 @@ impl Summary {
             && is_dated(self.version, self.posted_at, self.closed_at, self.outcome)
             && self.poster.as_mut().is_none_or(Person::check)
             && self.scu.is_none_or(|scu| scu <= WHOLE)
+            && self.seats.is_none_or(|seats| seats <= WHOLE)
             && places.all(Place::check)
             && self.from.len() <= ENTRY_LIMIT
             && self.to.len() <= ENTRY_LIMIT
     }
 }
 
+impl FreePart {
+    fn check(&mut self, me: &str) -> bool {
+        self.title = text(&self.title, 100, UNTITLED);
+        is_id(&self.haul)
+            && self.poster.as_mut().is_none_or(Person::check)
+            && (1..=self.of).contains(&self.number)
+            && self.of as usize <= PART_LIMIT
+            && self.part.holder.is_none()
+            && self.part.check(me)
+    }
+}
+
+impl FreeList {
+    fn checked(mut self, me: &str) -> Option<Self> {
+        let usable = self.revision <= WHOLE
+            && self.parts.len() <= FREE_LIMIT
+            && self.parts.iter_mut().all(|part| part.check(me))
+            && all_differ(self.parts.iter().map(|free| &free.part.id));
+        usable.then_some(self)
+    }
+}
+
 impl Board {
+    /// Whether the server knows crews, as far as the list can tell.
+    fn knows_crews(&self) -> bool {
+        self.all().any(|haul| haul.seats.is_some())
+    }
+
     fn checked(mut self) -> Option<Self> {
         let usable = self.revision <= WHOLE
             && check_epoch(&mut self.epoch)
@@ -590,6 +711,7 @@ impl Data {
         if known.is_some_and(|known| known.epoch == haul.epoch && known.version > haul.version) {
             return;
         }
+        self.reports.come_back(haul, me);
         if let Some(board) = self.board.as_mut().filter(|it| haul.belongs_to(it)) {
             board.place(haul.summary(me));
         }
@@ -672,6 +794,8 @@ struct Shown {
     revision: Option<u64>,
     open: Vec<Summary>,
     closed: Vec<Summary>,
+    /// Whether the server knows crews.
+    crews: bool,
     mine: Vec<Haul>,
     unsent: usize,
     /// Whether what only the game's telemetry says may be posted.
@@ -679,6 +803,14 @@ struct Shown {
     /// Left out if there is nothing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     elsewhere: Vec<progress::Elsewhere>,
+}
+
+/// The free parts as the page is told of them.
+#[derive(Serialize)]
+struct FreeShown {
+    state: Phase,
+    revision: Option<u64>,
+    parts: Vec<FreePart>,
 }
 
 #[derive(Clone, Copy)]
@@ -789,7 +921,12 @@ impl Community {
             let holders = haul.parts.iter().filter_map(|part| part.holder.as_ref());
             haul.poster.iter().chain(holders)
         });
-        let names: HashSet<_> = posters.chain(whole).map(|person| &person.name).collect();
+        let crews = data.whole.values().flat_map(|haul| {
+            let mates = haul.parts.iter().filter_map(|part| part.crew.as_ref());
+            mates.flatten().map(|mate| &mate.name)
+        });
+        let names = posters.chain(whole).map(|person| &person.name);
+        let names: HashSet<_> = names.chain(crews).collect();
         known.members.extend(names.into_iter().cloned());
         let titles = listed().map(|haul| &haul.title);
         let titles: HashSet<_> = titles
@@ -904,7 +1041,7 @@ impl Community {
         let mut wanted: HashMap<String, Option<u64>> = HashMap::new();
         for haul in &board.open {
             let posted = haul.poster.as_ref().is_some_and(|poster| poster.id == me);
-            if posted || haul.mine > 0 {
+            if posted || haul.mine > 0 || haul.crewed.is_some_and(|it| it > 0) {
                 wanted.insert(haul.id.clone(), Some(haul.version));
             }
         }
@@ -1012,6 +1149,7 @@ impl Community {
             revision: None,
             open: Vec::new(),
             closed: Vec::new(),
+            crews: false,
             mine: Vec::new(),
             unsent: 0,
             shared_telemetry: SHARED_TELEMETRY,
@@ -1045,6 +1183,7 @@ impl Community {
         }
         if let Some(board) = &data.board {
             shown.revision = Some(board.revision);
+            shown.crews = board.knows_crews();
             shown.open.clone_from(&board.open);
             shown.closed.clone_from(&board.closed);
             let planned = self.0.hauls.planned(&ours);
@@ -1061,6 +1200,48 @@ impl Community {
         shown
     }
 
+    /// The parts that nobody has claimed, for the page to say which of them
+    /// would suit the player. That is worked out there: nothing about their
+    /// route, ship or place is sent. Every time the page asks, the server is.
+    async fn free_parts(&self) -> FreeShown {
+        let nothing = |state| FreeShown {
+            state,
+            revision: None,
+            parts: Vec::new(),
+        };
+        if self.lacks_hauls() {
+            return nothing(Phase::Unsupported);
+        }
+        let Some((key, me)) = self.signed_in_as() else {
+            // With the keyring still locked, it isn't known yet.
+            return nothing(match self.account() {
+                Some(_) => Phase::Loading,
+                None => Phase::SignedOut,
+            });
+        };
+        let path = "/v1/hauls/free-parts";
+        let asking = request(&key.address, Method::GET, path, Some(&key), None);
+        let answer = self.send(&key.address, Some(&key), asking, FREE_BYTES);
+        let answer = answer.await.and_then(|answer| {
+            let list = serde_json::from_value::<FreeList>(answer).ok();
+            let list = list.and_then(|list| list.checked(&me));
+            list.ok_or_else(|| unexpected(&key.address))
+        });
+        // Whoever has signed in meanwhile gets nothing of this.
+        if self.current_key().as_ref() != Some(&key) {
+            return nothing(Phase::SignedOut);
+        }
+        match answer {
+            Ok(list) => FreeShown {
+                state: Phase::Ready,
+                revision: Some(list.revision),
+                parts: list.parts,
+            },
+            Err(trouble) if trouble.code() == "not_found" => nothing(Phase::Unsupported),
+            Err(_) => nothing(Phase::Unreachable),
+        }
+    }
+
     /// Ask something about one haul for the page. The answer is that haul.
     async fn ask_about_haul(
         &self,
@@ -1072,7 +1253,8 @@ impl Community {
         let key = self.key_or_trouble().await?;
         let me = self.signed_in_as().map(|(_, me)| me).unwrap_or_default();
         let is_change = method != Method::GET;
-        let is_freed = method == Method::DELETE;
+        // A part given back or freed, or a seat left: a claim may be over.
+        let may_end = method == Method::DELETE;
         let path = match id {
             Some(id) => format!("/v1/hauls/{id}{rest}"),
             None => "/v1/hauls".into(),
@@ -1089,8 +1271,8 @@ impl Community {
             if let Ok(haul) = &answer {
                 is_restored = data.epoch.as_ref() != Some(&haul.epoch);
                 data.learn(haul, &me, self.0.hauls.plan.get());
-                if is_freed && let Some(plan) = self.0.hauls.plan.get() {
-                    data.give_back(plan, &fingerprint(&key.address, &me), haul);
+                if may_end && let Some(plan) = self.0.hauls.plan.get() {
+                    data.give_back(plan, &key, &me, haul);
                 }
             }
             // Also after a failure: something else may be so than the page shows.
@@ -1111,7 +1293,20 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
                 .post(post_haul)
                 .layer(DefaultBodyLimit::max(MISSION_LIMIT)),
         )
+        .route("/api/community/hauls/free-parts", get(read_free_parts))
         .route("/api/community/hauls/{id}", get(read_haul))
+        .route(
+            "/api/community/hauls/{id}/parts/{part}/seats",
+            put(offer_seats),
+        )
+        .route(
+            "/api/community/hauls/{id}/parts/{part}/crew",
+            put(join_crew),
+        )
+        .route(
+            "/api/community/hauls/{id}/parts/{part}/crew/{account}",
+            delete(leave_crew),
+        )
         .route(
             "/api/community/hauls/{id}/parts/{part}/claim",
             post(claim_part).delete(free_part),
@@ -1234,6 +1429,60 @@ async fn free_part(
     claim.iter().try_for_each(|claim| known_ids(&[claim]))?;
     let body = claim.map(|claim| json!({ "claim": claim }));
     let rest = format!("/parts/{part}/claim");
+    pass_on(community, Method::DELETE, Some(id), rest, body).await
+}
+
+async fn read_free_parts(Extension(community): Extension<Community>) -> Json<FreeShown> {
+    Json(community.free_parts().await)
+}
+
+#[derive(Deserialize, Serialize)]
+struct SeatsRequest {
+    claim: String,
+    seats: u8,
+}
+
+async fn offer_seats(
+    Extension(community): Extension<Community>,
+    Path((id, part)): Path<(String, String)>,
+    Json(request): Json<SeatsRequest>,
+) -> HaulAnswer {
+    known_ids(&[&id, &part, &request.claim])?;
+    let rest = format!("/parts/{part}/seats");
+    let body = Some(json!(request));
+    pass_on(community, Method::PUT, Some(id), rest, body).await
+}
+
+#[derive(Deserialize, Serialize)]
+struct CrewRequest {
+    role: String,
+    /// Whom the player saw holding the part, so that nobody joins somebody else.
+    holder: String,
+}
+
+/// Take a seat, or change what one does in it.
+async fn join_crew(
+    Extension(community): Extension<Community>,
+    Path((id, part)): Path<(String, String)>,
+    Json(request): Json<CrewRequest>,
+) -> HaulAnswer {
+    known_ids(&[&id, &part, &request.holder])?;
+    let rest = format!("/parts/{part}/crew");
+    let body = Some(json!(request));
+    pass_on(community, Method::PUT, Some(id), rest, body).await
+}
+
+/// By a member who leaves, or by the holder who removes one.
+async fn leave_crew(
+    Extension(community): Extension<Community>,
+    Path((id, part, account)): Path<(String, String, String)>,
+    request: Bytes,
+) -> HaulAnswer {
+    known_ids(&[&id, &part, &account])?;
+    let claim = read_if_any::<FreeRequest>(&request)?.and_then(|request| request.claim);
+    claim.iter().try_for_each(|claim| known_ids(&[claim]))?;
+    let body = claim.map(|claim| json!({ "claim": claim }));
+    let rest = format!("/parts/{part}/crew/{account}");
     pass_on(community, Method::DELETE, Some(id), rest, body).await
 }
 

@@ -1,5 +1,7 @@
 //! Hauls: cargo that a member posts for others to fly, divided into parts. One
-//! member holds a part at a time, and the first to claim it gets it.
+//! member holds a part at a time, and the first to claim it gets it. The holder
+//! may offer seats, and whoever takes one is in the part's crew. What concerns a
+//! claim, its crew included, ends with it.
 //!
 //! Each change is one transaction that starts with who asks and how the haul is
 //! at that moment, so nothing here can overtake anything else. Unlike a place or
@@ -40,6 +42,14 @@ const CLOSED_KEPT_EACH: u32 = 50;
 /// The same for all whose poster is gone, or deleting an account and making
 /// another would get around it.
 const CLOSED_KEPT_ORPHANED: u32 = 100;
+
+/// Seats that a holder may offer.
+const MAX_SEATS: u32 = 7;
+/// Of the free parts listed at once, and of their text.
+const FREE_SHOWN: usize = 500;
+/// Of those, of one poster, so that nobody crowds out the others.
+const FREE_SHOWN_EACH: usize = 100;
+const FREE_BYTES: usize = 2 * 1024 * 1024;
 
 const POSTS: Rate = Rate {
     burst: 10.0,
@@ -126,14 +136,46 @@ pub struct Person {
     name: String,
 }
 
+/// Somebody who took a seat.
+#[derive(Debug, Serialize)]
+pub struct Mate {
+    id: String,
+    name: String,
+    role: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Part {
     pub id: String,
     pub holder: Option<Person>,
-    /// Only told to the holder, who proves with it that the part is still theirs.
+    /// Only told to the holder and the crew, who prove with it that the part is
+    /// still the one they know.
     pub claim: Option<String>,
     pickups: Vec<Marked>,
     deliveries: Vec<Marked>,
+    /// How many the holder would like along, without themself.
+    seats: u32,
+    /// In the order they joined.
+    crew: Vec<Mate>,
+}
+
+/// A part that nobody has, with what says which haul it is from.
+#[derive(Debug, Serialize)]
+pub struct FreePart {
+    haul: String,
+    title: String,
+    poster: Option<Person>,
+    /// Which part of the haul it is, counting from 1, and how many there are.
+    number: u32,
+    of: u32,
+    part: Part,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FreeParts {
+    epoch: String,
+    revision: u64,
+    parts: Vec<FreePart>,
 }
 
 /// A haul as one reader sees it.
@@ -161,6 +203,10 @@ struct Counts {
     picked_up: u32,
     delivered: u32,
     mine: u32,
+    /// Open seats.
+    seats: u32,
+    /// Parts in whose crew the reader is.
+    crewed: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -209,6 +255,16 @@ struct FoundPart {
     claim: Option<String>,
     pickups: Vec<bool>,
     deliveries: Vec<bool>,
+    seats: u32,
+    /// The crew, and whoever was removed from it.
+    places: Vec<Seat>,
+}
+
+/// An account's row in a crew.
+struct Seat {
+    account: String,
+    role: String,
+    removed: bool,
 }
 
 fn marks(done: &[bool]) -> String {
@@ -257,7 +313,7 @@ fn find(connection: &Connection, id: &str) -> Result<Found, Problem> {
 
 impl Found {
     fn part(&self, connection: &Connection, id: &str) -> Result<FoundPart, Problem> {
-        let query = "SELECT id, holder, claim, pickups_done, deliveries_done
+        let query = "SELECT id, holder, claim, pickups_done, deliveries_done, seats
                      FROM haul_parts WHERE haul = ?1 AND id = ?2";
         let found = connection.query_row(query, params![self.number, id], |row| {
             Ok(FoundPart {
@@ -266,9 +322,22 @@ impl Found {
                 claim: row.get(2)?,
                 pickups: read_marks(row, 3)?,
                 deliveries: read_marks(row, 4)?,
+                seats: row.get(5)?,
+                places: Vec::new(),
             })
         });
-        found.optional()?.ok_or(Problem::NotFound)
+        let mut found = found.optional()?.ok_or(Problem::NotFound)?;
+        let query = "SELECT account, role, removed FROM haul_crew WHERE part = ?1";
+        let mut query = connection.prepare(query)?;
+        let places = query.query_map([&found.id], |row| {
+            Ok(Seat {
+                account: row.get(0)?,
+                role: row.get(1)?,
+                removed: row.get(2)?,
+            })
+        })?;
+        found.places = places.collect::<Result<_, _>>()?;
+        Ok(found)
     }
 
     fn need_open(&self) -> Result<(), Problem> {
@@ -294,10 +363,12 @@ impl Found {
         by.need(Permission::ManageHauls)
     }
 
-    /// The accounts of whoever posted it and of all who have a part of it.
+    /// The accounts of whoever posted it and of all who have a part of it or are
+    /// in the crew of one.
     fn concerns(&self, connection: &Connection) -> rusqlite::Result<HashSet<String>> {
-        let query = "SELECT DISTINCT holder FROM haul_parts
-                     WHERE haul = ?1 AND holder IS NOT NULL";
+        let query = "SELECT holder FROM haul_parts WHERE haul = ?1 AND holder IS NOT NULL
+                     UNION SELECT account FROM haul_parts JOIN haul_crew ON part = haul_parts.id
+                     WHERE haul = ?1 AND NOT removed";
         let mut query = connection.prepare(query)?;
         let holders = query.query_map([self.number], |row| row.get(0))?;
         holders.chain(self.poster.clone().map(Ok)).collect()
@@ -338,6 +409,43 @@ impl FoundPart {
     fn is_held_by(&self, account: &Account) -> bool {
         self.holder.as_ref() == Some(&account.id)
     }
+
+    fn crew(&self) -> impl Iterator<Item = &Seat> {
+        self.places.iter().filter(|seat| !seat.removed)
+    }
+
+    fn in_crew(&self, account: &str) -> Option<&Seat> {
+        self.crew().find(|seat| seat.account == account)
+    }
+
+    fn was_removed(&self, account: &str) -> bool {
+        let mut places = self.places.iter();
+        places.any(|seat| seat.removed && seat.account == account)
+    }
+
+    fn is_delivered(&self) -> bool {
+        let mut stops = self.pickups.iter().chain(&self.deliveries);
+        stops.all(|done| *done)
+    }
+}
+
+/// A role is a short word. Which ones there are is for apps to say.
+fn is_role(role: &str) -> bool {
+    let is_allowed = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+    (1..=32).contains(&role.len()) && role.bytes().all(is_allowed)
+}
+
+/// The stops of a part as they are kept, with which of them are done.
+fn marked(row: &Row, stops: usize, pickups: usize) -> rusqlite::Result<Stops<Marked>> {
+    let kept: Stops<Stop> = read(row, stops)?;
+    let join = |stops: Vec<Stop>, done: Vec<bool>| {
+        let stops = stops.into_iter().zip(done);
+        stops.map(|(stop, done)| Marked { stop, done }).collect()
+    };
+    Ok(Stops {
+        pickups: join(kept.pickups, read_marks(row, pickups)?),
+        deliveries: join(kept.deliveries, read_marks(row, pickups + 1)?),
+    })
 }
 
 fn raise_revision(connection: &Connection) -> rusqlite::Result<()> {
@@ -368,7 +476,14 @@ pub fn go_on_from(connection: &Connection, other: u64) -> rusqlite::Result<()> {
 pub fn forget_account(connection: &Connection, id: &str, now: u64) -> rusqlite::Result<()> {
     let changed = connection.execute(
         "UPDATE hauls SET version = version + 1
-         WHERE poster = ?1 OR number IN (SELECT haul FROM haul_parts WHERE holder = ?1)",
+         WHERE poster = ?1 OR number IN (SELECT haul FROM haul_parts WHERE holder = ?1)
+             OR number IN (SELECT haul FROM haul_parts JOIN haul_crew ON part = haul_parts.id
+                 WHERE account = ?1 AND NOT removed)",
+        [id],
+    )?;
+    // The crews of the parts they hold. Their own seats go with the account.
+    connection.execute(
+        "DELETE FROM haul_crew WHERE part IN (SELECT id FROM haul_parts WHERE holder = ?1)",
         [id],
     )?;
     if changed == 0 {
@@ -381,7 +496,7 @@ pub fn forget_account(connection: &Connection, id: &str, now: u64) -> rusqlite::
         [id],
     )?;
     connection.execute(
-        "UPDATE haul_parts SET holder = NULL, claim = NULL WHERE holder = ?1",
+        "UPDATE haul_parts SET holder = NULL, claim = NULL, seats = 0 WHERE holder = ?1",
         [id],
     )?;
     connection.execute(
@@ -460,28 +575,51 @@ fn show(connection: &Connection, id: &str, by: &Account) -> Result<Haul, Problem
     });
     let (number, mut haul) = found.optional()?.ok_or(Problem::NotFound)?;
     haul.epoch = epoch;
+    let mut crews = crews(connection, number, &names)?;
     let mut query = connection.prepare(
-        "SELECT id, holder, claim, pickups_done, deliveries_done, stops
+        "SELECT id, holder, claim, pickups_done, deliveries_done, stops, seats
          FROM haul_parts WHERE haul = ?1 ORDER BY position",
     )?;
-    let marked = |stops: Vec<Stop>, done: Vec<bool>| {
-        let stops = stops.into_iter().zip(done);
-        stops.map(|(stop, done)| Marked { stop, done }).collect()
-    };
     let parts = query.query_map([number], |row| {
+        let id: String = row.get(0)?;
         let holder: Option<String> = row.get(1)?;
-        let is_theirs = holder.as_ref() == Some(&by.id);
-        let stops: Stops<Stop> = read(row, 5)?;
+        let crew = crews.remove(&id).unwrap_or_default();
+        let is_theirs = holder.as_ref() == Some(&by.id) || crew.iter().any(|mate| mate.id == by.id);
+        let stops = marked(row, 5, 3)?;
         Ok(Part {
-            id: row.get(0)?,
+            id,
             claim: row.get::<_, Option<String>>(2)?.filter(|_| is_theirs),
             holder: person(holder, &names),
-            pickups: marked(stops.pickups, read_marks(row, 3)?),
-            deliveries: marked(stops.deliveries, read_marks(row, 4)?),
+            pickups: stops.pickups,
+            deliveries: stops.deliveries,
+            seats: row.get(6)?,
+            crew,
         })
     })?;
     haul.parts = parts.collect::<Result<_, _>>()?;
     Ok(haul)
+}
+
+/// The crews of the parts of a haul, by the ID of the part.
+fn crews(
+    connection: &Connection,
+    haul: i64,
+    names: &HashMap<String, String>,
+) -> rusqlite::Result<HashMap<String, Vec<Mate>>> {
+    let mut query = connection.prepare(
+        "SELECT part, account, role FROM haul_parts JOIN haul_crew ON part = haul_parts.id
+         WHERE haul = ?1 AND NOT removed ORDER BY joined_at, haul_crew.rowid",
+    )?;
+    let mut crews: HashMap<String, Vec<Mate>> = HashMap::new();
+    let mut rows = query.query([haul])?;
+    while let Some(row) = rows.next()? {
+        if let Some(Person { id, name }) = person(Some(row.get(1)?), names) {
+            let role = row.get(2)?;
+            let crew = crews.entry(row.get(0)?).or_default();
+            crew.push(Mate { id, name, role });
+        }
+    }
+    Ok(crews)
 }
 
 /// The hauls that `which` picks, in its order. Two steps, because the parts of
@@ -497,13 +635,24 @@ fn summaries(
     let mut counting = connection.prepare(
         "SELECT count(*),
              sum(NOT delivered AND NOT picked_up AND holder IS NULL),
-             sum(NOT delivered AND picked_up), sum(delivered), sum(holder IS ?2)
-         FROM (SELECT holder,
+             sum(NOT delivered AND picked_up), sum(delivered), sum(holder IS ?2),
+             sum(CASE WHEN delivered OR holder IS NULL OR seats = 0 THEN 0 ELSE
+                 seats - (SELECT count(*) FROM haul_crew INDEXED BY haul_crew_present
+                     WHERE part = counted.id AND NOT removed) END)
+         FROM (SELECT id, holder, seats,
                  instr(pickups_done || deliveries_done, '0') = 0 AS delivered,
                  instr(pickups_done, '0') = 0
                      AND (pickups_done <> '' OR holder IS NOT NULL) AS picked_up
-             FROM haul_parts WHERE haul = ?1)",
+             FROM haul_parts WHERE haul = ?1) AS counted",
     )?;
+    // Once for all of them, from the few seats that the reader has.
+    let mut theirs = connection.prepare(
+        "SELECT haul, count(*) FROM haul_crew JOIN haul_parts ON haul_parts.id = part
+         WHERE account = ?1 AND NOT removed GROUP BY haul",
+    )?;
+    let crewed: HashMap<i64, u32> = theirs
+        .query_map([&by.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
     let mut query = connection.prepare(&format!(
         "SELECT number, id, version, title, poster, posted_at, closed_at, outcome, scu, origins,
              destinations
@@ -511,6 +660,7 @@ fn summaries(
     ))?;
     let hauls = query.query_map([], |row| {
         let number: i64 = row.get(0)?;
+        let closed_at: Option<u64> = row.get(6)?;
         let counts = counting.query_row(params![number, by.id], |row| {
             Ok(Counts {
                 parts: row.get(0)?,
@@ -518,6 +668,9 @@ fn summaries(
                 picked_up: row.get(2)?,
                 delivered: row.get(3)?,
                 mine: row.get(4)?,
+                // Nobody can take a seat any more.
+                seats: if closed_at.is_some() { 0 } else { row.get(5)? },
+                crewed: crewed.get(&number).copied().unwrap_or_default(),
             })
         })?;
         Ok(Summary {
@@ -526,7 +679,7 @@ fn summaries(
             title: row.get(3)?,
             poster: person(row.get(4)?, names),
             posted_at: row.get(5)?,
-            closed_at: row.get(6)?,
+            closed_at,
             outcome: Outcome::read(row, 7)?,
             scu: row.get(8)?,
             from: read(row, 9)?,
@@ -535,6 +688,99 @@ fn summaries(
         })
     })?;
     hauls.collect()
+}
+
+/// The free parts of open hauls, newest haul first.
+///
+/// What keeps this cheap: there are at most 200 open hauls, found by
+/// `hauls_by_end`, and the parts of each come from `haul_parts_free`, which has
+/// only those that nobody has. The others are never read, however many they are,
+/// nor is a haul of a poster who has their share of the list already.
+/// `steps` gets what SQLite had to do.
+fn free_parts(
+    connection: &Connection,
+    names: &HashMap<String, String>,
+    #[cfg(test)] steps: &mut Steps,
+) -> rusqlite::Result<Vec<FreePart>> {
+    let mut hauls = connection.prepare(
+        "SELECT number, id, title, poster FROM hauls WHERE closed_at IS NULL
+         ORDER BY posted_at DESC, number DESC",
+    )?;
+    let mut parts = connection.prepare(
+        "SELECT id, position, stops, pickups_done, deliveries_done
+         FROM haul_parts INDEXED BY haul_parts_free
+         WHERE haul = ?1 AND holder IS NULL AND instr(pickups_done || deliveries_done, '0') > 0
+         ORDER BY position",
+    )?;
+    // Positions count from 0 without gaps, and this is one look at the index.
+    let mut counting =
+        connection.prepare("SELECT max(position) + 1 FROM haul_parts WHERE haul = ?1")?;
+    let (mut free, mut bytes) = (Vec::new(), 0);
+    let mut shown: HashMap<Option<String>, usize> = HashMap::new();
+    let mut rows = hauls.query([])?;
+    'hauls: while let Some(haul) = rows.next()? {
+        let number: i64 = haul.get(0)?;
+        let theirs = shown.entry(haul.get(3)?).or_default();
+        if *theirs == FREE_SHOWN_EACH {
+            continue;
+        }
+        let mut found = parts.query([number])?;
+        let mut of = None;
+        while let Some(row) = found.next()? {
+            let of = match of {
+                Some(of) => of,
+                None => *of.insert(counting.query_row([number], |row| row.get(0))?),
+            };
+            let stops = marked(row, 2, 3)?;
+            let part = FreePart {
+                haul: haul.get(1)?,
+                title: haul.get(2)?,
+                poster: person(haul.get(3)?, names),
+                number: row.get::<_, u32>(1)? + 1,
+                of,
+                // Without a holder there are neither seats nor a crew.
+                part: Part {
+                    id: row.get(0)?,
+                    holder: None,
+                    claim: None,
+                    pickups: stops.pickups,
+                    deliveries: stops.deliveries,
+                    seats: 0,
+                    crew: Vec::new(),
+                },
+            };
+            bytes += kept(&part).len() + 1;
+            if bytes > FREE_BYTES {
+                break 'hauls;
+            }
+            free.push(part);
+            *theirs += 1;
+            if free.len() == FREE_SHOWN {
+                break 'hauls;
+            }
+            if *theirs == FREE_SHOWN_EACH {
+                break;
+            }
+        }
+    }
+    drop(rows);
+    #[cfg(test)]
+    for statement in [hauls, parts, counting] {
+        use rusqlite::StatementStatus::{FullscanStep, Sort, VmStep};
+        steps.work += statement.get_status(VmStep);
+        steps.scanned += statement.get_status(FullscanStep);
+        steps.sorts += statement.get_status(Sort);
+    }
+    Ok(free)
+}
+
+/// How much work a query was for SQLite, which tests can tell without a clock.
+#[cfg(test)]
+#[derive(Default)]
+pub struct Steps {
+    pub work: i32,
+    pub scanned: i32,
+    pub sorts: i32,
 }
 
 fn insert(change: &Transaction, new: &NewHaul, by: &Account, now: u64) -> rusqlite::Result<String> {
@@ -613,6 +859,22 @@ impl Database {
         let change = self.connection.transaction()?;
         let by = reader(&change, by)?;
         show(&change, id, &by)
+    }
+
+    pub fn free_parts(&mut self, by: &str) -> Result<FreeParts, Problem> {
+        let change = self.connection.transaction()?;
+        reader(&change, by)?;
+        let names = names(&change)?;
+        Ok(FreeParts {
+            epoch: epoch(&change)?,
+            revision: revision(&change)?,
+            parts: free_parts(
+                &change,
+                &names,
+                #[cfg(test)]
+                &mut self.free_steps,
+            )?,
+        })
     }
 
     /// Whom an open haul concerns, if `by` is one of them.
@@ -742,11 +1004,56 @@ impl Database {
         }
         self.allowances.change(&by, now)?;
         change.execute(
-            "UPDATE haul_parts SET holder = NULL, claim = NULL,
+            "UPDATE haul_parts SET holder = NULL, claim = NULL, seats = 0,
                  pickups_done = replace(pickups_done, '1', '0'),
                  deliveries_done = replace(deliveries_done, '1', '0')
              WHERE id = ?1",
             [&part.id],
+        )?;
+        change.execute("DELETE FROM haul_crew WHERE part = ?1", [&part.id])?;
+        haul.has_changed(&change)?;
+        let shown = show(&change, id, &by)?;
+        change.commit()?;
+        Ok(shown)
+    }
+
+    /// Say how many the holder of a part would like along.
+    pub fn set_seats(
+        &mut self,
+        by: &str,
+        id: &str,
+        part: &str,
+        claim: &str,
+        seats: u32,
+        now: u64,
+    ) -> Result<Haul, Problem> {
+        if seats > MAX_SEATS {
+            return Err(Problem::BadRequest("A crew has at most 7 seats."));
+        }
+        let change = begin(&mut self.connection)?;
+        let by = reader(&change, by)?;
+        let haul = find(&change, id)?;
+        let part = haul.part(&change, part)?;
+        haul.need_open()?;
+        if part.claim.as_deref() != Some(claim) {
+            return Err(Problem::PartTaken);
+        }
+        // The crew knows the claim as well.
+        if !part.is_held_by(&by) {
+            return Err(Problem::NotAllowed(
+                "Only whoever has this part can say how many seats it has.",
+            ));
+        }
+        if seats == part.seats {
+            return show(&change, id, &by);
+        }
+        if (seats as usize) < part.crew().count() {
+            return Err(Problem::SeatsTaken);
+        }
+        self.allowances.change(&by, now)?;
+        change.execute(
+            "UPDATE haul_parts SET seats = ?2 WHERE id = ?1",
+            params![part.id, seats],
         )?;
         haul.has_changed(&change)?;
         let shown = show(&change, id, &by)?;
@@ -754,8 +1061,118 @@ impl Database {
         Ok(shown)
     }
 
-    /// Note at which stops the holder of a part is done. The haul closes with
-    /// the last one.
+    /// Take a seat in the crew of a part that `holder` has, or change the role
+    /// of one who already has a seat.
+    pub fn join_crew(
+        &mut self,
+        by: &str,
+        id: &str,
+        part: &str,
+        role: &str,
+        holder: &str,
+        now: u64,
+    ) -> Result<Haul, Problem> {
+        if !is_role(role) {
+            return Err(Problem::BadRequest("That isn't a role."));
+        }
+        let change = begin(&mut self.connection)?;
+        let by = reader(&change, by)?;
+        let haul = find(&change, id)?;
+        let part = haul.part(&change, part)?;
+        haul.need_open()?;
+        // Not whom the player meant to fly with.
+        if part.holder.as_deref() != Some(holder) {
+            return Err(Problem::PartTaken);
+        }
+        if part.is_held_by(&by) {
+            return Err(Problem::OwnPart);
+        }
+        if part.was_removed(&by.id) {
+            return Err(Problem::NotAllowed(
+                "Whoever has this part removed you from its crew, so you can't join it again \
+                 until they give the part back.",
+            ));
+        }
+        let had = part.in_crew(&by.id);
+        match had {
+            Some(seat) if seat.role == role => return show(&change, id, &by),
+            Some(_) => {}
+            None if part.is_delivered() || part.crew().count() >= part.seats as usize => {
+                return Err(Problem::NoSeat);
+            }
+            None => {}
+        }
+        self.allowances.change(&by, now)?;
+        // Who changes the role keeps their place in the order.
+        change.execute(
+            "INSERT INTO haul_crew (part, account, role, joined_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (part, account) DO UPDATE SET role = excluded.role",
+            params![part.id, by.id, role, now],
+        )?;
+        haul.has_changed(&change)?;
+        let shown = show(&change, id, &by)?;
+        change.commit()?;
+        Ok(shown)
+    }
+
+    /// Leave a crew, or as the holder of the part remove `account` from it. With
+    /// `claim`, only as long as that is the one the part is held by.
+    pub fn leave_crew(
+        &mut self,
+        by: &str,
+        id: &str,
+        part: &str,
+        account: &str,
+        claim: Option<&str>,
+        now: u64,
+    ) -> Result<Haul, Problem> {
+        let change = begin(&mut self.connection)?;
+        let by = reader(&change, by)?;
+        let haul = find(&change, id)?;
+        let part = haul.part(&change, part)?;
+        haul.need_open()?;
+        if claim.is_some() && part.claim.as_deref() != claim {
+            return Err(Problem::PartTaken);
+        }
+        let leaves = by.id == account;
+        if !leaves && !part.is_held_by(&by) {
+            return Err(Problem::NotAllowed(
+                "Only whoever has this part can remove somebody from its crew.",
+            ));
+        }
+        if part.in_crew(account).is_none() {
+            // Whoever left a moment ago must not come back against what the holder
+            // was asked. Nobody can see this, so no version goes up.
+            if !leaves && claim.is_some() && !part.was_removed(account) {
+                let barred = change.execute(
+                    "INSERT INTO haul_crew (part, account, role, joined_at, removed)
+                     SELECT ?1, id, '', ?3, 1 FROM accounts WHERE id = ?2",
+                    params![part.id, account, now],
+                )?;
+                if barred > 0 {
+                    self.allowances.change(&by, now)?;
+                }
+            }
+            let shown = show(&change, id, &by)?;
+            change.commit()?;
+            return Ok(shown);
+        }
+        self.allowances.change(&by, now)?;
+        // Who was removed is remembered for as long as the claim lasts.
+        let query = if leaves {
+            "DELETE FROM haul_crew WHERE part = ?1 AND account = ?2"
+        } else {
+            "UPDATE haul_crew SET removed = 1 WHERE part = ?1 AND account = ?2"
+        };
+        change.execute(query, [&part.id, account])?;
+        haul.has_changed(&change)?;
+        let shown = show(&change, id, &by)?;
+        change.commit()?;
+        Ok(shown)
+    }
+
+    /// Note at which stops the holder of a part is done, or its crew. The haul
+    /// closes with the last one.
     pub fn set_progress(
         &mut self,
         by: &str,
@@ -768,7 +1185,8 @@ impl Database {
         let by = reader(&change, by)?;
         let haul = find(&change, id)?;
         let part = haul.part(&change, part)?;
-        let is_theirs = part.is_held_by(&by) && part.claim.as_ref() == Some(&progress.claim);
+        let is_theirs = (part.is_held_by(&by) || part.in_crew(&by.id).is_some())
+            && part.claim.as_ref() == Some(&progress.claim);
         let same = part.pickups == progress.pickups && part.deliveries == progress.deliveries;
         // Also once the haul is closed: that may be what this very progress did,
         // and the app had no answer.

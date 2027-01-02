@@ -18,6 +18,9 @@ pub enum Problem {
     PartTaken,
     HaulClosed,
     HaulChanged,
+    SeatsTaken,
+    NoSeat,
+    OwnPart,
     PartyChanged,
     NoParty,
     WrongPassword,
@@ -93,6 +96,21 @@ impl Problem {
                 StatusCode::CONFLICT,
                 "haul_changed",
                 "This haul has just been changed. Look at it again first.",
+            ),
+            Self::SeatsTaken => (
+                StatusCode::CONFLICT,
+                "seats_taken",
+                "More are in this crew than that. Somebody has to leave it first.",
+            ),
+            Self::NoSeat => (
+                StatusCode::CONFLICT,
+                "no_seat",
+                "There is no open seat in this crew.",
+            ),
+            Self::OwnPart => (
+                StatusCode::CONFLICT,
+                "own_part",
+                "This is your own part, so you can't take a seat in its crew.",
             ),
             Self::PartyChanged => (
                 StatusCode::CONFLICT,

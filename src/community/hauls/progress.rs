@@ -85,6 +85,17 @@ impl Reports {
         (failures.max().unwrap_or(0), self.rest.failures)
     }
 
+    /// Whoever has left a crew may join it again, and then the claim is the same
+    /// as before. So it counts again once the player is seen in that crew.
+    pub(super) fn come_back(&mut self, haul: &Haul, me: &str) {
+        let is_back = |claim: &Claim| {
+            let part = haul.is_open().then(|| haul.part_of(claim)).flatten();
+            claim.id == haul.id && part.is_some_and(|part| part.is_crewed_by(me))
+        };
+        self.claims
+            .retain(|claim, report| !(report.over && is_back(claim)));
+    }
+
     /// The server was restored, so nothing it said still has to be so. One that
     /// claims it all the time must not keep the app busy.
     pub fn start_over(&mut self) {
@@ -450,10 +461,31 @@ impl Data {
         all
     }
 
-    /// The player has freed a part of this haul, so there is nothing more to say
-    /// about claims that it doesn't have any more.
-    pub fn give_back(&mut self, plan: &SharedPlan, account: &str, haul: &Haul) {
+    /// A claim is over for the player, and so is what was settled of it, unless
+    /// they may get it back: whoever has left a crew can join it again, and the
+    /// plan they still have must not undo what the others have done since.
+    fn forget(&mut self, claim: &Claim, me: &str, haul: Option<&Haul>) {
+        let may_return = haul.is_some_and(|haul| {
+            let mut parts = haul.parts.iter();
+            let part = parts.find(|part| part.id == claim.part);
+            haul.is_open()
+                && part.is_some_and(|part| {
+                    part.crew.is_some() && part.holder.is_some() && !part.is_held_by(me)
+                })
+        });
+        // Nothing is kept of a mission that has left the plan.
+        let is_left = |kept: &HaulProgress| kept.left.is_some();
+        if !may_return || self.settled.get(claim).is_some_and(is_left) {
+            self.settled.remove(claim);
+        }
+    }
+
+    /// The player has given a part of this haul back, freed it or left its crew,
+    /// so there is nothing more to say about claims that it doesn't have for them
+    /// any more.
+    pub fn give_back(&mut self, plan: &SharedPlan, key: &Key, me: &str, haul: &Haul) {
         let flown = self.note_plan(plan);
+        let account = fingerprint(&key.address, me);
         let claims = flown.parts.keys().chain(self.settled.keys());
         let over: BTreeSet<Claim> = claims
             .filter(|claim| claim.server == account && claim.id == haul.id)
@@ -461,7 +493,7 @@ impl Data {
             .cloned()
             .collect();
         for claim in over {
-            self.settled.remove(&claim);
+            self.forget(&claim, me, Some(haul));
             self.reports.claims.entry(claim).or_default().over = true;
         }
     }
@@ -722,7 +754,8 @@ impl Community {
                     until: Some(Instant::now() + REPORT_EVERY),
                 };
                 if !still_ours {
-                    data.settled.remove(claim);
+                    let haul = data.whole.get(&claim.id).cloned();
+                    data.forget(claim, me, haul.as_ref());
                 }
                 return;
             }
@@ -752,7 +785,10 @@ impl Community {
             }
         }
         if report.over {
-            data.settled.remove(claim);
+            // Of a haul that is closed or gone, nothing can come back.
+            let haul = data.whole.get(&claim.id).cloned();
+            let haul = haul.filter(|_| trouble.code() == "part_taken");
+            data.forget(claim, me, haul.as_ref());
         }
     }
 

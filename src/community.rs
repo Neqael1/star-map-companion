@@ -2092,6 +2092,10 @@ mod tests {
         issued: usize,
         /// Who `/v1/me` says we are; without it, what server 0.1.0 says.
         account: Option<Value>,
+        /// Who the next to sign in is, if not the same as everybody else.
+        signs_in_as: Option<Value>,
+        /// The accounts of those who aren't, by their tokens.
+        accounts: HashMap<String, Value>,
         /// `METHOD /path authorization` of every request.
         seen: Vec<String>,
         /// The bodies of requests made with a key, by `METHOD /path`.
@@ -2188,6 +2192,10 @@ mod tests {
             if let Some(hold) = hold {
                 hold.notified().await;
             }
+            let race = self.script().hauls.racer(&line);
+            if let Some(race) = race {
+                race.wait().await;
+            }
             if line == "POST /v1/live/here" {
                 let takes = self.script().live.here_time();
                 match takes {
@@ -2216,7 +2224,8 @@ mod tests {
                 Some(Fault::Endless) => return Body::new(Endless(None)).into_response(),
             }
             let mut script = self.script();
-            let account = (script.account.clone())
+            let account = (script.accounts.get(&token).cloned())
+                .or_else(|| script.account.clone())
                 .unwrap_or_else(|| json!({"id": "a1", "name": "Mira", "role": "owner"}));
             if line == "GET /v1/status" {
                 let (min, max) = script.api.unwrap_or((1, 1));
@@ -2252,6 +2261,13 @@ mod tests {
                 script.issued += 1;
                 let token = format!("secret-token-{:030}", script.issued);
                 script.tokens.push(token.clone());
+                let account = match script.signs_in_as.take() {
+                    Some(other) => {
+                        script.accounts.insert(token.clone(), other.clone());
+                        other
+                    }
+                    None => account,
+                };
                 return json_answer(200, json!({"token": token, "account": account}));
             }
             if !script.tokens.contains(&token) {
@@ -2852,7 +2868,7 @@ mod tests {
         assert_eq!(app.keyring.uses.load(Ordering::SeqCst), 0);
     }
 
-    const ROUTES: [(&str, &str); 42] = [
+    const ROUTES: [(&str, &str); 46] = [
         ("GET", "/api/community"),
         ("DELETE", "/api/community"),
         ("POST", "/api/community/sign-in"),
@@ -2894,6 +2910,10 @@ mod tests {
         ("POST", "/api/community/hauls/h1/parts/p1/claim"),
         ("DELETE", "/api/community/hauls/h1/parts/p1/claim"),
         ("PUT", "/api/community/hauls/h1/close"),
+        ("GET", "/api/community/hauls/free-parts"),
+        ("PUT", "/api/community/hauls/h1/parts/p1/seats"),
+        ("PUT", "/api/community/hauls/h1/parts/p1/crew"),
+        ("DELETE", "/api/community/hauls/h1/parts/p1/crew/a2"),
         ("GET", "/signed-in"),
     ];
 

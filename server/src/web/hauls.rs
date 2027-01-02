@@ -2,7 +2,7 @@
 //! it takes a mission from a plan. A browser may do everything else.
 
 use super::*;
-use crate::store::{Board, Haul, NewHaul, Outcome, Progress};
+use crate::store::{Board, FreeParts, Haul, NewHaul, Outcome, Progress};
 
 /// Fifty parts with all their stops. Everything else is far smaller.
 const HAUL_LIMIT: usize = 128 * 1024;
@@ -16,6 +16,7 @@ pub fn routes() -> Router<Arc<App>> {
     let posting = post(post_haul).layer(DefaultBodyLimit::max(HAUL_LIMIT));
     Router::new()
         .route("/v1/hauls", posting.get(hauls))
+        .route("/v1/hauls/free-parts", get(free_parts))
         .route("/v1/hauls/{id}", get(haul))
         .route("/v1/hauls/{id}/close", put(close))
         .route(
@@ -23,6 +24,9 @@ pub fn routes() -> Router<Arc<App>> {
             post(claim).delete(free),
         )
         .route("/v1/hauls/{id}/parts/{part}/progress", put(progress))
+        .route("/v1/hauls/{id}/parts/{part}/seats", put(seats))
+        .route("/v1/hauls/{id}/parts/{part}/crew", put(join))
+        .route("/v1/hauls/{id}/parts/{part}/crew/{account}", delete(leave))
 }
 
 /// Do `work` for whoever is signed in. The database is told who asks and what
@@ -48,6 +52,17 @@ async fn hauls(State(app): State<Arc<App>>, caller: Caller) -> Result<Json<Board
     app.signed_in(caller, |database, account, _| database.hauls(&account.id))
         .await
         .map(Json)
+}
+
+async fn free_parts(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+) -> Result<Json<FreeParts>, Problem> {
+    app.signed_in(caller, |database, account, _| {
+        database.free_parts(&account.id)
+    })
+    .await
+    .map(Json)
 }
 
 async fn haul(
@@ -160,6 +175,82 @@ async fn progress(
     let progress: Progress = body(request).await?;
     change(&app, caller, move |database, by, now| {
         database.set_progress(by, &id, &part, &progress, now)
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct Seats {
+    claim: String,
+    seats: u32,
+}
+
+async fn seats(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    PartOf(id, part): PartOf,
+    request: Request,
+) -> Result<Json<Haul>, Problem> {
+    may_change(&app, caller).await?;
+    let Seats { claim, seats } = body(request).await?;
+    change(&app, caller, move |database, by, now| {
+        database.set_seats(by, &id, &part, &claim, seats, now)
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct Joining {
+    role: String,
+    /// Whom the player saw as the holder.
+    holder: String,
+}
+
+async fn join(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    PartOf(id, part): PartOf,
+    request: Request,
+) -> Result<Json<Haul>, Problem> {
+    may_change(&app, caller).await?;
+    let Joining { role, holder } = body(request).await?;
+    change(&app, caller, move |database, by, now| {
+        database.join_crew(by, &id, &part, &role, &holder, now)
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Default, Deserialize)]
+struct Leaving {
+    claim: Option<String>,
+}
+
+/// The IDs of a haul, of one of its parts and of an account in an address.
+struct MateOf(String, String, String);
+
+impl<S: Send + Sync> FromRequestParts<S> for MateOf {
+    type Rejection = Problem;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Problem> {
+        let ids = Path::from_request_parts(parts, state).await;
+        ids.map(|Path((haul, part, account))| Self(haul, part, account))
+            .map_err(|_| Problem::NotFound)
+    }
+}
+
+async fn leave(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    MateOf(id, part, account): MateOf,
+    request: Request,
+) -> Result<Json<Haul>, Problem> {
+    may_change(&app, caller).await?;
+    let Leaving { claim } = body_if_any(request).await?;
+    change(&app, caller, move |database, by, now| {
+        database.leave_crew(by, &id, &part, &account, claim.as_deref(), now)
     })
     .await
     .map(Json)

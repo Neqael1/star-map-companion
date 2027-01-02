@@ -266,6 +266,9 @@ pub struct News {
     /// Counts the changes to hauls. `None` if the server knows none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hauls: Option<u64>,
+    /// Counts the changes to operations. `None` if the server knows none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operations: Option<u64>,
     /// `None` if the server knows no parties for hauls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     haul_parties: Option<Vec<HaulParty>>,
@@ -281,6 +284,7 @@ impl News {
         };
         let fits = news.online.len() <= ONLINE_LIMIT;
         let fits = fits && news.visible.is_some() && news.hauls.is_none_or(|it| it <= WHOLE);
+        let fits = fits && news.operations.is_none_or(|it| it <= WHOLE);
         let parties = || news.haul_parties.iter().flatten();
         let fits = fits && are_hauls(parties().map(|party| &party.haul));
         let fits = fits && parties().all(|party| party.members <= PARTY_LIMIT);
@@ -305,6 +309,7 @@ impl News {
             visible: None,
             party: None,
             hauls: None,
+            operations: None,
             haul_parties: None,
         }
     }
@@ -370,12 +375,14 @@ pub struct View {
     pub shown: bool,
 }
 
-/// What hauls have to know.
+/// What hauls and operations have to know.
 #[derive(Clone, Copy)]
 pub struct Heard {
     pub stream: u64,
     /// The revision of the hauls. `None` if the server knows no hauls.
     pub hauls: Option<u64>,
+    /// The same for operations.
+    pub operations: Option<u64>,
 }
 
 /// A card of the player that the server has accepted.
@@ -562,6 +569,13 @@ impl Live {
         Some(last.news.hauls.is_some())
     }
 
+    /// The same for operations.
+    pub fn knows_operations(&self, key: &Key) -> Option<bool> {
+        let last = self.last();
+        let last = last.as_ref().filter(|last| last.key == *key)?;
+        Some(last.news.operations.is_some())
+    }
+
     /// `None` without a connection for this key.
     pub fn heard(&self, key: &Key) -> Option<Heard> {
         let last = self.last();
@@ -571,6 +585,7 @@ impl Live {
         Some(Heard {
             stream: last.stream,
             hauls: last.news.hauls,
+            operations: last.news.operations,
         })
     }
 

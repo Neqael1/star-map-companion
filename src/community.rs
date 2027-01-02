@@ -9,6 +9,7 @@
 mod card;
 mod hauls;
 mod live;
+mod operations;
 pub mod reports;
 mod share;
 
@@ -63,12 +64,13 @@ const RECHECK: Duration = Duration::from_secs(15 * 60);
 /// How often the page can have the server asked who we are.
 const REFRESH_EVERY: Duration = Duration::from_secs(5);
 /// What a rank can allow. Anything else a server names means nothing here.
-const PERMISSIONS: [&str; 5] = [
+const PERMISSIONS: [&str; 6] = [
     "invite",
     "remove_members",
     "assign_ranks",
     "view_log",
     "manage_hauls",
+    "manage_operations",
 ];
 /// Far more than the server accepts, which is what explains its own limits.
 const NAME_LIMIT: usize = 200;
@@ -296,6 +298,7 @@ struct Inner {
     share: share::Share<share::Whereabouts>,
     vitals: share::Share<Vitals>,
     hauls: hauls::Hauls,
+    operations: operations::Operations,
     reports: reports::Reports,
     tried: Mutex<Tried>,
 }
@@ -458,8 +461,17 @@ fn too_large() -> Trouble {
 
 /// Text from the server, without anything that could garble the page.
 pub fn plain(text: &str, limit: usize) -> String {
+    cleaned(text, limit, false)
+}
+
+/// The same for text that may have line breaks, which are all it keeps.
+fn plain_lines(text: &str, limit: usize) -> String {
+    cleaned(text, limit, true)
+}
+
+fn cleaned(text: &str, limit: usize, lines: bool) -> String {
     let garbles = |c: &char| {
-        c.is_control()
+        (c.is_control() && !(lines && *c == '\n'))
             || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     };
     let text: String = text.chars().filter(|c| !garbles(c)).take(limit).collect();
@@ -637,6 +649,7 @@ impl Community {
             share,
             vitals,
             hauls: hauls::Hauls::default(),
+            operations: operations::Operations::default(),
             reports: reports::Reports::default(),
             tried: Mutex::new(tried),
         }))
@@ -646,6 +659,7 @@ impl Community {
     /// companion runs. Without one this only waits.
     pub fn start(&self) {
         tokio::spawn(live::follow(self.clone()));
+        tokio::spawn(operations::follow(self.clone()));
         let community = self.clone();
         tokio::spawn(async move {
             community.restore().await;
@@ -704,6 +718,7 @@ impl Community {
             .route("/api/community/blocked/{id}", delete(unblock))
             .merge(live::routes())
             .merge(hauls::routes())
+            .merge(operations::routes())
             .layer(middleware::from_fn(refuse_other_sites))
             // Another site sends the browser here, so this one checks for itself.
             .route("/signed-in", get(signed_in))
@@ -721,6 +736,7 @@ impl Community {
         self.0.wake.notify_one();
         self.0.live.wake();
         self.0.hauls.wake();
+        self.0.operations.wake();
     }
 
     fn tried(&self) -> MutexGuard<'_, Tried> {
@@ -932,6 +948,7 @@ impl Community {
             Some(key) => {
                 self.0.live.wake();
                 self.0.hauls.wake();
+                self.0.operations.wake();
                 let mut kept = self.0.kept.lock().await;
                 if *kept == Kept::Unknown {
                     *kept = Kept::Key(key);
@@ -1937,10 +1954,14 @@ fn bounded(rank: RankRequest) -> Result<Value, ApiError> {
     }
 }
 
-/// A server from before there were hauls refuses a permission it doesn't know.
+/// A server from before there were hauls or operations refuses a permission it
+/// doesn't know.
 fn known_there(community: &Community, permissions: &mut Vec<String>) {
     if community.lacks_hauls() {
         permissions.retain(|permission| permission != "manage_hauls");
+    }
+    if community.lacks_operations() {
+        permissions.retain(|permission| permission != "manage_operations");
     }
 }
 
@@ -1962,7 +1983,11 @@ async fn change_rank(
     known_there(&community, &mut request.permissions);
     let mut body = bounded(request)?;
     // Whatever else the rank allows is left as it is.
-    body["knows"] = json!(PERMISSIONS);
+    // The server may have been updated while the companion still takes it for
+    // one without operations. It must not take that as the permission's removal.
+    let mut knows = PERMISSIONS.to_vec();
+    knows.retain(|&it| it != "manage_operations" || !community.lacks_operations());
+    body["knows"] = json!(knows);
     let path = format!("/v1/ranks/{id}");
     pass_on(community, Method::PUT, path, Some(body)).await
 }
@@ -2008,6 +2033,7 @@ mod tests {
     mod board;
     mod hauls;
     mod live;
+    mod operations;
     mod reports;
     #[cfg(feature = "shared-telemetry")]
     mod share;
@@ -2103,6 +2129,7 @@ mod tests {
         hold: Option<Arc<Notify>>,
         live: live::Script,
         hauls: hauls::Script,
+        operations: operations::Script,
         reports: reports::Script,
     }
 
@@ -2284,6 +2311,9 @@ mod tests {
                 return answer;
             }
             if let Some(answer) = script.hauls.answer(&line, &body, &account) {
+                return answer;
+            }
+            if let Some(answer) = script.operations.answer(&line, &body) {
                 return answer;
             }
             match line.as_str() {
@@ -2868,7 +2898,7 @@ mod tests {
         assert_eq!(app.keyring.uses.load(Ordering::SeqCst), 0);
     }
 
-    const ROUTES: [(&str, &str); 46] = [
+    const ROUTES: [(&str, &str); 54] = [
         ("GET", "/api/community"),
         ("DELETE", "/api/community"),
         ("POST", "/api/community/sign-in"),
@@ -2914,6 +2944,14 @@ mod tests {
         ("PUT", "/api/community/hauls/h1/parts/p1/seats"),
         ("PUT", "/api/community/hauls/h1/parts/p1/crew"),
         ("DELETE", "/api/community/hauls/h1/parts/p1/crew/a2"),
+        ("GET", "/api/community/operations"),
+        ("POST", "/api/community/operations"),
+        ("GET", "/api/community/operations/o1"),
+        ("PUT", "/api/community/operations/o1"),
+        ("PUT", "/api/community/operations/o1/cancel"),
+        ("PUT", "/api/community/operations/o1/signup"),
+        ("DELETE", "/api/community/operations/o1/signup"),
+        ("DELETE", "/api/community/operations/o1/signups/a2"),
         ("GET", "/signed-in"),
     ];
 
@@ -3523,7 +3561,8 @@ mod tests {
             "remove_members",
             "assign_ranks",
             "view_log",
-            "manage_hauls"
+            "manage_hauls",
+            "manage_operations"
         ]);
         assert_eq!(saved["asked"], rank);
         for (method, path, body, line) in [

@@ -27,7 +27,7 @@ enum For {
 }
 
 /// Address, type, content and use.
-const FILES: [(&str, &str, &[u8], For); 12] = [
+const FILES: [(&str, &str, &[u8], For); 14] = [
     (
         "/portal.js",
         SCRIPT,
@@ -50,6 +50,18 @@ const FILES: [(&str, &str, &[u8], For); 12] = [
         "/haul-text.js",
         SCRIPT,
         include_bytes!("portal/haul-text.js"),
+        For::Portal,
+    ),
+    (
+        "/operations-panel.js",
+        SCRIPT,
+        include_bytes!("portal/operations-panel.js"),
+        For::Portal,
+    ),
+    (
+        "/operation-text.js",
+        SCRIPT,
+        include_bytes!("portal/operation-text.js"),
         For::Portal,
     ),
     (

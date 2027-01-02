@@ -131,7 +131,7 @@ test("members, invites and ranks are summed up with their rank", () => {
   assert.equal(rankSummary({ members: 1, default: true }), "1 member · New players get this rank");
   assert.equal(permissionNames({ permissions: [] }), "No extra permissions");
   assert.equal(permissionNames({ permissions: ["view_log", "invite", "unheard_of"] }), "May: invite people, read activity");
-  assert.deepEqual(PERMISSIONS.map(([key]) => key), ["invite", "remove_members", "assign_ranks", "view_log", "manage_hauls"]);
+  assert.deepEqual(PERMISSIONS.map(([key]) => key), ["invite", "remove_members", "assign_ranks", "view_log", "manage_hauls", "manage_operations"]);
 });
 
 test("a rank moves one step, and never past the default", () => {
@@ -166,6 +166,8 @@ test("the activity log reads as sentences, also about players who have left", ()
   assert.equal(say("haul_closed", "Andy", "Bo", { title: "Ore run", outcome: "cancelled" }), "Andy closed the haul Ore run of Bo as cancelled.");
   assert.equal(say("haul_closed", "Andy", null, { title: "Ore run", outcome: "delivered" }), "Andy closed the haul Ore run of a former member as delivered.");
   assert.equal(say("part_freed", "Andy", "Bo", { title: "Ore run" }), "Andy freed a part of the haul Ore run that Bo had claimed.");
+  for (const [kind, text] of [["operation_created", "planned"], ["operation_changed", "changed"], ["operation_cancelled", "cancelled"]]) assert.equal(say(kind, "Andy", null, { title: "Ore night" }), "Andy " + text + " the operation Ore night.");
+  assert.equal(say("signup_removed", "Andy", "Bo", { title: "Ore night" }), "Andy removed the sign-up of Bo for the operation Ore night.");
   // So can't a title.
   assert.deepEqual(logParts({ kind: "haul_posted", actor: "Ada", detail: { title: "X. Bo left" } }), [{ name: "Ada" }, " posted the haul ", { name: "X. Bo left" }, "."]);
   for (const kind of ["invite_deleted", "rank_made", "rank_deleted", "ranks_ordered"]) assert.match(say(kind, "Andy", null, { name: "Chief" }), /^Andy .+\.$/, kind);
@@ -195,7 +197,7 @@ test("what can be done to somebody comes from the server, and the risky things a
   assert.match(source, /rank\.assignable/);
   for (const words of [/Make " \+ member\.name \+ " an owner\? /, /Step down as owner\? /, /Delete the rank " \+ rank\.name \+ "\? /]) assert.match(source, words);
   const page = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
-  for (const name of ["online", "hauls", "account", "members", "invites", "ranks", "activity"]) assert.match(page, new RegExp('data-section="' + name + '"'));
+  for (const name of ["online", "hauls", "operations", "account", "members", "invites", "ranks", "activity"]) assert.match(page, new RegExp('data-section="' + name + '"'));
   assert.match(page, /see your name, rank and when you joined/);
   assert.match(page, /activity log keeps what was done for 90 days/);
 });

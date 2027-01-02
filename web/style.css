@@ -386,7 +386,7 @@ body > main { grid-row: 3; }
 .toast {
   position: fixed; z-index: 30; left: 50%; bottom: calc(76px + var(--tabbar)); translate: -50% 0; width: max-content; display: flex; align-items: center; gap: 8px; max-width: calc(100vw - 32px); min-height: 48px; padding: 6px 18px; border-radius: 8px;
   background: var(--ink); color: var(--ground); font-weight: 500; box-shadow: 0 12px 32px #0008;
-  button { &:focus-visible { outline-color: var(--ground); outline-offset: -2px; } min-height: 36px; margin-right: -10px; padding: 0 10px; border: 0; border-radius: 6px; background: none; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; &:hover { background: #0002; } }
+  button { &:focus-visible { outline-color: var(--ground); outline-offset: -2px; } flex: none; min-height: var(--control); margin-right: -10px; padding: 0 10px; border: 0; border-radius: 6px; background: none; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; &:hover { background: #0002; } }
 }
 
 /* On the status board, it covers only the title, not the buttons that somebody in trouble needs, nor why values are old. */
@@ -461,6 +461,39 @@ dialog::backdrop { background: #080b0ecc; }
 .community-crew { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; } .community-confirm { flex: 1 1 100%; } }
 .community-haul-party { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; &:empty { display: none; } p { margin: 0; } .community-confirm { flex: 1 1 100%; } }
 .community-party-hauls { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 14px; min-width: 0; .community-haul-open { margin: 0; } }
+/* Operations (operations-panel.js). The app and the portal have the same rules. */
+.op-block { display: grid; gap: 1rem; align-content: start; > .button { justify-self: start; } > div:empty { display: none; } h3, h4 { margin: 0; overflow-wrap: anywhere; } }
+/* What is said last stays at the bottom, and what has the focus is clear of it. */
+.op-block :is(button, a, input, select, textarea, [tabindex]) { scroll-margin-block: 1rem 6rem; }
+.op-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem .75rem; }
+.op-day > :is(h3, h4) { margin: 0; padding-bottom: .4rem; color: var(--muted); font-size: 1rem; font-weight: 600; }
+.op-link { display: inline-block; margin: -.8rem 0; padding: .8rem 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; text-align: left; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 3px; overflow-wrap: anywhere; cursor: pointer; &:hover { text-decoration-color: currentColor; } }
+.op-mine, .op-when, .op-label { font-weight: 600; }
+.op-cancelled { font-weight: 600; color: var(--unload); }
+.op-next { display: grid; gap: .3rem; padding: .9rem 1rem; border: 1px solid var(--edge); border-radius: 8px; overflow-wrap: anywhere; :is(h3, h4) { color: var(--muted); font-size: .93rem; font-weight: 500; } .op-link { font-size: 1.15rem; } }
+.op-news { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; padding: .6rem .9rem; border: 1px solid var(--edge); border-radius: 8px; overflow-wrap: anywhere; p { flex: 1 1 14rem; color: var(--ink); } }
+.op-facts { display: grid; gap: .3rem; overflow-wrap: anywhere; }
+.op-when { font-size: 1.1rem; }
+.op-description { margin-top: .6rem; padding-left: .8rem; border-left: 3px solid var(--edge); white-space: pre-wrap; }
+.op-answer { display: grid; gap: .7rem; &:empty { display: none; } .button[aria-pressed=true] { background: var(--ink); color: var(--ground); font-weight: 600; } }
+.op-moved { display: grid; gap: .3rem; padding: .9rem 1rem; border-radius: 8px; border-left: 3px solid var(--unload); background: var(--raised); .community-row-actions { margin-top: .5rem; } .button:not(.primary) { background: var(--hover); } p:first-child { font-weight: 600; } }
+.op-ship { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; .field { flex: 1 1 12rem; max-width: 24rem; } .button { min-height: max(40px, var(--control)); } }
+.op-roles { display: grid; gap: .6rem; }
+.op-role { display: grid; gap: .5rem; padding: .8rem .9rem; border-radius: 8px; background: var(--raised); overflow-wrap: anywhere; .button:not(.primary) { background: var(--hover); } :is(h3, h4) { margin: 0; font-size: 1rem; } .community-confirm { padding: .8rem 0 0; border-top: 1px solid var(--line); border-radius: 0; } }
+.op-role-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem .75rem; > div { flex: 1 1 9rem; } }
+.op-names { display: grid; gap: .2rem; margin: 0; padding: 0; list-style: none; li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .25rem .75rem; } .community-confirm { flex: 1 1 100%; } }
+.op-others { display: grid; gap: 1rem; overflow-wrap: anywhere; &:empty { display: none; } .op-block { gap: .3rem; } :is(h3, h4) { font-size: 1rem; } }
+.op-actions { display: flex; flex-wrap: wrap; gap: .5rem; padding-top: 1rem; border-top: 1px solid var(--line); &:empty { display: none; } .community-confirm { flex: 1 1 100%; } }
+.op-form { display: grid; gap: 1.1rem; fieldset { display: grid; gap: .6rem; } legend { margin-bottom: .5rem; font-weight: 600; } textarea { min-height: 6rem; } > div:empty { display: none; } }
+.op-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: .75rem; }
+.op-time { display: grid; gap: .6rem; margin-top: -.5rem; .button { white-space: normal; } .button[aria-pressed=true] { background: var(--ink); color: var(--ground); font-weight: 600; } }
+.op-edit-roles ol { display: grid; gap: .6rem; margin: 0; padding: 0; list-style: none; }
+.op-edit-roles > .button { justify-self: start; }
+.op-role-fields { display: grid; grid-template-columns: minmax(0, 1fr) 6.25rem auto; align-items: end; gap: .5rem; .button { min-height: max(40px, var(--control)); } }
+@media (max-width: 22em) { .op-role-fields { grid-template-columns: minmax(0, 1fr) auto; .field:first-child { grid-column: 1 / -1; } } }
+.op-changes { display: grid; gap: .5rem; padding: .9rem 1rem; border-left: 3px solid var(--unload); border-radius: 8px; background: var(--raised); overflow-wrap: anywhere; white-space: pre-wrap; ul { display: grid; gap: .3rem; margin: 0; padding-left: 1.2rem; list-style: disc; &:empty { display: none; } } }
+#community-operations h3 { font: 600 1.3rem/1.15 var(--sign); }
+#community-operations[aria-busy=true] .button { opacity: .6; }
 .mobile-share-preview { display: grid; justify-items: center; gap: 16px; .field { width: 100%; } }
 .mobile-share-qr { width: min(100%, 240px); overflow: hidden; background: #fff; border-radius: 8px; canvas { height: auto; } }
 

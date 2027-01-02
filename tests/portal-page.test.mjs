@@ -4,12 +4,13 @@ import { readFileSync } from "node:fs";
 import test, { mock } from "node:test";
 import { talkTo } from "../server/src/portal/private-account.js";
 import { haulServer } from "./hauls-server.mjs";
+import { NOW, operationServer } from "./operations-server.mjs";
 import { pageFrom } from "./small-dom.mjs";
 
 const FOLDER = new URL("../server/src/portal/", import.meta.url);
 const script = readFileSync(new URL("portal.js", FOLDER), "utf8").replaceAll(/from "\.\/([\w-]+\.js)"/g, (_, file) => "from " + JSON.stringify(new URL(file, FOLDER).href));
 const HOST = "https://club.example.org";
-const REFUSED = { part_taken: 409, haul_closed: 409, haul_changed: 409, not_found: 404 };
+const REFUSED = { operation_over: 409, operation_changed: 409, not_allowed: 403, part_taken: 409, haul_closed: 409, haul_changed: 409, not_found: 404 };
 
 /** What was asked for is done once everything that was waiting has run. Nothing here waits for a clock. */
 const settled = () => new Promise((resolve) => setImmediate(resolve));
@@ -19,7 +20,7 @@ let runs = 0;
 function tab(community = haulServer(), me = null) {
   const kept = new Map();
   const it = {
-    community, me, kept, permissions: ["invite"], asked: [], left: [],
+    community, operations: operationServer(), me, kept, permissions: ["invite"], asked: [], left: [],
     hang: null, // Tells of a request whether its answer never comes.
     hold: null, // Tells of a request whether its answer waits in `held`.
     held: [],
@@ -65,7 +66,7 @@ function tab(community = haulServer(), me = null) {
       Object.defineProperty(place, "href", { get: () => it.address, set: (to) => { it.address = to; } });
       const globals = {
         location: place, window: new EventTarget(), fetch: answer,
-        history: { replaceState: (state, title, to) => { it.address = new URL(to, it.address).href; } },
+        history: Object.fromEntries(["replaceState", "pushState"].map((name) => [name, (state, title, to) => { it.address = new URL(to, it.address).href; }])),
         sessionStorage: { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => { kept.set(key, value); }, removeItem: (key) => { kept.delete(key); } },
       };
       for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
@@ -80,6 +81,7 @@ function tab(community = haulServer(), me = null) {
     if (path === "/web/sign-in") return { url: "https://discord.example/authorize" };
     if (!it.me) throw { status: 401, code: "signed_out" };
     if (path === "/me") return { id: it.me, name: community.names[it.me], role: "member", rank: null, permissions: it.permissions, sign_in: "private" };
+    if (path.startsWith("/operations")) return it.operations.answer(it.me, path, method, body ?? undefined);
     if (!path.startsWith("/hauls")) return { invites: [], accounts: [], ranks: [], blocked: [], entries: [], more: false };
     const [, , id, , part, what] = path.split("/").map(decodeURIComponent);
     if (!id) return community.news(it.me);
@@ -275,4 +277,49 @@ portal("only what has a time limit is given up, also halfway through its answer"
   whole({ url: "/" });
   assert.deepEqual(await slow, { url: "/" });
   assert.equal(signals[2], undefined);
+});
+
+const evening = (operations) => operations.create("a1", { title: "Metal night", starts_at: NOW + 48 * 3_600_000, roles: [{ name: "Gunners", places: 1 }] });
+
+portal("a link to an operation is still there after signing in, and one press signs up", async () => {
+  const page = tab();
+  const it = evening(page.operations);
+  await page.open("/#operations/" + it.id);
+  await page.signIn();
+  page.me = "b2";
+  await page.open("/");
+  assert.equal(location.hash, "#operations/" + it.id);
+  const section = page.$("operations-section");
+  assert.match(section.textContent, /Metal night/);
+  assert.equal(page.kept.size, 0);
+  await page.key("sign:" + it.roles[0].id);
+  await settled();
+  assert.match(section.textContent, /You're going: Gunners\./);
+  await page.go("#operations");
+  assert.match(section.textContent, /Your next operation/);
+  await page.go("#operations/nothing");
+  await settled();
+  assert.equal(location.hash, "#operations");
+  await page.go("#members");
+  assert.equal(section.hidden, true);
+  // Nobody asks for them while they aren't shown.
+  page.asked.length = 0;
+  await page.wait(60_000);
+  assert.ok(!page.asked.some((line) => line.includes("/operations")), page.asked.join());
+});
+
+portal("the list of operations is led to after signing in too, and stays while the server can't be reached", async () => {
+  const page = tab();
+  evening(page.operations);
+  await page.open("/#operations");
+  await page.signIn();
+  page.me = "b2";
+  await page.open("/");
+  assert.equal(location.hash, "#operations");
+  const section = page.$("operations-section");
+  assert.match(section.textContent, /Metal night/);
+  page.operations.answer = () => { throw new Error("no"); };
+  await page.wait(15_000);
+  assert.match(section.textContent, /What you see may be out of date\./);
+  assert.match(section.textContent, /Metal night/);
 });

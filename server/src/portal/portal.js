@@ -2,10 +2,14 @@
 // The session is a cookie this script can't read; the server decides what it allows.
 import { createCommunityPanel, may } from "./community-panel.js";
 import { createHaulBoard, haulFromHash } from "./hauls.js";
+import { createOperationsPanel, operationFromHash } from "./operations-panel.js";
 import { bindForm, isSignInUrl, talkTo } from "./private-account.js";
 
 const CHECK_EVERY = 60_000;
-const HAULS_WITHIN = 20_000; // The board does one thing at a time, so it can't wait for an answer that never comes.
+const OPERATIONS_EVERY = 15_000;
+const WITHIN = 20_000; // Hauls and operations do one thing at a time, so they can't wait for an answer that never comes.
+/** What an address leads to also after signing in first: hauls, operations, or one of these. */
+const LINKED = /^#(?:hauls|operations)(?:\/.+)?$/s;
 const ENDED = "Your sign-in has ended. Sign in again.";
 
 /** What to say for the fixed words the server sends back after Discord; nothing for any other. */
@@ -38,17 +42,26 @@ export function pastedInvite(text, host) {
 }
 
 /** Inviting comes first for whoever may. */
-export const portalSections = (account) => [may(account, "invite") && "invites", "hauls", "members", "ranks", may(account, "view_log") && "activity", "account"].filter(Boolean);
+export const portalSections = (account) => [may(account, "invite") && "invites", "hauls", "operations", "members", "ranks", may(account, "view_log") && "activity", "account"].filter(Boolean);
 
 export function sectionFor(hash, account) {
   const sections = portalSections(account);
-  const wanted = haulFromHash(hash) === null ? String(hash).replace(/^#/, "") : "hauls";
+  const wanted = haulFromHash(hash) !== null ? "hauls" : operationFromHash(hash) !== null ? "operations" : String(hash).replace(/^#/, "");
   return sections.includes(wanted) ? wanted : sections[0];
 }
 
 export const roleName = (account) => account.role === "owner" ? "Owner" : account.rank?.name ?? "Member";
 
 export const shareData = (community, link) => ({ title: "Star Map Companion", text: "Join " + community + " on Star Map Companion", url: link });
+
+/** What this tab keeps for itself. A browser can refuse that. */
+function tabStorage() {
+  try {
+    return sessionStorage;
+  } catch {
+    return null;
+  }
+}
 
 function start() {
   const $ = (id) => document.getElementById(id);
@@ -80,9 +93,32 @@ function start() {
   const panel = createCommunityPanel({ root: $("community-panels"), call, recheck: check, share, featureNew: true, subheading: "h3", resetPasswords: accounts });
   const hauls = createHaulBoard({
     root: $("hauls-section"), recheck: check,
-    call: (path, method, body) => call(path, method, body, HAULS_WITHIN),
+    call: (path, method, body) => call(path, method, body, WITHIN),
     toList() {
       history.replaceState(null, "", "#hauls");
+      renderApp();
+    },
+  });
+
+  const noOperations = { state: "loading", server: location.host, revision: 0, upcoming: [], past: [] };
+  let heard = noOperations; // What the server said last about operations.
+  const operations = createOperationsPanel({
+    root: $("operations-section"), level: 2, recheck: check, waiting: noOperations, storage: tabStorage(),
+    call: (path, method, body) => call(path, method, body, WITHIN),
+    delay: ({ hidden, shown }) => hidden || !shown ? null : OPERATIONS_EVERY,
+    async read() {
+      const own = { me: account?.id, manage: may(account, "manage_operations") };
+      try {
+        heard = { ...noOperations, ...await call("/operations", "GET", undefined, WITHIN), state: "ready" };
+      } catch (error) {
+        heard = { ...heard, state: "unreachable", message: error.message };
+      }
+      return { ...heard, ...own };
+    },
+    address: (id) => "#operations" + (id === null ? "" : "/" + encodeURIComponent(id)),
+    linkTo: (id) => location.origin + "/#operations/" + encodeURIComponent(id),
+    goTo(id, replace) {
+      history[replace ? "replaceState" : "pushState"](null, "", "#operations" + (id === null ? "" : "/" + encodeURIComponent(id)));
       renderApp();
     },
   });
@@ -140,8 +176,9 @@ function start() {
   function renderApp() {
     const section = account && sectionFor(location.hash, account);
     const haul = section === "hauls" ? haulFromHash(location.hash) : null;
+    const operation = section === "operations" ? operationFromHash(location.hash) : null;
     if (account) {
-      if (location.hash && location.hash !== "#" + section && haul === null) history.replaceState(null, "", "#" + section);
+      if (location.hash && location.hash !== "#" + section && haul === null && operation === null) history.replaceState(null, "", "#" + section);
       const sections = portalSections(account);
       for (const link of $("nav").children) {
         link.hidden = !sections.includes(link.dataset.section);
@@ -155,11 +192,13 @@ function start() {
       const own = account.sign_in === "private";
       $("password-part").hidden = !accounts || !own;
       $("password-form").elements.username.value = own ? account.name : "";
-      say("delete-question", "Delete your account in " + community + "? This removes the account, your " + (own ? "username and password" : "Discord name and ID") + ", and your sign-ins on all devices. Copies can stay in the server's backups for up to 14 days. You'd need a new invite to join again.");
+      say("delete-question", "Delete your account in " + community + "? This removes the account, your " + (own ? "username and password" : "Discord name and ID") + ", and your sign-ins on all devices. Your sign-ups for operations are removed, and those you planned stay without your name. Copies can stay in the server's backups for up to 14 days. You'd need a new invite to join again.");
     }
     $("account").hidden = section !== "account";
-    panel.show({ account, identity: account?.id ?? null, section: section && !["account", "hauls"].includes(section) ? section : null, visible: true });
+    panel.show({ account, identity: account?.id ?? null, section: section && !["account", "hauls", "operations"].includes(section) ? section : null, visible: true });
     hauls.show({ account, manage: may(account, "manage_hauls"), shown: section === "hauls", haul });
+    if (!account) heard = noOperations;
+    operations.show({ identity: account?.id ?? null, open: Boolean(account), shown: section === "operations", operation });
   }
 
   /** Asks who we are, so that a new rank or an ended sign-in shows. */
@@ -199,10 +238,10 @@ function start() {
     }
     if (account) {
       sessionStorage.removeItem("invite");
-      // The link to a haul that led here before signing in.
-      const haul = sessionStorage.getItem("haul");
-      sessionStorage.removeItem("haul");
-      if (haul && !invite && !location.hash) history.replaceState(null, "", "#hauls/" + haul);
+      // The link to a haul or an operation that led here before signing in.
+      const link = sessionStorage.getItem("link");
+      sessionStorage.removeItem("link");
+      if (link && !invite && !location.hash) history.replaceState(null, "", link);
     }
     // A link that didn't get through is kept, so it needn't be found again.
     else if (problem === "cancelled" || problem === "failed") $("paste").value = sessionStorage.getItem("invite") ?? "";
@@ -219,10 +258,9 @@ function start() {
     }
   }
 
-  /** Signing in leads away from this page, and back without what its address said about a haul. */
-  function keepHaul() {
-    const haul = haulFromHash(location.hash);
-    if (haul) sessionStorage.setItem("haul", haul);
+  /** Signing in leads away from this page, and back without what its address said about a haul or an operation. */
+  function keepLink() {
+    if (LINKED.test(location.hash)) sessionStorage.setItem("link", location.hash);
   }
 
   /** Off to Discord. Only ever from a press, so opening a link never joins anything. */
@@ -235,7 +273,7 @@ function start() {
       const { url } = await api("/web/sign-in", "POST", { invite: code });
       if (!isSignInUrl(url)) throw new Error("The server's sign-in address isn't a secure web address.");
       if (code) sessionStorage.setItem("invite", code);
-      keepHaul();
+      keepLink();
       location.assign(url);
     } catch (error) {
       for (const button of buttons) button.disabled = false;
@@ -248,7 +286,7 @@ function start() {
   /** Where the server says after a sign-in with a password. It is always this page again. */
   function arrive({ url }) {
     if (!["/", "/?joined=1"].includes(url)) throw new Error("The server's answer isn't one this page knows.");
-    keepHaul();
+    keepLink();
     location.assign(url);
   }
 
@@ -280,6 +318,7 @@ function start() {
     say("account-problem", "");
     try {
       await call(path, "DELETE");
+      operations.forgetDraft();
       history.replaceState(null, "", "/");
       ended(text);
     } catch (error) {
@@ -346,6 +385,7 @@ function start() {
   $("banner-retry").addEventListener("click", () => {
     panel.retry();
     void hauls.refresh();
+    void operations.look();
     void check();
   });
   $("sign-out").addEventListener("click", () => void leave("/session", "You're signed out."));
@@ -374,17 +414,21 @@ function start() {
     if (document.visibilityState !== "visible" || view !== "app") return;
     panel.retry();
     void hauls.refresh();
+    void operations.look();
     void check();
   };
   setInterval(timed, CHECK_EVERY);
   document.addEventListener("visibilitychange", timed);
   window.addEventListener("online", timed);
+  window.addEventListener("beforeunload", (event) => {
+    if (operations.isWriting()) event.preventDefault();
+  });
 
   if (accounts) {
     $("paste-create").hidden = false;
     say("sign-again-note", "For joining with another account, or for a link that makes you an owner.");
     say("welcome-sign-in", "Sign in there the same way as here. No invite is needed for that.");
-    say("privacy", "With Discord, this community's server stores your Discord name and ID. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game unless you share it in the app. Other members see your name, rank, when you joined and the hauls you post, fly parts of or join the crew of, and the activity log keeps what was done for 90 days. Signing in here keeps this browser signed in for 7 days with a cookie. With a password, another cookie lets the server know this browser for a year, so that others who guess at your password can't keep you out.");
+    say("privacy", "With Discord, this community's server stores your Discord name and ID. With a private account, it stores your username and a hash of your password, from which the password can't be read. It gets no email address, and nothing from the game unless you share it in the app. Other members see your name, rank, when you joined and the hauls you post, fly parts of or join the crew of, and how you answer for operations, and the activity log keeps what was done for 90 days. Signing in here keeps this browser signed in for 7 days with a cookie. With a password, another cookie lets the server know this browser for a year, so that others who guess at your password can't keep you out.");
   }
   void boot();
 }

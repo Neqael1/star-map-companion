@@ -480,6 +480,15 @@ async function askApp(path, { method = "GET", body, signal } = {}) {
   return answer;
 }
 
+/** What this tab keeps for itself, also after a reload. */
+function tabStorage() {
+  try {
+    return sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
 /** How many of the party need the others, beside the way to the board. */
 function showTrouble(number) {
   $("board-badge").hidden = !number;
@@ -2523,6 +2532,11 @@ function bind() {
     haulsChanged: () => renderMissions(),
     offers: { root: $("haul-offers"), title: $("missions-title") },
     storage: browserStorage(),
+    drafts: tabStorage(),
+    suggest: {
+      places: async () => cargoLocations.map(({ name, system }) => ({ name, about: system })),
+      ships: async () => (await askApp("/api/hulls")).hulls.map(({ name }) => ({ name })),
+    },
     plan: {
       read: haulPlan,
       write: changeHaulPlan,

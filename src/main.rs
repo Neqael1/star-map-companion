@@ -913,6 +913,24 @@ fn common_routes() -> Router<Arc<Catalog>> {
             }),
         )
         .route(
+            "/operations-panel.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/operations-panel.js"),
+                )
+            }),
+        )
+        .route(
+            "/operation-text.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/operation-text.js"),
+                )
+            }),
+        )
+        .route(
             "/hauls.js",
             get(|| async {
                 (

@@ -1118,6 +1118,14 @@ mod tests {
             "back"
         );
         assert!(data.due(heard(1, None)) == Due::Never, "an older server");
+        data.hear(heard(2, None));
+        assert!(data.phase == Phase::Unsupported && data.list.is_none());
+        data.hear(heard(3, Some(5)));
+        assert!(data.phase == Phase::Loading, "updated");
+        data.phase = Phase::Ready;
+        data.take(listing(Vec::new()));
+        data.answered = Some((1, 5));
+        assert!(data.due(heard(1, Some(5))) == Due::Never);
         data.meet("e2");
         assert!(data.due(heard(1, Some(5))) == Due::At(now + NEWS_EVERY));
         data.dirty = true;

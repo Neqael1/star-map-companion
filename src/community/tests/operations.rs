@@ -378,6 +378,17 @@ async fn the_server_is_asked_only_when_there_is_something_new_and_somebody_looks
         fake.seen(LIST) == 3
     })
     .await;
+    // And after what the player does, before the server has told of it.
+    let path = format!("{OPERATIONS}/o1/signup");
+    let opened = fake.opened();
+    app.act("DELETE", &path, Value::Null).await;
+    eventually("own", async || {
+        // Nothing to say, but still there.
+        fake.say("{\"type\":\"ping\"}\n");
+        fake.seen(LIST) == 4
+    })
+    .await;
+    assert_eq!(fake.opened(), opened, "not for a new connection");
 }
 
 #[tokio::test]
@@ -673,4 +684,17 @@ async fn a_report_leaves_out_who_and_what_of_operations() {
         .await;
     let known = app.community.private_words();
     assert!(known.members.contains(&"Signed Zoe".to_owned()));
+}
+
+#[tokio::test]
+async fn one_that_ends_moves_to_the_past_without_a_word_from_the_server() {
+    // Over a moment after the server's answer.
+    let ending = operation("o1", NOW - HOUR + 300);
+    let fake = Fake::operations(vec![ending, operation("o2", NOW + HOUR)]).await;
+    let app = App::signed_in_live("operations-over", &fake).await;
+    app.reads_operations(7).await;
+    let over = async || ids(&app.operations().await["past"]) == ["o1"];
+    eventually("over", over).await;
+    assert_eq!(ids(&app.operations().await["upcoming"]), ["o2"]);
+    assert_eq!(fake.seen(LIST), 1);
 }

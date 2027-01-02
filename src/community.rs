@@ -2898,7 +2898,7 @@ mod tests {
         assert_eq!(app.keyring.uses.load(Ordering::SeqCst), 0);
     }
 
-    const ROUTES: [(&str, &str); 54] = [
+    const ROUTES: [(&str, &str); 55] = [
         ("GET", "/api/community"),
         ("DELETE", "/api/community"),
         ("POST", "/api/community/sign-in"),
@@ -2948,6 +2948,7 @@ mod tests {
         ("POST", "/api/community/operations"),
         ("GET", "/api/community/operations/o1"),
         ("PUT", "/api/community/operations/o1"),
+        ("DELETE", "/api/community/operations/o1"),
         ("PUT", "/api/community/operations/o1/cancel"),
         ("PUT", "/api/community/operations/o1/signup"),
         ("DELETE", "/api/community/operations/o1/signup"),

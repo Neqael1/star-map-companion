@@ -119,6 +119,14 @@ impl Script {
                 operation["title"] = body["title"].clone();
                 self.raise(at);
             }
+            ("DELETE", None) => {
+                if operation["cancelled_at"].is_null() {
+                    return Some(refuse(409, "operation_open"));
+                }
+                self.operations.remove(at);
+                self.revision += 1;
+                return Some(StatusCode::NO_CONTENT.into_response());
+            }
             ("PUT", Some("cancel")) => {
                 operation["cancelled_at"] = json!(NOW);
                 self.raise(at);
@@ -258,6 +266,7 @@ async fn what_the_server_lists_reaches_the_page() {
     app.sign_in(&fake).await;
     let shown = app.reads_operations(7).await;
     assert_eq!(shown["state"], "ready");
+    assert_eq!(shown["epoch"], "e0");
     assert_eq!(shown["me"], "a1");
     assert_eq!(shown["server"], json!(app.community.account()));
     assert_eq!(shown["manage"], true, "the owner may");
@@ -282,7 +291,7 @@ async fn what_the_server_lists_reaches_the_page() {
     assert_eq!(one["description"], "One\n\n  twothree");
     assert_eq!(one["signups"][0]["name"], "Zo");
     assert_eq!(one["signups"][0]["ship"], Value::Null);
-    assert_eq!(one.get("epoch"), None);
+    assert_eq!(one["epoch"], "e0");
     assert_eq!(one.get("secret"), None);
     is_server_time(&one["now"]);
 
@@ -576,6 +585,46 @@ async fn what_the_player_does_is_passed_on_and_shown_at_once() {
     long["description"] = json!("x".repeat(64 * 1024));
     assert_eq!(app.code_of("PUT", &o1, long).await, "bad_request");
     assert_eq!(fake.seen("/v1/operations/"), seen);
+}
+
+#[tokio::test]
+async fn one_that_is_deleted_leaves_the_list_and_the_list_is_asked_for_again() {
+    let mut cancelled = operation("o1", NOW + HOUR);
+    cancelled["cancelled_at"] = json!(NOW);
+    let open = operation("o2", NOW + 2 * HOUR);
+    let fake = Fake::operations(vec![cancelled, open]).await;
+    let app = App::signed_in_live("operations-deleted", &fake).await;
+    app.reads_operations(7).await;
+    let path = format!("{OPERATIONS}/o2");
+    let code = app.code_of("DELETE", &path, Value::Null).await;
+    assert_eq!(code, "operation_open");
+    // From here on the list can only change through the answer.
+    fake.wrong_for(Some((LIST, Fault::Status(503, ""))));
+    eventually("asked", async || {
+        fake.say("{\"type\":\"ping\"}\n");
+        app.operations().await["state"] == "unreachable"
+    })
+    .await;
+    assert_eq!(ids(&app.operations().await["upcoming"]), ["o1", "o2"]);
+    // A new connection ends the wait after that failure.
+    fake.wrong_for(None);
+    fake.hang_up();
+    app.operations_become("ready").await;
+    fake.wrong_for(Some((LIST, Fault::Status(503, ""))));
+    let (asked, opened) = (fake.seen(LIST), fake.opened());
+    let path = format!("{OPERATIONS}/o1");
+    let (status, _) = app.send("DELETE", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(fake.last_sent().0, "DELETE /v1/operations/o1");
+    assert_eq!(ids(&app.operations().await["upcoming"]), ["o2"]);
+    eventually("asked again", async || {
+        fake.say("{\"type\":\"ping\"}\n");
+        fake.seen(LIST) > asked
+    })
+    .await;
+    assert_eq!(fake.opened(), opened, "not for a new connection");
+    let gone = app.code_of("DELETE", &path, Value::Null).await;
+    assert_eq!(gone, "not_found");
 }
 
 #[tokio::test]
